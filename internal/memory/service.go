@@ -15,12 +15,18 @@ import (
 	"peanuts/internal/session"
 )
 
-var ErrUnavailable = errors.New("memory: service unavailable")
+var (
+	ErrUnavailable = errors.New("memory: service unavailable")
+	ErrDisabled    = errors.New("memory: disabled")
+	ErrInvalid     = errors.New("memory: invalid input")
+)
 
 // Options configures a Service.
 type Options struct {
 	Store    Store
 	Sessions SessionStore
+	Facts    FactStore
+	Forget   ForgetStore
 	Embedder Embedder
 	TopK     int
 	RRFK     int
@@ -36,6 +42,8 @@ type Options struct {
 type Service struct {
 	store    Store
 	sessions SessionStore
+	facts    FactStore
+	forget   ForgetStore
 	embedder Embedder
 	topK     int
 	rrfK     int
@@ -71,6 +79,8 @@ func NewService(opts Options) *Service {
 	return &Service{
 		store:    opts.Store,
 		sessions: opts.Sessions,
+		facts:    opts.Facts,
+		forget:   opts.Forget,
 		embedder: opts.Embedder,
 		topK:     opts.TopK,
 		rrfK:     opts.RRFK,
@@ -186,6 +196,19 @@ func (s *Service) Recall(ctx context.Context, q Query) (Result, error) {
 	}
 	if len(keywordChunks) > topK {
 		keywordChunks = keywordChunks[:topK]
+	}
+	if s.facts != nil {
+		facts, ferr := s.facts.SearchFacts(ctx, FactQuery{
+			ChannelID: q.ChannelID, Scope: q.Scope, PeerID: q.PeerID, Terms: terms, Limit: topK,
+		})
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			s.log.Warn("memory fact search failed", "err", ferr)
+		} else {
+			res.Facts = facts
+		}
 	}
 
 	mode := ModeKeyword

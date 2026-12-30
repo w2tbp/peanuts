@@ -267,6 +267,8 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	a.memoryMgr = memory.NewService(memory.Options{
 		Store:    db,
 		Sessions: db,
+		Facts:    db,
+		Forget:   db,
 		Embedder: embedder,
 		TopK:     cfg.Memory.Retrieval.TopK,
 		RRFK:     cfg.Memory.Retrieval.RRFK,
@@ -293,6 +295,8 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	tools.Register(tool.Approval{Approver: a.prompts})
 	tools.Register(tool.StickerSend{Catalog: a.stickers})
 	tools.Register(tool.Recall{Recaller: a.memoryMgr})
+	tools.Register(tool.MemoryNote{Noter: a.memoryMgr})
+	tools.Register(tool.MemorySearch{Searcher: a.memoryMgr})
 	if visionDescriber != nil {
 		tools.Register(tool.DescribeImage{
 			MediaRoot: filepath.Join(opts.DataDir, "media"),
@@ -358,6 +362,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Models:   a.runtime,
 		Presets:  presetCatalog{a: a},
 		Usage:    a.db,
+		Forget:   a,
 		Reply:    a.commandReply,
 		Health:   a.health,
 		OnNewSession: func(key session.Key) {

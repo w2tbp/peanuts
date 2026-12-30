@@ -14,9 +14,15 @@ import (
 const (
 	StatusActive       = "active"
 	StatusArchived     = "archived"
+	StatusForgotten    = "forgotten"
 	StatusUnattributed = "unattributed"
 
 	KindTranscript = "transcript"
+
+	DefaultFactConfidence = 0.8
+	DefaultFactImportance = 0.5
+	MaxFactStatementRunes = 500
+	MaxFactFieldRunes     = 120
 
 	// DefaultChunkGap is the maximum idle gap between two messages that may
 	// still be folded into the same chunk.
@@ -101,6 +107,73 @@ type Store interface {
 	UpdateChunkVector(ctx context.Context, id int64, vector []float32, model string, dims int) error
 }
 
+// Fact is one durable note/fact attributed to a conversation peer.
+type Fact struct {
+	ID            int64
+	ChannelID     string
+	Scope         channel.Scope
+	PeerID        string
+	Shared        bool
+	Subject       string
+	Predicate     string
+	Object        string
+	Statement     string
+	Confidence    float64
+	Importance    float64
+	SourceChunkID int64
+	Status        string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// FactQuery is a keyword search bound to one peer. All terms must match
+// (AND semantics) across statement/subject/predicate/object; attribution
+// fields are mandatory and never relaxed.
+type FactQuery struct {
+	ChannelID string
+	Scope     channel.Scope
+	PeerID    string
+	Terms     []string
+	Limit     int
+}
+
+// FactStore is the persistence contract for facts/notes.
+type FactStore interface {
+	InsertFact(ctx context.Context, f Fact) (int64, error)
+	// SearchFacts returns active same-peer facts matching every term.
+	SearchFacts(ctx context.Context, q FactQuery) ([]Fact, error)
+}
+
+// ForgetMode selects how much of a peer's memory is forgotten.
+type ForgetMode string
+
+const (
+	// ForgetBreak severs the memory: records are marked forgotten and graph
+	// edges are removed, but the data stays recoverable.
+	ForgetBreak ForgetMode = "break"
+	// ForgetArchive hides memory while keeping a snapshot.
+	ForgetArchive ForgetMode = "archive"
+	// ForgetDelete permanently removes memory records.
+	ForgetDelete ForgetMode = "delete"
+)
+
+// ForgetResult counts the records touched by a forget operation.
+type ForgetResult struct {
+	Chunks  int64
+	Facts   int64
+	Diaries int64
+	Edges   int64
+}
+
+func (r ForgetResult) Total() int64 {
+	return r.Chunks + r.Facts + r.Diaries
+}
+
+// ForgetStore is the persistence contract for forgetting one peer.
+type ForgetStore interface {
+	ForgetPeer(ctx context.Context, channelID string, scope channel.Scope, peerID string, mode ForgetMode) (ForgetResult, error)
+}
+
 // SessionStore is the transcript source used by incremental backfill; it is
 // satisfied by storage.DB.
 type SessionStore interface {
@@ -133,6 +206,7 @@ type Hit struct {
 // so callers can render a friendly message without guessing.
 type Result struct {
 	Hits     []Hit
+	Facts    []Fact
 	Mode     string
 	Degraded bool
 	Disabled bool

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"peanuts/internal/auth"
+	"peanuts/internal/channel"
 	"peanuts/internal/session"
 )
 
@@ -288,6 +289,57 @@ func RegisterBuiltins(r *Router) {
 	})
 
 	r.Register(Spec{
+		Name:    "forget",
+		MinTier: auth.TierMember,
+		Usage:   "/forget [break|archive|delete]",
+		Desc:    "遗忘当前会话对象的记忆（默认断链；delete 需二次确认）",
+		Run: func(ctx context.Context, req Request, args []string) (string, error) {
+			if req.Scope == channel.ScopeGroup && req.Tier < auth.TierAdmin {
+				return "权限不足：群聊中只有管理员或主人可以使用 /forget。", nil
+			}
+			mode := "break"
+			if len(args) > 0 {
+				switch strings.ToLower(strings.TrimSpace(args[0])) {
+				case "break", "archive", "delete":
+					mode = strings.ToLower(strings.TrimSpace(args[0]))
+				default:
+					return forgetUsage, nil
+				}
+			}
+			confirm := false
+			if len(args) > 1 {
+				if mode == "delete" && len(args) == 2 && strings.EqualFold(strings.TrimSpace(args[1]), "confirm") {
+					confirm = true
+				} else {
+					return forgetUsage, nil
+				}
+			}
+			if strings.TrimSpace(req.PeerID) == "" {
+				return "无法确定当前会话对象，不能遗忘记忆。", nil
+			}
+			if r.opts.Forget == nil {
+				return "记忆功能不可用，无法遗忘。", nil
+			}
+			if mode == "delete" && !confirm {
+				return "危险操作：将彻底删除当前会话对象的全部记忆，且不可恢复。\n如确认，请再次发送：/forget delete confirm", nil
+			}
+			res, err := r.opts.Forget.ForgetPeer(ctx, req.ChannelID, req.Scope, req.PeerID, mode)
+			if err != nil {
+				return "", err
+			}
+			total := res.Total()
+			switch mode {
+			case "break":
+				return fmt.Sprintf("已断链：与当前会话对象相关的记忆不再被提起（数据保留，可恢复）。共处理 %d 条。", total), nil
+			case "archive":
+				return fmt.Sprintf("已归档：与当前会话对象相关的记忆快照已保留，不再参与召回。共处理 %d 条。", total), nil
+			default:
+				return fmt.Sprintf("已彻底删除当前会话对象的相关记忆，共 %d 条。", total), nil
+			}
+		},
+	})
+
+	r.Register(Spec{
 		Name:    "ping",
 		MinTier: auth.TierMember,
 		Usage:   "/ping",
@@ -320,6 +372,8 @@ func RegisterBuiltins(r *Router) {
 		},
 	})
 }
+
+const forgetUsage = "用法：/forget [break|archive|delete]\nbreak=断链（默认，数据保留可恢复）；archive=归档快照，不再参与召回；delete=彻底删除（需二次确认 /forget delete confirm）"
 
 func (r *Router) availableModels() []string {
 	if r.opts.Models == nil {

@@ -129,11 +129,30 @@ type fakePresets struct {
 func (f fakePresets) DefaultPreset() string         { return f.def }
 func (f fakePresets) Presets() []command.PresetInfo { return f.items }
 
+type forgetCall struct {
+	channelID string
+	scope     channel.Scope
+	peerID    string
+	mode      string
+}
+
+type fakeForgetter struct {
+	calls []forgetCall
+	res   command.ForgetResult
+	err   error
+}
+
+func (f *fakeForgetter) ForgetPeer(_ context.Context, channelID string, scope channel.Scope, peerID, mode string) (command.ForgetResult, error) {
+	f.calls = append(f.calls, forgetCall{channelID: channelID, scope: scope, peerID: peerID, mode: mode})
+	return f.res, f.err
+}
+
 type fixture struct {
 	router    *command.Router
 	sess      *fakeSessions
 	rt        *fakeRuntime
 	usage     *fakeUsageStats
+	forget    *fakeForgetter
 	replies   []string
 	replyReqs []command.Request
 	replyErr  error
@@ -143,10 +162,11 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{
-		sess:  newFakeSessions(),
-		rt:    &fakeRuntime{contextUsed: 1600, contextLimit: 64000},
-		usage: &fakeUsageStats{totals: usage.Totals{InputTokens: 100, OutputTokens: 20, CachedTokens: 5, Turns: 2}},
-		now:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		sess:   newFakeSessions(),
+		rt:     &fakeRuntime{contextUsed: 1600, contextLimit: 64000},
+		usage:  &fakeUsageStats{totals: usage.Totals{InputTokens: 100, OutputTokens: 20, CachedTokens: 5, Turns: 2}},
+		forget: &fakeForgetter{res: command.ForgetResult{Chunks: 2, Facts: 1}},
+		now:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	}
 	f.router = command.NewRouter(command.Options{
 		Sessions: f.sess,
@@ -156,7 +176,8 @@ func newFixture(t *testing.T) *fixture {
 			{Name: "default", Description: "日常"},
 			{Name: "code", Description: "写代码"},
 		}},
-		Usage: f.usage,
+		Usage:  f.usage,
+		Forget: f.forget,
 		Reply: func(ctx context.Context, req command.Request, text string) error {
 			f.replies = append(f.replies, text)
 			f.replyReqs = append(f.replyReqs, req)
@@ -188,6 +209,13 @@ func (f *fixture) lastReply() string {
 		return ""
 	}
 	return f.replies[len(f.replies)-1]
+}
+
+func (f *fixture) c2cReq(text string, tier auth.Tier) command.Request {
+	req := f.req(text, tier)
+	req.Scope = channel.ScopeC2C
+	req.PeerID = "u1"
+	return req
 }
 
 func TestUnknownAndNonSlashFallThrough(t *testing.T) {
@@ -337,10 +365,98 @@ func TestStatusPingHelp(t *testing.T) {
 
 	f.router.Execute(ctx, f.req("/help", auth.TierMember))
 	help := f.lastReply()
-	for _, want := range []string{"/new", "/compact", "/stop", "/model", "/preset", "/status", "/ping", "/help"} {
+	for _, want := range []string{"/new", "/compact", "/stop", "/model", "/preset", "/status", "/forget", "/ping", "/help"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("help missing %q: %q", want, help)
 		}
+	}
+}
+
+func TestForgetCommandModesAndPermissions(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// Group members may not forget; admins/owners may.
+	if _, err := f.router.Execute(ctx, f.req("/forget", auth.TierMember)); err != nil {
+		t.Fatalf("group member forget err = %v", err)
+	}
+	if !strings.Contains(f.lastReply(), "权限不足") || len(f.forget.calls) != 0 {
+		t.Fatalf("group member reply=%q calls=%v", f.lastReply(), f.forget.calls)
+	}
+
+	// Private chat member defaults to break mode.
+	if _, err := f.router.Execute(ctx, f.c2cReq("/forget", auth.TierMember)); err != nil {
+		t.Fatalf("c2c forget err = %v", err)
+	}
+	reply := f.lastReply()
+	if !strings.Contains(reply, "已断链") || !strings.Contains(reply, "共处理 3 条") {
+		t.Fatalf("break reply = %q", reply)
+	}
+	if len(f.forget.calls) != 1 {
+		t.Fatalf("calls = %+v", f.forget.calls)
+	}
+	if got := f.forget.calls[0]; got != (forgetCall{channelID: "qq-main", scope: channel.ScopeC2C, peerID: "u1", mode: "break"}) {
+		t.Errorf("break call = %+v", got)
+	}
+
+	// Group admin archive.
+	f.router.Execute(ctx, f.req("/forget archive", auth.TierAdmin))
+	if !strings.Contains(f.lastReply(), "已归档") || !strings.Contains(f.lastReply(), "共处理 3 条") {
+		t.Fatalf("archive reply = %q", f.lastReply())
+	}
+	if got := f.forget.calls[len(f.forget.calls)-1]; got.mode != "archive" || got.scope != channel.ScopeGroup || got.peerID != "g1" {
+		t.Errorf("archive call = %+v", got)
+	}
+
+	// delete requires explicit confirm and does not call Forgetter yet.
+	calls := len(f.forget.calls)
+	f.router.Execute(ctx, f.req("/forget delete", auth.TierAdmin))
+	if !strings.Contains(f.lastReply(), "危险操作") || !strings.Contains(f.lastReply(), "/forget delete confirm") {
+		t.Fatalf("delete warning = %q", f.lastReply())
+	}
+	if len(f.forget.calls) != calls {
+		t.Errorf("unconfirmed delete reached forgetter")
+	}
+	f.router.Execute(ctx, f.req("/forget delete confirm", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "已彻底删除") || !strings.Contains(f.lastReply(), "共 3 条") {
+		t.Fatalf("delete reply = %q", f.lastReply())
+	}
+	if got := f.forget.calls[len(f.forget.calls)-1]; got.mode != "delete" {
+		t.Errorf("delete call = %+v", got)
+	}
+
+	// Unknown mode or stray args return usage without calling Forgetter.
+	calls = len(f.forget.calls)
+	for _, text := range []string{"/forget nuke", "/forget archive confirm", "/forget delete confirm extra"} {
+		f.router.Execute(ctx, f.req(text, auth.TierOwner))
+		if !strings.Contains(f.lastReply(), "用法") {
+			t.Errorf("%q reply = %q", text, f.lastReply())
+		}
+	}
+	if len(f.forget.calls) != calls {
+		t.Errorf("usage errors reached forgetter")
+	}
+
+	// Errors surface through the router's failure reply.
+	f.forget.err = errors.New("db down")
+	f.router.Execute(ctx, f.req("/forget", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "命令 /forget 执行失败") {
+		t.Errorf("error reply = %q", f.lastReply())
+	}
+
+	// Missing Forgetter is reported as unavailable.
+	var got string
+	r := command.NewRouter(command.Options{
+		Reply: func(_ context.Context, _ command.Request, text string) error {
+			got = text
+			return nil
+		},
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	command.RegisterBuiltins(r)
+	handled, err := r.Execute(ctx, f.c2cReq("/forget", auth.TierMember))
+	if err != nil || !handled || !strings.Contains(got, "不可用") {
+		t.Errorf("nil forgetter handled=%v err=%v reply=%q", handled, err, got)
 	}
 }
 

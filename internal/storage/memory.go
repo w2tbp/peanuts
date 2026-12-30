@@ -118,10 +118,51 @@ func (db *DB) ChunkCursor(ctx context.Context, sessionID string) (int64, error) 
 	}
 	var cursor int64
 	if err := db.sql.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq_end), 0) FROM mem_chunks WHERE session_id = ?`, sessionID).Scan(&cursor); err != nil {
+		`SELECT MAX(
+		   COALESCE((SELECT MAX(seq_end) FROM mem_chunks WHERE session_id = ?), 0),
+		   COALESCE((SELECT cursor FROM mem_chunk_cursors WHERE session_id = ?), 0)
+		 )`, sessionID, sessionID).Scan(&cursor); err != nil {
 		return 0, fmt.Errorf("storage: chunk cursor: %w", err)
 	}
 	return cursor, nil
+}
+
+// preserveChunkCursorTx records each session's highest chunked seq before
+// chunks are deleted so background backfill never recreates forgotten rows.
+func preserveChunkCursorTx(ctx context.Context, tx *sql.Tx, where string, args []any) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT session_id, MAX(seq_end) FROM mem_chunks WHERE `+where+` AND session_id <> '' GROUP BY session_id`,
+		args...)
+	if err != nil {
+		return err
+	}
+	type mark struct {
+		sessionID string
+		seq       int64
+	}
+	var marks []mark
+	for rows.Next() {
+		var m mark
+		if err := rows.Scan(&m.sessionID, &m.seq); err != nil {
+			rows.Close()
+			return err
+		}
+		marks = append(marks, m)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, m := range marks {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO mem_chunk_cursors (session_id, cursor) VALUES (?, ?)
+			 ON CONFLICT(session_id) DO UPDATE SET cursor = CASE WHEN excluded.cursor > cursor THEN excluded.cursor ELSE cursor END`,
+			m.sessionID, m.seq); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func escapeLike(s string) string {
@@ -380,6 +421,8 @@ type MemoryStats struct {
 	Unattributed    int64
 	Embedded        int64
 	PendingVectors  int64
+	Facts           int64
+	FactsActive     int64
 	LatestCreatedAt time.Time
 	Peers           []PeerMemoryStats
 }
@@ -405,6 +448,11 @@ func (db *DB) MemoryStats(ctx context.Context, model string, dims int) (MemorySt
 	}
 	if latest > 0 {
 		out.LatestCreatedAt = unixTime(latest)
+	}
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) FROM mem_facts`).
+		Scan(&out.Facts, &out.FactsActive); err != nil {
+		return MemoryStats{}, fmt.Errorf("storage: fact stats: %w", err)
 	}
 	rows, err := db.sql.QueryContext(ctx,
 		`SELECT channel_id, scope, peer_id, COUNT(*),
@@ -478,10 +526,21 @@ func (db *DB) DeleteChunksByPeer(ctx context.Context, channelID string, scope ch
 		return 0, fmt.Errorf("storage: delete chunks: empty peer id")
 	}
 	where, args := peerChunkWhere(channelID, scope, peerID)
-	res, err := db.sql.ExecContext(ctx, `DELETE FROM mem_chunks WHERE `+where, args...)
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("storage: delete chunks begin: %w", err)
+	}
+	defer tx.Rollback()
+	if err := preserveChunkCursorTx(ctx, tx, where, args); err != nil {
+		return 0, fmt.Errorf("storage: delete chunks preserve cursor: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM mem_chunks WHERE `+where, args...)
 	if err != nil {
 		return 0, fmt.Errorf("storage: delete chunks by peer: %w", err)
 	}
 	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("storage: delete chunks commit: %w", err)
+	}
 	return n, nil
 }

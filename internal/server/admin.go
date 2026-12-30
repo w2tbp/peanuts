@@ -283,6 +283,8 @@ type MemoryStatsView struct {
 	Unattributed   int64              `json:"unattributed"`
 	Embedded       int64              `json:"embedded"`
 	PendingVectors int64              `json:"pending_vectors"`
+	Facts          int64              `json:"facts"`
+	FactsActive    int64              `json:"facts_active"`
 	LatestAt       *time.Time         `json:"latest_at,omitempty"`
 	Embedder       MemoryEmbedderView `json:"embedder"`
 	Retrieval      map[string]int     `json:"retrieval"`
@@ -810,8 +812,8 @@ func (s *Server) handleMemoryPeerDelete(w http.ResponseWriter, r *http.Request) 
 	if mode == "" {
 		mode = "archive"
 	}
-	if mode != "archive" && mode != "delete" {
-		writeJSON(w, http.StatusBadRequest, errorBody{Error: "mode must be archive or delete"})
+	if mode != "break" && mode != "archive" && mode != "delete" {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "mode must be break, archive or delete"})
 		return
 	}
 	scope := strings.TrimSpace(q.Get("scope"))

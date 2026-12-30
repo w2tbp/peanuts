@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"peanuts/internal/channel"
+	"peanuts/internal/command"
 	"peanuts/internal/config"
 	"peanuts/internal/memory"
 	"peanuts/internal/server"
@@ -28,6 +29,7 @@ var (
 	_ server.PersonaAdmin = (*App)(nil)
 	_ server.MemoryAdmin  = (*App)(nil)
 	_ server.ToolAdmin    = (*App)(nil)
+	_ command.Forgetter   = (*App)(nil)
 )
 
 type personaPaths struct {
@@ -807,6 +809,8 @@ func (a *App) MemoryStats(ctx context.Context) (server.MemoryStatsView, error) {
 		Unattributed:   st.Unattributed,
 		Embedded:       st.Embedded,
 		PendingVectors: st.PendingVectors,
+		Facts:          st.Facts,
+		FactsActive:    st.FactsActive,
 		Embedder:       server.MemoryEmbedderView{Type: ec.Type, Model: ec.Model, Dims: ec.Dims},
 		Retrieval: map[string]int{
 			"top_k": cfg.Memory.Retrieval.TopK,
@@ -848,14 +852,35 @@ func (a *App) DeleteMemoryPeer(ctx context.Context, peerID, mode, channelID, sco
 	default:
 		return 0, server.NewBadRequest("invalid scope")
 	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
-	case "archive":
-		return a.db.ArchiveChunksByPeer(ctx, strings.TrimSpace(channelID), sc, peerID)
-	case "delete":
-		return a.db.DeleteChunksByPeer(ctx, strings.TrimSpace(channelID), sc, peerID)
+	case "break", "archive", "delete":
 	default:
-		return 0, server.NewBadRequest("mode must be archive or delete")
+		return 0, server.NewBadRequest("mode must be break, archive or delete")
 	}
+	if a.memoryMgr == nil {
+		return 0, memory.ErrUnavailable
+	}
+	res, err := a.memoryMgr.Forget(ctx, strings.TrimSpace(channelID), sc, peerID, memory.ForgetMode(mode))
+	if err != nil {
+		if errors.Is(err, memory.ErrInvalid) {
+			return 0, server.NewBadRequest(err.Error())
+		}
+		return 0, err
+	}
+	return res.Total(), nil
+}
+
+// ForgetPeer implements command.Forgetter.
+func (a *App) ForgetPeer(ctx context.Context, channelID string, scope channel.Scope, peerID, mode string) (command.ForgetResult, error) {
+	if a.memoryMgr == nil {
+		return command.ForgetResult{}, memory.ErrUnavailable
+	}
+	res, err := a.memoryMgr.Forget(ctx, channelID, scope, peerID, memory.ForgetMode(mode))
+	if err != nil {
+		return command.ForgetResult{}, err
+	}
+	return command.ForgetResult{Chunks: res.Chunks, Facts: res.Facts, Diaries: res.Diaries}, nil
 }
 
 // Tools implements server.ToolAdmin.

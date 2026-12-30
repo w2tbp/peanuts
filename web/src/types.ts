@@ -234,6 +234,8 @@ export interface MemoryStatsResponse {
   unattributed: number
   embedded: number
   pending_vectors: number
+  facts: number
+  facts_active: number
   latest_at?: string
   embedder: MemoryEmbedderView
   retrieval: Record<string, number>

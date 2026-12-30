@@ -129,7 +129,7 @@ func (f *fakeAdmin) MemorySearch(_ context.Context, q server.MemorySearchQuery) 
 }
 
 func (f *fakeAdmin) MemoryStats(context.Context) (server.MemoryStatsView, error) {
-	return server.MemoryStatsView{Enabled: true}, nil
+	return server.MemoryStatsView{Enabled: true, Facts: 3, FactsActive: 2}, nil
 }
 
 func (f *fakeAdmin) DeleteMemoryPeer(_ context.Context, peerID, mode, channelID, scope string) (int64, error) {
@@ -466,9 +466,16 @@ func TestAdminSessionsPersonaMemoryTools(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"peers":[]`) {
 		t.Errorf("memory stats = %d %s", rec.Code, rec.Body.String())
 	}
+	if !strings.Contains(rec.Body.String(), `"facts":3`) || !strings.Contains(rec.Body.String(), `"facts_active":2`) {
+		t.Errorf("memory stats missing fact counts: %s", rec.Body.String())
+	}
 	rec = doJSON(t, h, http.MethodDelete, "/api/v1/memory/peer/u1?scope=group&channel=qq-main", testToken, nil)
 	if rec.Code != http.StatusOK || admin.peerDelete != [4]string{"u1", "archive", "qq-main", "group"} {
 		t.Errorf("peer delete = %d %v", rec.Code, admin.peerDelete)
+	}
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/memory/peer/u2?mode=break&scope=c2c&channel=qq-main", testToken, nil)
+	if rec.Code != http.StatusOK || admin.peerDelete != [4]string{"u2", "break", "qq-main", "c2c"} {
+		t.Errorf("peer break = %d %v", rec.Code, admin.peerDelete)
 	}
 	rec = doJSON(t, h, http.MethodDelete, "/api/v1/memory/peer/u1?mode=nuke", testToken, nil)
 	if rec.Code != http.StatusBadRequest {

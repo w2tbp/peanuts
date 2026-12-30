@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"peanuts/internal/channel"
+	"peanuts/internal/memory"
 	"peanuts/internal/session"
 )
 
@@ -268,5 +269,179 @@ func TestMemoryDisabledByConfig(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if cur, err := env.app.db.ChunkCursor(ctx, sess.ID); err != nil || cur != 0 {
 		t.Fatalf("disabled memory should not backfill: cursor=%d err=%v", cur, err)
+	}
+}
+
+func lastToolMessage(call llmCall) string {
+	for i := len(call.Messages) - 1; i >= 0; i-- {
+		if call.Messages[i].Role == "tool" {
+			return call.Messages[i].text()
+		}
+	}
+	return ""
+}
+
+func systemPrompt(call llmCall) string {
+	for _, m := range call.Messages {
+		if m.Role == "system" {
+			return m.text()
+		}
+	}
+	return ""
+}
+
+func TestMemoryNoteSearchForgetEndToEnd(t *testing.T) {
+	env := newTestEnv(t, nil)
+	noteArgs, _ := json.Marshal(map[string]any{
+		"content": "用户喜欢草莓蛋糕", "subject": "用户", "predicate": "喜欢", "object": "草莓蛋糕", "importance": 0.9,
+	})
+	searchArgs, _ := json.Marshal(map[string]any{"query": "草莓", "top_k": 3})
+	env.llm.mu.Lock()
+	env.llm.toolHook = func(call llmCall) (fakeToolCall, bool) {
+		for _, m := range call.Messages {
+			if m.Role == "tool" {
+				return fakeToolCall{}, false
+			}
+		}
+		switch lastUserText(call.Messages) {
+		case "记一下":
+			return fakeToolCall{Name: "memory_note", Args: string(noteArgs)}, true
+		case "查一下笔记":
+			return fakeToolCall{Name: "memory_search", Args: string(searchArgs)}, true
+		}
+		return fakeToolCall{}, false
+	}
+	env.llm.mu.Unlock()
+
+	cancel, errc := env.start()
+	defer env.stop(cancel, errc)
+	ctx := t.Context()
+
+	// Owner records a note through memory_note.
+	env.adapter.events <- c2cEvent("e1", "owner-1", "owner-1", "主人", "记一下", "m1")
+	if out := waitOutbound(t, env.adapter); out.Text != "回复:记一下" {
+		t.Fatalf("note reply = %q", out.Text)
+	}
+	calls := env.llm.callsCopy()
+	if len(calls) != 2 {
+		t.Fatalf("note llm calls = %d, want 2", len(calls))
+	}
+	if !strings.Contains(string(calls[0].Tools), `"memory_note"`) || !strings.Contains(string(calls[0].Tools), `"memory_search"`) {
+		t.Errorf("owner tools missing memory tools: %s", calls[0].Tools)
+	}
+	toolText := lastToolMessage(calls[len(calls)-1])
+	if !strings.Contains(toolText, "已记住") || !strings.Contains(toolText, "#1") || !strings.Contains(toolText, "用户喜欢草莓蛋糕") {
+		t.Fatalf("memory_note tool result = %q", toolText)
+	}
+	stats, err := env.app.MemoryStats(ctx)
+	if err != nil || stats.Facts != 1 || stats.FactsActive != 1 {
+		t.Fatalf("stats after note = %+v, %v", stats, err)
+	}
+
+	// The stored note is recalled into the owner's system prompt.
+	env.adapter.events <- c2cEvent("e2", "owner-1", "owner-1", "主人", "草莓蛋糕", "m2")
+	if out := waitOutbound(t, env.adapter); out.Text != "回复:草莓蛋糕" {
+		t.Fatalf("recall reply = %q", out.Text)
+	}
+	calls = env.llm.callsCopy()
+	if len(calls) != 3 {
+		t.Fatalf("recall llm calls = %d, want 3", len(calls))
+	}
+	sys := systemPrompt(calls[2])
+	if !strings.Contains(sys, "<memory>") || !strings.Contains(sys, "（笔记）用户喜欢草莓蛋糕") {
+		t.Errorf("owner prompt missing recalled note: %q", sys)
+	}
+
+	// Another member sees neither the note nor the owner-only memory tools.
+	env.adapter.events <- c2cEvent("e3", "u1", "u1", "小明", "草莓蛋糕", "m3")
+	if out := waitOutbound(t, env.adapter); out.Text != "回复:草莓蛋糕" {
+		t.Fatalf("member reply = %q", out.Text)
+	}
+	calls = env.llm.callsCopy()
+	if len(calls) != 4 {
+		t.Fatalf("member llm calls = %d, want 4", len(calls))
+	}
+	memberCall := calls[3]
+	if msys := systemPrompt(memberCall); strings.Contains(msys, "用户喜欢草莓蛋糕") || strings.Contains(msys, "（笔记）") {
+		t.Errorf("member prompt leaked owner note: %q", msys)
+	}
+	if strings.Contains(string(memberCall.Tools), `"memory_note"`) || strings.Contains(string(memberCall.Tools), `"memory_search"`) {
+		t.Errorf("member tools expose owner-only memory tools: %s", memberCall.Tools)
+	}
+	if !strings.Contains(string(memberCall.Tools), `"recall"`) {
+		t.Errorf("member tools missing recall: %s", memberCall.Tools)
+	}
+
+	// memory_search returns formatted notes without internal source labels.
+	env.adapter.events <- c2cEvent("e4", "owner-1", "owner-1", "主人", "查一下笔记", "m4")
+	if out := waitOutbound(t, env.adapter); out.Text != "回复:查一下笔记" {
+		t.Fatalf("search reply = %q", out.Text)
+	}
+	calls = env.llm.callsCopy()
+	if len(calls) != 6 {
+		t.Fatalf("search llm calls = %d, want 6", len(calls))
+	}
+	toolText = lastToolMessage(calls[len(calls)-1])
+	if !strings.Contains(toolText, "以下是记住的笔记与事实") || !strings.Contains(toolText, "用户喜欢草莓蛋糕") {
+		t.Errorf("memory_search tool result = %q", toolText)
+	}
+	if strings.Contains(toolText, "来源") {
+		t.Errorf("memory_search leaked source label: %q", toolText)
+	}
+
+	// /forget break hides the note from recall and search without calling the LLM.
+	beforeLLM := len(env.llm.callsCopy())
+	env.adapter.events <- c2cEvent("e5", "owner-1", "owner-1", "主人", "/forget", "m5")
+	out := waitOutbound(t, env.adapter)
+	if !strings.Contains(out.Text, "已断链") || !strings.Contains(out.Text, "共处理") {
+		t.Fatalf("/forget reply = %q", out.Text)
+	}
+	if got := len(env.llm.callsCopy()); got != beforeLLM {
+		t.Errorf("/forget reached llm: calls %d -> %d", beforeLLM, got)
+	}
+	stats, err = env.app.MemoryStats(ctx)
+	if err != nil || stats.Facts != 1 || stats.FactsActive != 0 {
+		t.Fatalf("stats after break = %+v, %v", stats, err)
+	}
+	facts, err := env.app.memoryMgr.SearchFacts(ctx, memory.Query{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "owner-1", Text: "草莓", TopK: 3,
+	})
+	if err != nil || len(facts) != 0 {
+		t.Errorf("facts after break = %+v, %v", facts, err)
+	}
+
+	// /forget delete requires confirmation, then removes the note and chunks.
+	env.adapter.events <- c2cEvent("e6", "owner-1", "owner-1", "主人", "/forget delete", "m6")
+	out = waitOutbound(t, env.adapter)
+	if !strings.Contains(out.Text, "危险操作") || !strings.Contains(out.Text, "/forget delete confirm") {
+		t.Fatalf("delete warning = %q", out.Text)
+	}
+	if got := len(env.llm.callsCopy()); got != beforeLLM {
+		t.Errorf("unconfirmed delete reached llm: %d", got)
+	}
+	env.adapter.events <- c2cEvent("e7", "owner-1", "owner-1", "主人", "/forget delete confirm", "m7")
+	out = waitOutbound(t, env.adapter)
+	if !strings.Contains(out.Text, "已彻底删除") {
+		t.Fatalf("delete confirm reply = %q", out.Text)
+	}
+	if got := len(env.llm.callsCopy()); got != beforeLLM {
+		t.Errorf("delete reached llm: %d", got)
+	}
+	stats, err = env.app.MemoryStats(ctx)
+	if err != nil || stats.Facts != 0 || stats.FactsActive != 0 {
+		t.Fatalf("stats after delete = %+v, %v", stats, err)
+	}
+
+	// A later turn works normally and never sees the deleted note.
+	env.adapter.events <- c2cEvent("e8", "owner-1", "owner-1", "主人", "草莓蛋糕", "m8")
+	if out := waitOutbound(t, env.adapter); out.Text != "回复:草莓蛋糕" {
+		t.Fatalf("post-delete reply = %q", out.Text)
+	}
+	calls = env.llm.callsCopy()
+	if len(calls) != beforeLLM+1 {
+		t.Fatalf("post-delete llm calls = %d, want %d", len(calls), beforeLLM+1)
+	}
+	if sys := systemPrompt(calls[len(calls)-1]); strings.Contains(sys, "用户喜欢草莓蛋糕") || strings.Contains(sys, "（笔记）") {
+		t.Errorf("deleted note still recalled: %q", sys)
 	}
 }

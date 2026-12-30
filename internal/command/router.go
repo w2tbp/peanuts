@@ -60,6 +60,22 @@ type PresetCatalog interface {
 	Presets() []PresetInfo
 }
 
+// ForgetResult counts the memory records touched by /forget.
+type ForgetResult struct {
+	Chunks  int64
+	Facts   int64
+	Diaries int64
+}
+
+func (r ForgetResult) Total() int64 {
+	return r.Chunks + r.Facts + r.Diaries
+}
+
+// Forgetter applies a forget mode (break/archive/delete) to one peer.
+type Forgetter interface {
+	ForgetPeer(ctx context.Context, channelID string, scope channel.Scope, peerID, mode string) (ForgetResult, error)
+}
+
 // Options wires the router's collaborators.
 type Options struct {
 	Sessions Sessions
@@ -67,6 +83,7 @@ type Options struct {
 	Models   ModelCatalog
 	Presets  PresetCatalog
 	Usage    usage.StatsStore
+	Forget   Forgetter
 	// Reply delivers a command reply (typically via channel.Dispatcher using
 	// req.ReplyRef as the passive anchor).
 	Reply  func(ctx context.Context, req Request, text string) error

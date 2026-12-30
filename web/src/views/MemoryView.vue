@@ -78,12 +78,14 @@ function resetSearch() {
   searchError.value = ''
 }
 
-async function actPeer(p: MemoryPeerStat, mode: 'archive' | 'delete') {
+async function actPeer(p: MemoryPeerStat, mode: 'break' | 'archive' | 'delete') {
   if (acting.value) return
   const confirmMsg =
-    mode === 'archive'
-      ? `将归档 ${p.peer_id} 的记忆：归档后不再参与召回，但数据仍保留。确定继续？`
-      : `将彻底删除 ${p.peer_id} 的 ${p.chunks} 条记忆，此操作不可恢复。确定继续？`
+    mode === 'break'
+      ? `将断链 ${p.peer_id} 的记忆：断链后不再被提起，数据仍保留、可恢复。确定继续？`
+      : mode === 'archive'
+        ? `将归档 ${p.peer_id} 的记忆：归档后不再参与召回，但数据仍保留。确定继续？`
+        : `将彻底删除 ${p.peer_id} 的 ${p.chunks} 条切片及相关笔记，此操作不可恢复。确定继续？`
   if (!window.confirm(confirmMsg)) return
   acting.value = `${peerKey(p)}:${mode}`
   statsError.value = ''
@@ -95,7 +97,8 @@ async function actPeer(p: MemoryPeerStat, mode: 'archive' | 'delete') {
       `/api/v1/memory/peer/${encodeURIComponent(p.peer_id)}?${params.toString()}`,
       { method: 'DELETE' },
     )
-    message.success(mode === 'archive' ? `已归档 ${res.affected} 条记忆` : `已删除 ${res.affected} 条记忆`)
+    const verb = mode === 'break' ? '已断链' : mode === 'archive' ? '已归档' : '已删除'
+    message.success(`${verb} ${res.affected} 条记忆`)
     await loadStats()
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) return
@@ -131,7 +134,10 @@ async function actPeer(p: MemoryPeerStat, mode: 'archive' | 'delete') {
         <div class="card">
           <div class="card-title">切片总数</div>
           <div class="stat-value">{{ stats.total }}</div>
-          <div class="stat-sub">活跃 {{ stats.active }} · 归档 {{ stats.archived }}</div>
+          <div class="stat-sub">
+            活跃 {{ stats.active }} · 归档 {{ stats.archived }}
+            <template v-if="stats.facts"> · 笔记 {{ stats.facts }}（活跃 {{ stats.facts_active }}）</template>
+          </div>
         </div>
         <div class="card">
           <div class="card-title">向量化</div>
@@ -168,6 +174,14 @@ async function actPeer(p: MemoryPeerStat, mode: 'archive' | 'delete') {
               <template v-if="p.last_at"> · 最近 {{ formatTime(p.last_at) }}</template>
             </div>
             <div class="peer-actions">
+              <n-button
+                size="tiny"
+                :loading="acting === peerKey(p) + ':break'"
+                :disabled="!!acting"
+                @click="actPeer(p, 'break')"
+              >
+                断链
+              </n-button>
               <n-button
                 size="tiny"
                 :loading="acting === peerKey(p) + ':archive'"

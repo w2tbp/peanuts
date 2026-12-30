@@ -560,3 +560,93 @@ func TestAdminMemorySearchStatsAndPeerDelete(t *testing.T) {
 	_, err = a.DeleteMemoryPeer(ctx, "u1", "archive", "", "bad")
 	requireAdminError(t, err, http.StatusBadRequest, "", "")
 }
+
+func TestAdminMemoryForgetModesWithFacts(t *testing.T) {
+	env := newTestEnv(t, nil)
+	defer env.app.Close()
+	a := env.app
+	ctx := t.Context()
+	at := time.Date(2026, 4, 2, 8, 0, 0, 0, time.UTC)
+	seed := func(peer string) {
+		t.Helper()
+		if _, err := a.db.InsertChunk(ctx, memory.Chunk{
+			ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: peer,
+			SessionID: "s-" + peer, SeqStart: 1, SeqEnd: 2, Text: peer + " 的草莓记忆",
+			Status: memory.StatusActive, CreatedAt: at,
+		}); err != nil {
+			t.Fatalf("InsertChunk %s: %v", peer, err)
+		}
+		if _, err := a.db.InsertFact(ctx, memory.Fact{
+			ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: peer,
+			Statement: peer + " 喜欢草莓", Status: memory.StatusActive, CreatedAt: at, UpdatedAt: at,
+		}); err != nil {
+			t.Fatalf("InsertFact %s: %v", peer, err)
+		}
+	}
+	seed("u1")
+	seed("u2")
+	seed("u3")
+
+	stats, err := a.MemoryStats(ctx)
+	if err != nil || stats.Facts != 3 || stats.FactsActive != 3 {
+		t.Fatalf("stats before = %+v, %v", stats, err)
+	}
+	search := func(peer string) []memory.Fact {
+		t.Helper()
+		facts, err := a.memoryMgr.SearchFacts(ctx, memory.Query{
+			ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: peer, Text: "草莓", TopK: 5,
+		})
+		if err != nil {
+			t.Fatalf("SearchFacts %s: %v", peer, err)
+		}
+		return facts
+	}
+
+	// break: rows retained but hidden from recall/search.
+	n, err := a.DeleteMemoryPeer(ctx, "u1", "break", "qq-main", "c2c")
+	if err != nil || n != 2 {
+		t.Fatalf("break u1 = %d, %v", n, err)
+	}
+	if facts := search("u1"); len(facts) != 0 {
+		t.Errorf("u1 facts after break = %+v", facts)
+	}
+	if facts := search("u2"); len(facts) != 1 || facts[0].Statement != "u2 喜欢草莓" {
+		t.Errorf("u2 facts after u1 break = %+v", facts)
+	}
+	stats, _ = a.MemoryStats(ctx)
+	if stats.Total != 3 || stats.Active != 2 || stats.Facts != 3 || stats.FactsActive != 2 {
+		t.Errorf("stats after break = %+v", stats)
+	}
+
+	// archive: snapshot retained but hidden.
+	n, err = a.DeleteMemoryPeer(ctx, "u2", "archive", "qq-main", "c2c")
+	if err != nil || n != 2 {
+		t.Fatalf("archive u2 = %d, %v", n, err)
+	}
+	if facts := search("u2"); len(facts) != 0 {
+		t.Errorf("u2 facts after archive = %+v", facts)
+	}
+	stats, _ = a.MemoryStats(ctx)
+	if stats.Total != 3 || stats.Active != 1 || stats.Archived != 1 || stats.Facts != 3 || stats.FactsActive != 1 {
+		t.Errorf("stats after archive = %+v", stats)
+	}
+
+	// delete (mode normalized): rows removed completely.
+	n, err = a.DeleteMemoryPeer(ctx, "u3", " DELETE ", "qq-main", "c2c")
+	if err != nil || n != 2 {
+		t.Fatalf("delete u3 = %d, %v", n, err)
+	}
+	if facts := search("u3"); len(facts) != 0 {
+		t.Errorf("u3 facts after delete = %+v", facts)
+	}
+	stats, _ = a.MemoryStats(ctx)
+	if stats.Total != 2 || stats.Active != 0 || stats.Archived != 1 || stats.Facts != 2 || stats.FactsActive != 0 {
+		t.Errorf("stats after delete = %+v", stats)
+	}
+
+	_, err = a.DeleteMemoryPeer(ctx, "u1", "nuke", "", "")
+	ae := requireAdminError(t, err, http.StatusBadRequest, "", "")
+	if ae.Message != "mode must be break, archive or delete" {
+		t.Errorf("invalid mode message = %q", ae.Message)
+	}
+}

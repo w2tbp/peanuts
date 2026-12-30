@@ -256,21 +256,27 @@ func FormatResult(r Result) string {
 		return "无法确定当前会话归属，不能召回记忆。"
 	case r.NoTerms:
 		return "查询词太短或没有可用的关键词，请换用更具体的关键词再试。"
-	case len(r.Hits) == 0:
+	case len(r.Hits) == 0 && len(r.Facts) == 0:
 		if r.Degraded {
 			return "没有找到相关的记忆片段（语义检索暂不可用，本次仅按关键词匹配）。"
 		}
 		return "没有找到相关的记忆片段。不要编造之前说过的话。"
 	}
-	header := "以下是从过往对话中召回的片段（按相关度排序）："
+	header := "以下是从过往对话中召回的片段与笔记（按相关度排序）："
 	if r.Degraded {
-		header = "以下是按关键词召回到的记忆片段（语义检索暂不可用）："
+		header = "以下是按关键词召回到的记忆片段与笔记（语义检索暂不可用）："
+	}
+	blocks := make([]string, 0, len(r.Facts)+len(r.Hits))
+	for _, f := range r.Facts {
+		blocks = append(blocks, formatFact(f))
+	}
+	for _, h := range r.Hits {
+		blocks = append(blocks, formatHit(h))
 	}
 	var b strings.Builder
 	b.WriteString(header)
 	budget := MaxReturnRunes - utf8.RuneCountInString(header)
-	for i, h := range r.Hits {
-		block := formatHit(h)
+	for i, block := range blocks {
 		cost := utf8.RuneCountInString(block) + 2
 		if cost > budget {
 			if i == 0 && budget > 32 {
@@ -286,6 +292,57 @@ func FormatResult(r Result) string {
 		b.WriteString("\n\n")
 		b.WriteString(block)
 		budget -= cost
+	}
+	return b.String()
+}
+
+func formatFact(f Fact) string {
+	when := "时间未知"
+	if !f.CreatedAt.IsZero() {
+		when = f.CreatedAt.Local().Format("2006-01-02 15:04")
+	}
+	text := clipRunes(strings.TrimSpace(f.Statement), MaxFragmentRunes)
+	return "[" + when + "]（笔记）\n" + text
+}
+
+// FormatFacts renders fact search results for the memory_search tool.
+func FormatFacts(facts []Fact) string {
+	if len(facts) == 0 {
+		return "没有找到相关的记忆笔记。不要编造。"
+	}
+	header := "以下是记住的笔记与事实（按重要度排序）："
+	var b strings.Builder
+	b.WriteString(header)
+	budget := MaxReturnRunes - utf8.RuneCountInString(header)
+	written := 0
+	for i, f := range facts {
+		text := strings.TrimSpace(f.Statement)
+		if text == "" {
+			continue
+		}
+		when := "时间未知"
+		if !f.CreatedAt.IsZero() {
+			when = f.CreatedAt.Local().Format("2006-01-02 15:04")
+		}
+		line := "- [" + when + "] " + clipRunes(text, MaxFragmentRunes)
+		cost := utf8.RuneCountInString(line) + 1
+		if cost > budget {
+			if written == 0 && budget > 32 {
+				b.WriteString("\n")
+				b.WriteString(clipRunes(line, budget-8))
+				written++
+			} else if written > 0 && i > 0 {
+				b.WriteString("\n……（更多笔记已省略）")
+			}
+			break
+		}
+		b.WriteString("\n")
+		b.WriteString(line)
+		budget -= cost
+		written++
+	}
+	if written == 0 {
+		return "没有找到相关的记忆笔记。不要编造。"
 	}
 	return b.String()
 }
@@ -324,40 +381,57 @@ func sourceLabel(sources []string) string {
 // PromptBlock renders recalled snippets as a <memory> block for the system
 // prompt. It returns "" when there is nothing to inject.
 func PromptBlock(r Result) string {
-	if r.Disabled || r.NoPeer || len(r.Hits) == 0 {
+	if r.Disabled || r.NoPeer || (len(r.Hits) == 0 && len(r.Facts) == 0) {
 		return ""
 	}
-	lines := make([]string, 0, len(r.Hits))
+	lines := make([]string, 0, len(r.Facts)+len(r.Hits))
 	used := 0
-	for _, h := range r.Hits {
-		text := strings.TrimSpace(h.Text)
+	addLine := func(when, label, raw string) bool {
+		text := strings.TrimSpace(raw)
 		if text == "" {
-			continue
+			return true
 		}
 		text = strings.ReplaceAll(text, "\r\n", "\n")
 		text = strings.ReplaceAll(text, "\n", " / ")
 		text = clipRunes(text, MaxFragmentRunes)
-		when := "时间未知"
-		if !h.CreatedAt.IsZero() {
-			when = h.CreatedAt.Local().Format("2006-01-02 15:04")
-		}
-		line := "- [" + when + "] " + text
+		line := "- [" + when + "] " + label + text
 		cost := utf8.RuneCountInString(line)
 		if used+cost > MaxPromptRunes {
 			if len(lines) == 0 && MaxPromptRunes > 32 {
 				lines = append(lines, clipRunes(line, MaxPromptRunes-8))
 			}
-			break
+			return false
 		}
 		lines = append(lines, line)
 		used += cost
+		return true
+	}
+	for _, f := range r.Facts {
+		when := "时间未知"
+		if !f.CreatedAt.IsZero() {
+			when = f.CreatedAt.Local().Format("2006-01-02 15:04")
+		}
+		if !addLine(when, "（笔记）", f.Statement) {
+			break
+		}
+	}
+	if used < MaxPromptRunes {
+		for _, h := range r.Hits {
+			when := "时间未知"
+			if !h.CreatedAt.IsZero() {
+				when = h.CreatedAt.Local().Format("2006-01-02 15:04")
+			}
+			if !addLine(when, "", h.Text) {
+				break
+			}
+		}
 	}
 	if len(lines) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("<memory>\n")
-	b.WriteString("以下是从过往对话中召回的片段（带时间，仅供参考；不确定时不要当作事实）：\n")
+	b.WriteString("以下是从过往对话中召回的片段与笔记（带时间，仅供参考；不确定时不要当作事实）：\n")
 	for _, l := range lines {
 		b.WriteString(l)
 		b.WriteByte('\n')

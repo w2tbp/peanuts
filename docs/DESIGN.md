@@ -958,7 +958,7 @@ schedule:
 - **构建**：`CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o peanuts ./cmd/peanuts`；前端 `cd web && pnpm build` 后 Go 侧 embed。
 - **systemd**：`deploy/peanuts.service`（`Restart=always`、`MemoryMax=256M`、`WorkingDirectory=/opt/peanuts`、`EnvironmentFile` 放密钥）。
 - **Docker**：多阶段构建（node 构建前端 → golang 构建 → `FROM gcr.io/distroless/static-debian12` 或 alpine，体积约 20–30MB 镜像），`deploy/Dockerfile` + `docker-compose.yml`，挂载 `./data`。
-- **内存预算**（目标值，P0 完成后实测校准）：
+- **内存预算**（目标值，P0 已完成实测校准，见下）：
 
 | 项 | 空闲 | 正常对话 | 高峰（记忆巩固 + 多会话并发） |
 |---|---|---|---|
@@ -967,6 +967,7 @@ schedule:
 | 前端静态资源 | embed（~1–2MB 二进制增量） | — | — |
 | 外部服务 | 无（不需要 QQ 客户端/Python/Node 常驻） | — | LLM/嵌入为外部 API 调用 |
 
+- **P0 实测（2026-12-30，Windows amd64，`CGO_ENABLED=0` 静态二进制 12.4MB 含内嵌前端，`channels: []`，无请求）**：空闲 30s 时进程 WorkingSet 16.5MB（Private 49.9MB，含可执行映像映射），`/api/v1/status` 报告 `heap_alloc=2.2MB`、`sys=11.0MB`、8 goroutines；调试对话两轮后 WorkingSet 15.4MB、`heap_alloc=1.6MB`。满足空闲 ≤ 80MB。Linux 宿主机与真实 QQ 通道流量待上线复测（差异仅为适配器少量 goroutine 与收发缓冲）。
 - 网络出站：`api.sgroup.qq.com`、`bots.qq.com`、LLM/Embedding 上游。
 - 向量不常驻内存：召回按 peer 流式扫描 + TopK 小顶堆，单次查询内存 KB 级（见 §5.7），因此 `mem_chunks` 增长不影响常驻内存水位。
 

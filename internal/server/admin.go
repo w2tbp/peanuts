@@ -317,6 +317,8 @@ type ToolView struct {
 	Description string   `json:"description"`
 	MinTier     string   `json:"min_tier"`
 	Scopes      []string `json:"scopes"`
+	Source      string   `json:"source,omitempty"`
+	Extension   string   `json:"extension,omitempty"`
 }
 
 // ToolAdmin lists registered tools.

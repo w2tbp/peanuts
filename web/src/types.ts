@@ -258,6 +258,62 @@ export interface ToolView {
   description: string
   min_tier: string
   scopes: string[]
+  source?: string
+  extension?: string
+}
+
+export interface ExtensionToolView {
+  name: string
+  tool: string
+  description: string
+  input_schema?: unknown
+  min_tier: string
+  scopes: string[]
+  enabled: boolean
+  configured: boolean
+  default_min_tier: string
+  default_scopes: string[]
+}
+
+export interface ExtensionView {
+  name: string
+  description?: string
+  transport: string
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  url?: string
+  config_schema?: Record<string, any>
+  config?: Record<string, any>
+  enabled: boolean
+  status: string
+  last_error?: string
+  tools: ExtensionToolView[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ExtensionRequest {
+  name: string
+  description?: string
+  transport: string
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  url?: string
+  config_schema?: Record<string, any>
+  config?: Record<string, any>
+  enabled?: boolean
+}
+
+export interface ExtensionToolPatch {
+  min_tier?: string
+  scopes?: string[]
+  enabled?: boolean
+}
+
+export interface ExtensionsResponse {
+  extensions: ExtensionView[]
 }
 
 

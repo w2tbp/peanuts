@@ -23,6 +23,7 @@ import (
 	"peanuts/internal/channel/qqofficial"
 	"peanuts/internal/command"
 	"peanuts/internal/config"
+	"peanuts/internal/extension"
 	"peanuts/internal/interaction"
 	"peanuts/internal/kernel"
 	"peanuts/internal/media"
@@ -74,6 +75,9 @@ type App struct {
 	memoryMgr      *memory.Service
 	prompts        *interaction.Manager
 	tools          *tool.MemoryRegistry
+	extMgr         *extension.Manager
+	extToolsMu     sync.Mutex
+	extToolNames   map[string]bool
 	stickers       *sticker.Library
 	persona        *persona.FileLoader
 	personaFiles   personaPaths
@@ -312,6 +316,17 @@ func New(ctx context.Context, opts Options) (*App, error) {
 			Describer: visionDescriber,
 		})
 	}
+	extMgr, err := extension.NewManager(baseCtx, extension.Options{
+		Store:    db,
+		Logger:   log.With("component", "extension"),
+		Version:  opts.Version,
+		OnChange: a.onExtensionsChanged,
+	})
+	if err != nil {
+		baseCancel()
+		return nil, fmt.Errorf("app: init extensions: %w", err)
+	}
+	a.extMgr = extMgr
 
 	a.sessions = session.NewManager(baseCtx, db, session.Options{
 		MaxQueue: cfg.Agent.MaxQueue,
@@ -411,27 +426,28 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	a.server = server.New(server.Options{
-		Addr:         cfg.Server.Listen,
-		Token:        token,
-		Version:      opts.Version,
-		Ring:         ring,
-		Channels:     a.channelStatuses,
-		WarningsFn:   a.currentWarnings,
-		Binder:       a,
-		Debug:        a,
-		ConfigAdmin:  a,
-		ChannelAdmin: a,
-		SessionAdmin: a,
-		PersonaAdmin: a,
-		MemoryAdmin:  a,
-		ToolAdmin:    a,
-		StickerAdmin: a,
-		MediaAdmin:   a,
-		UsageAdmin:   a,
-		JobAdmin:     a,
-		Static:       web.Dist(),
-		Logger:       log,
-		StartedAt:    a.startedAt,
+		Addr:           cfg.Server.Listen,
+		Token:          token,
+		Version:        opts.Version,
+		Ring:           ring,
+		Channels:       a.channelStatuses,
+		WarningsFn:     a.currentWarnings,
+		Binder:         a,
+		Debug:          a,
+		ConfigAdmin:    a,
+		ChannelAdmin:   a,
+		SessionAdmin:   a,
+		PersonaAdmin:   a,
+		MemoryAdmin:    a,
+		ToolAdmin:      a,
+		StickerAdmin:   a,
+		MediaAdmin:     a,
+		UsageAdmin:     a,
+		JobAdmin:       a,
+		ExtensionAdmin: a,
+		Static:         web.Dist(),
+		Logger:         log,
+		StartedAt:      a.startedAt,
 	})
 
 	success = true
@@ -759,6 +775,9 @@ func (a *App) Run(ctx context.Context) error {
 		a.startChannelLocked(runCtx, cr)
 	}
 	a.chMu.Unlock()
+	if a.extMgr != nil {
+		a.extMgr.Start(runCtx)
+	}
 
 	a.wg.Add(2)
 	go func() {
@@ -811,6 +830,9 @@ func (a *App) Close() error {
 			a.sessions.Close()
 		}
 		a.wg.Wait()
+		if a.extMgr != nil {
+			_ = a.extMgr.Close()
+		}
 		if a.provider != nil {
 			a.provider.Wait()
 		}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"peanuts/internal/server"
 )
@@ -39,6 +40,12 @@ type fakeAdmin struct {
 	jobDelete    string
 	jobRun       server.JobRunView
 	jobErr       error
+
+	extName  string
+	extReq   server.ExtensionRequest
+	extPatch server.ExtensionToolPatch
+	extAct   string
+	extErr   error
 }
 
 func (f *fakeAdmin) Config() server.ConfigView {
@@ -267,6 +274,83 @@ func (f *fakeAdmin) RunJob(_ context.Context, id string) (server.JobRunView, err
 	return f.jobRun, nil
 }
 
+func (f *fakeAdmin) Extensions(context.Context) ([]server.ExtensionView, error) {
+	if f.extErr != nil {
+		return nil, f.extErr
+	}
+	return []server.ExtensionView{{
+		Name: "helper", Transport: "stdio", Enabled: true, Status: "ready",
+		Tools:     []server.ExtensionToolView{{Name: "mcp_helper_echo", Tool: "echo"}},
+		CreatedAt: time.Unix(1700000000, 0), UpdatedAt: time.Unix(1700000060, 0),
+	}}, nil
+}
+
+func (f *fakeAdmin) extView(name, status string) server.ExtensionView {
+	return server.ExtensionView{Name: name, Transport: "stdio", Enabled: status == "ready", Status: status}
+}
+
+func (f *fakeAdmin) InstallExtension(_ context.Context, req server.ExtensionRequest) (server.ExtensionView, error) {
+	f.extReq = req
+	if f.extErr != nil {
+		return server.ExtensionView{}, f.extErr
+	}
+	status := "disabled"
+	if req.Enabled != nil && *req.Enabled {
+		status = "ready"
+	}
+	return f.extView(req.Name, status), nil
+}
+
+func (f *fakeAdmin) UpdateExtension(_ context.Context, name string, req server.ExtensionRequest) (server.ExtensionView, error) {
+	f.extName = name
+	f.extReq = req
+	if f.extErr != nil {
+		return server.ExtensionView{}, f.extErr
+	}
+	return f.extView(name, "stopped"), nil
+}
+
+func (f *fakeAdmin) UninstallExtension(_ context.Context, name string) error {
+	f.extName = name
+	return f.extErr
+}
+
+func (f *fakeAdmin) EnableExtension(_ context.Context, name string) (server.ExtensionView, error) {
+	f.extName, f.extAct = name, "enable"
+	if f.extErr != nil {
+		return server.ExtensionView{}, f.extErr
+	}
+	return f.extView(name, "ready"), nil
+}
+
+func (f *fakeAdmin) DisableExtension(_ context.Context, name string) (server.ExtensionView, error) {
+	f.extName, f.extAct = name, "disable"
+	if f.extErr != nil {
+		return server.ExtensionView{}, f.extErr
+	}
+	return f.extView(name, "disabled"), nil
+}
+
+func (f *fakeAdmin) ReloadExtension(_ context.Context, name string) (server.ExtensionView, error) {
+	f.extName, f.extAct = name, "reload"
+	if f.extErr != nil {
+		return server.ExtensionView{}, f.extErr
+	}
+	return f.extView(name, "ready"), nil
+}
+
+func (f *fakeAdmin) UpdateExtensionTool(_ context.Context, name string, patch server.ExtensionToolPatch) (server.ExtensionView, error) {
+	f.extName = name
+	f.extPatch = patch
+	if f.extErr != nil {
+		return server.ExtensionView{}, f.extErr
+	}
+	return server.ExtensionView{
+		Name: "helper", Transport: "stdio", Enabled: true, Status: "ready",
+		Tools: []server.ExtensionToolView{{Name: name, Tool: "echo", MinTier: "member", Scopes: []string{"group"}, Enabled: true}},
+	}, nil
+}
+
 func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 	t.Helper()
 	return newTestServer(t, func(o *server.Options) {
@@ -280,6 +364,7 @@ func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 		o.MediaAdmin = admin
 		o.UsageAdmin = admin
 		o.JobAdmin = admin
+		o.ExtensionAdmin = admin
 	}).Handler()
 }
 
@@ -305,6 +390,14 @@ func TestAdminRoutesRequireAuthAndReturn501WhenUnavailable(t *testing.T) {
 		{http.MethodPost, "/api/v1/memory/consolidate"},
 		{http.MethodDelete, "/api/v1/memory/peer/u1"},
 		{http.MethodGet, "/api/v1/tools"},
+		{http.MethodPut, "/api/v1/tools/mcp_helper_echo"},
+		{http.MethodGet, "/api/v1/extensions"},
+		{http.MethodPost, "/api/v1/extensions"},
+		{http.MethodPut, "/api/v1/extensions/helper"},
+		{http.MethodDelete, "/api/v1/extensions/helper"},
+		{http.MethodPost, "/api/v1/extensions/helper/enable"},
+		{http.MethodPost, "/api/v1/extensions/helper/disable"},
+		{http.MethodPost, "/api/v1/extensions/helper/reload"},
 		{http.MethodGet, "/api/v1/stickers"},
 		{http.MethodPost, "/api/v1/stickers/upload"},
 		{http.MethodGet, "/api/v1/stickers/file?category=cat&file=x.png"},
@@ -823,5 +916,137 @@ func TestAdminJobs(t *testing.T) {
 	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs/job-1/run", testToken, "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"error":"boom"`) {
 		t.Errorf("run job with error summary = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminExtensionsAndToolPolicy(t *testing.T) {
+	admin := &fakeAdmin{}
+	h := adminServer(t, admin)
+
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/extensions", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET extensions = %d %s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Extensions []server.ExtensionView `json:"extensions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode extensions: %v", err)
+	}
+	if len(list.Extensions) != 1 || list.Extensions[0].Name != "helper" || len(list.Extensions[0].Tools) != 1 {
+		t.Fatalf("extensions = %+v", list.Extensions)
+	}
+	tool := list.Extensions[0].Tools[0]
+	if tool.Scopes == nil || len(tool.Scopes) != 0 || tool.DefaultMinTier != "owner" || tool.DefaultScopes == nil || len(tool.DefaultScopes) != 1 || tool.DefaultScopes[0] != "both" {
+		t.Fatalf("normalized tool view = %+v", tool)
+	}
+
+	installBody := `{"name":"helper","description":"d","transport":"stdio","command":"echo","args":["a"],"env":{"TOKEN":"****"},"config_schema":{"type":"object","properties":{"token":{"type":"string","secret":true}}},"config":{"token":"****"},"enabled":true}`
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/extensions", testToken, installBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST extensions = %d %s", rec.Code, rec.Body.String())
+	}
+	if admin.extReq.Name != "helper" || admin.extReq.Transport != "stdio" || admin.extReq.Enabled == nil || !*admin.extReq.Enabled ||
+		admin.extReq.Env["TOKEN"] != "****" || len(admin.extReq.Args) != 1 || !strings.Contains(string(admin.extReq.ConfigSchema), `"token"`) {
+		t.Fatalf("install req = %+v", admin.extReq)
+	}
+	if !strings.Contains(rec.Body.String(), `"tools":[]`) {
+		t.Fatalf("install response tools not normalized: %s", rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/extensions", testToken, `{"name":"helper","transport":"stdio","bogus":1}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST unknown field = %d", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/extensions", testToken, `{bad`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST malformed = %d", rec.Code)
+	}
+	admin.extErr = server.NewConflict("扩展名称已存在")
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/extensions", testToken, installBody)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "已存在") {
+		t.Fatalf("POST duplicate = %d %s", rec.Code, rec.Body.String())
+	}
+	admin.extErr = nil
+
+	rec = doJSON(t, h, http.MethodPut, "/api/v1/extensions/helper", testToken, `{"name":"helper","transport":"http","url":"https://example.com/mcp","enabled":false}`)
+	if rec.Code != http.StatusOK || admin.extName != "helper" || admin.extReq.URL != "https://example.com/mcp" || admin.extReq.Enabled == nil || *admin.extReq.Enabled {
+		t.Fatalf("PUT extension = %d %s name=%q req=%+v", rec.Code, rec.Body.String(), admin.extName, admin.extReq)
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/v1/extensions/helper", testToken, `{"transport":"http","extra":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT unknown field = %d", rec.Code)
+	}
+
+	for _, act := range []string{"enable", "disable", "reload"} {
+		admin.extAct = ""
+		rec = doJSON(t, h, http.MethodPost, "/api/v1/extensions/helper/"+act, testToken, "")
+		if rec.Code != http.StatusOK || admin.extName != "helper" || admin.extAct != act {
+			t.Fatalf("POST %s = %d %s name=%q act=%q", act, rec.Code, rec.Body.String(), admin.extName, admin.extAct)
+		}
+	}
+	admin.extErr = server.NewNotFound("扩展不存在")
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/extensions/missing/enable", testToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("enable missing = %d %s", rec.Code, rec.Body.String())
+	}
+	admin.extErr = server.NewConflict("扩展连接失败：boom")
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/extensions/helper/reload", testToken, "")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "连接失败") {
+		t.Fatalf("reload failure = %d %s", rec.Code, rec.Body.String())
+	}
+	admin.extErr = nil
+
+	rec = doJSON(t, h, http.MethodPut, "/api/v1/tools/mcp_helper_echo", testToken, `{"min_tier":"member","scopes":["group"],"enabled":false}`)
+	if rec.Code != http.StatusOK || admin.extName != "mcp_helper_echo" || admin.extPatch.MinTier == nil || *admin.extPatch.MinTier != "member" ||
+		admin.extPatch.Scopes == nil || len(*admin.extPatch.Scopes) != 1 || (*admin.extPatch.Scopes)[0] != "group" ||
+		admin.extPatch.Enabled == nil || *admin.extPatch.Enabled {
+		t.Fatalf("PUT tool = %d %s name=%q patch=%+v", rec.Code, rec.Body.String(), admin.extName, admin.extPatch)
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/v1/tools/mcp_helper_echo", testToken, `{}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "没有需要更新") {
+		t.Fatalf("PUT empty tool patch = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/v1/tools/mcp_helper_echo", testToken, `{"min_tier":"member","unknown":1}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT unknown tool field = %d", rec.Code)
+	}
+	admin.extErr = server.NewNotFound("扩展工具不存在或未启用")
+	rec = doJSON(t, h, http.MethodPut, "/api/v1/tools/mcp_nope", testToken, `{"enabled":true}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT unknown tool = %d", rec.Code)
+	}
+	admin.extErr = nil
+
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/extensions/helper", testToken, nil)
+	if rec.Code != http.StatusOK || admin.extName != "helper" || !strings.Contains(rec.Body.String(), `"ok":true`) || !strings.Contains(rec.Body.String(), `"name":"helper"`) {
+		t.Fatalf("DELETE extension = %d %s", rec.Code, rec.Body.String())
+	}
+	admin.extErr = server.NewNotFound("扩展不存在")
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/extensions/helper", testToken, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing = %d", rec.Code)
+	}
+	admin.extErr = nil
+
+	admin.tools = []server.ToolView{
+		{Name: "builtin", Description: "b", MinTier: "member", Scopes: []string{"both"}},
+		{Name: "mcp_helper_echo", Description: "e", MinTier: "owner", Scopes: []string{"both"}, Source: "extension", Extension: "helper"},
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/v1/tools", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET tools = %d %s", rec.Code, rec.Body.String())
+	}
+	var toolsResp struct {
+		Tools []server.ToolView `json:"tools"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &toolsResp); err != nil {
+		t.Fatalf("decode tools: %v", err)
+	}
+	if len(toolsResp.Tools) != 2 || toolsResp.Tools[0].Name != "builtin" || toolsResp.Tools[0].Source != "" ||
+		toolsResp.Tools[1].Source != "extension" || toolsResp.Tools[1].Extension != "helper" {
+		t.Fatalf("tools = %+v", toolsResp.Tools)
+	}
+	if strings.Contains(rec.Body.String(), `"source":""`) {
+		t.Fatalf("builtin tool should omit empty source: %s", rec.Body.String())
 	}
 }

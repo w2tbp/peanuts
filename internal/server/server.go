@@ -86,22 +86,23 @@ type Options struct {
 	Binder     Binder
 	Debug      DebugChatter
 	// Admin interfaces for the P1 console pages; nil disables the group.
-	ConfigAdmin  ConfigAdmin
-	ChannelAdmin ChannelAdmin
-	SessionAdmin SessionAdmin
-	PersonaAdmin PersonaAdmin
-	MemoryAdmin  MemoryAdmin
-	ToolAdmin    ToolAdmin
-	StickerAdmin StickerAdmin
-	MediaAdmin   MediaAdmin
-	UsageAdmin   UsageAdmin
-	JobAdmin     JobAdmin
-	Static       fs.FS // web/dist; nil disables the console
-	Logger       *slog.Logger
-	StartedAt    time.Time
-	Now          func() time.Time
-	TicketTTL    time.Duration
-	Heartbeat    time.Duration
+	ConfigAdmin    ConfigAdmin
+	ChannelAdmin   ChannelAdmin
+	SessionAdmin   SessionAdmin
+	PersonaAdmin   PersonaAdmin
+	MemoryAdmin    MemoryAdmin
+	ToolAdmin      ToolAdmin
+	StickerAdmin   StickerAdmin
+	MediaAdmin     MediaAdmin
+	UsageAdmin     UsageAdmin
+	JobAdmin       JobAdmin
+	ExtensionAdmin ExtensionAdmin
+	Static         fs.FS // web/dist; nil disables the console
+	Logger         *slog.Logger
+	StartedAt      time.Time
+	Now            func() time.Time
+	TicketTTL      time.Duration
+	Heartbeat      time.Duration
 }
 
 type Server struct {
@@ -173,6 +174,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/memory/consolidate", s.withAuth(s.handleMemoryConsolidate))
 	mux.HandleFunc("DELETE /api/v1/memory/peer/{id}", s.withAuth(s.handleMemoryPeerDelete))
 	mux.HandleFunc("GET /api/v1/tools", s.withAuth(s.handleToolsList))
+	mux.HandleFunc("PUT /api/v1/tools/{name}", s.withAuth(s.handleExtensionToolUpdate))
+	mux.HandleFunc("GET /api/v1/extensions", s.withAuth(s.handleExtensionsList))
+	mux.HandleFunc("POST /api/v1/extensions", s.withAuth(s.handleExtensionInstall))
+	mux.HandleFunc("PUT /api/v1/extensions/{name}", s.withAuth(s.handleExtensionUpdate))
+	mux.HandleFunc("DELETE /api/v1/extensions/{name}", s.withAuth(s.handleExtensionUninstall))
+	mux.HandleFunc("POST /api/v1/extensions/{name}/enable", s.withAuth(s.handleExtensionEnable))
+	mux.HandleFunc("POST /api/v1/extensions/{name}/disable", s.withAuth(s.handleExtensionDisable))
+	mux.HandleFunc("POST /api/v1/extensions/{name}/reload", s.withAuth(s.handleExtensionReload))
 	mux.HandleFunc("GET /api/v1/stickers", s.withAuth(s.handleStickersList))
 	mux.HandleFunc("POST /api/v1/stickers/upload", s.withAuth(s.handleStickerUpload))
 	mux.HandleFunc("GET /api/v1/stickers/file", s.withAuth(s.handleStickerFile))

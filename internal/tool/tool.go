@@ -86,6 +86,13 @@ func (r *MemoryRegistry) Register(t Tool) {
 	r.mu.Unlock()
 }
 
+// Unregister removes a tool by name; unknown names are ignored.
+func (r *MemoryRegistry) Unregister(name string) {
+	r.mu.Lock()
+	delete(r.tools, name)
+	r.mu.Unlock()
+}
+
 // All returns every registered tool sorted by name.
 func (r *MemoryRegistry) All() []Tool {
 	r.mu.RLock()

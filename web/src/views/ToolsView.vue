@@ -77,10 +77,13 @@ onMounted(() => {
       <div class="card-title flex-head">
         <span>已注册工具（{{ tools.length }}）</span>
         <span class="toolbar-spacer" />
+        <router-link :to="{ name: 'extensions' }">
+          <n-button size="tiny" quaternary>管理扩展</n-button>
+        </router-link>
         <n-button size="tiny" quaternary :loading="loading" @click="load">刷新</n-button>
       </div>
       <div class="muted" style="margin-bottom: 10px">
-        工具由后端按模块注册，此处只读展示名称、说明、最低权限档位与适用场景。
+        工具由后端按模块与 MCP 扩展注册，此处只读展示名称、来源、说明、最低权限档位与适用场景；扩展工具的权限策略可在「扩展」页调整。
       </div>
 
       <div v-if="!tools.length && loading" class="center-box">
@@ -95,6 +98,15 @@ onMounted(() => {
               最低档位：{{ tierLabel(t.min_tier) }}
             </n-tag>
             <n-tag v-for="s in t.scopes" :key="s" size="tiny" :bordered="false">{{ scopeLabel(s) }}</n-tag>
+            <router-link
+              v-if="t.source === 'extension'"
+              :to="{ name: 'extensions' }"
+              class="tool-source-link"
+            >
+              <n-tag size="tiny" type="info" :bordered="false">
+                扩展{{ t.extension ? ` · ${t.extension}` : '' }}
+              </n-tag>
+            </router-link>
           </div>
           <div class="tool-desc">{{ t.description || '（无说明）' }}</div>
         </div>

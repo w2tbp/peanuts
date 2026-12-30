@@ -919,12 +919,16 @@ func (a *App) Tools() []server.ToolView {
 	all := a.tools.All()
 	out := make([]server.ToolView, 0, len(all))
 	for _, t := range all {
-		out = append(out, server.ToolView{
+		tv := server.ToolView{
 			Name:        t.Name(),
 			Description: t.Description(),
 			MinTier:     t.MinTier().String(),
 			Scopes:      append([]string{}, t.Scopes()...),
-		})
+		}
+		if sourced, ok := t.(interface{ ToolSource() (string, string) }); ok {
+			tv.Source, tv.Extension = sourced.ToolSource()
+		}
+		out = append(out, tv)
 	}
 	return out
 }

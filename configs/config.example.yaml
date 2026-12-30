@@ -31,6 +31,7 @@ agent:
   context:
     compress_at_ratio: 0.75
     keep_recent: 20
+    window_tokens: 64000
 
 channels:
   - id: qq-main
@@ -65,6 +66,17 @@ rules:
     max_wait_ms: 30000
     max_fragments: 4
   sticker_level: normal   # off | quiet | normal | active（梗图积极度，唯一配置位置）
+
+# 会话预设：/preset 切换工具白名单与提示词片段（未列 tools 或为空 = 不限制工具）
+presets: {}
+#   chat:
+#     description: 日常闲聊
+#     prompt: "回复更简短口语化，少用列表。"
+#     tools: [qq_send]
+#   code:
+#     description: 写代码
+#     prompt: "回答代码问题时先给结论再给代码。"
+#     tools: [qq_send, send_file]
 
 persona:
   enabled: true

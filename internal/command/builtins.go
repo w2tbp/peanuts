@@ -120,6 +120,84 @@ func RegisterBuiltins(r *Router) {
 	})
 
 	r.Register(Spec{
+		Name:    "preset",
+		MinTier: auth.TierMember,
+		Usage:   "/preset [名称]",
+		Desc:    "查看或切换当前会话预设（切换仅主人可用）",
+		Run: func(ctx context.Context, req Request, args []string) (string, error) {
+			s, err := r.opts.Sessions.GetOrCreate(ctx, keyOf(req))
+			if err != nil {
+				return "", err
+			}
+			if r.opts.Presets == nil {
+				return "当前部署未配置预设。", nil
+			}
+			list := r.opts.Presets.Presets()
+			def := r.opts.Presets.DefaultPreset()
+			if len(args) == 0 {
+				cur, src := s.Preset, "会话覆盖"
+				if cur == "" {
+					cur, src = def, "默认"
+				}
+				if cur == "" {
+					cur, src = "（无）", "默认"
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "当前预设：%s（%s）", cur, src)
+				if len(list) == 0 {
+					b.WriteString("\n当前部署未配置预设。")
+				} else {
+					b.WriteString("\n可用预设：")
+					for _, p := range list {
+						b.WriteString("\n- " + p.Name)
+						if p.Name == def {
+							b.WriteString("（默认）")
+						}
+						if p.Description != "" {
+							b.WriteString(" — " + p.Description)
+						}
+					}
+				}
+				if req.Tier < auth.TierOwner {
+					b.WriteString("\n提示：切换预设仅主人可用。")
+				}
+				return b.String(), nil
+			}
+			if req.Tier < auth.TierOwner {
+				return "权限不足：仅主人可切换预设。", nil
+			}
+			name := strings.TrimSpace(args[0])
+			if name == "reset" || name == "default" {
+				if _, err := r.opts.Sessions.SetPreset(ctx, keyOf(req), ""); err != nil {
+					return "", err
+				}
+				if def != "" {
+					return fmt.Sprintf("已恢复默认预设（%s）。", def), nil
+				}
+				return "已恢复默认预设。", nil
+			}
+			found := false
+			names := make([]string, 0, len(list))
+			for _, p := range list {
+				names = append(names, p.Name)
+				if p.Name == name {
+					found = true
+				}
+			}
+			if !found {
+				if len(names) == 0 {
+					return fmt.Sprintf("未知预设：%s（当前部署未配置预设）", name), nil
+				}
+				return fmt.Sprintf("未知预设：%s\n可用预设：%s", name, strings.Join(names, ", ")), nil
+			}
+			if _, err := r.opts.Sessions.SetPreset(ctx, keyOf(req), name); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("已切换当前会话预设为 %s（仅本会话生效，下一轮对话开始应用）。", name), nil
+		},
+	})
+
+	r.Register(Spec{
 		Name:    "status",
 		Aliases: []string{"bot-status"},
 		MinTier: auth.TierMember,

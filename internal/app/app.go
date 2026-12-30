@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -208,6 +209,8 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		StickerLevel: func() string {
 			return a.cfgMgr.Current().Config().Rules.StickerLevel
 		},
+		Presets:           agentPresets(cfg),
+		DefaultPreset:     defaultPresetName(cfg),
 		Deliverer:         a,
 		Usage:             db,
 		HistoryLimit:      cfg.Agent.HistoryLimit,
@@ -220,6 +223,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Sessions: a.sessions,
 		Runtime:  a.runtime,
 		Models:   a.runtime,
+		Presets:  presetCatalog{a: a},
 		Reply:    a.commandReply,
 		Health:   a.health,
 		OnNewSession: func(key session.Key) {
@@ -260,6 +264,41 @@ func providerModels(cfg *config.Config) []string {
 		return pc.Models
 	}
 	return nil
+}
+
+func agentPresets(cfg *config.Config) map[string]agent.Preset {
+	out := make(map[string]agent.Preset, len(cfg.Presets))
+	for name, p := range cfg.Presets {
+		out[name] = agent.Preset{Prompt: p.Prompt, Tools: append([]string(nil), p.Tools...)}
+	}
+	return out
+}
+
+func defaultPresetName(cfg *config.Config) string {
+	if _, ok := cfg.Presets["default"]; ok {
+		return "default"
+	}
+	return ""
+}
+
+type presetCatalog struct{ a *App }
+
+func (p presetCatalog) DefaultPreset() string {
+	return defaultPresetName(p.a.cfgMgr.Current().Config())
+}
+
+func (p presetCatalog) Presets() []command.PresetInfo {
+	cfg := p.a.cfgMgr.Current().Config()
+	names := make([]string, 0, len(cfg.Presets))
+	for name := range cfg.Presets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]command.PresetInfo, 0, len(names))
+	for _, name := range names {
+		out = append(out, command.PresetInfo{Name: name, Description: cfg.Presets[name].Description})
+	}
+	return out
 }
 
 // setupChannels builds shared pipeline middlewares and a runtime for every

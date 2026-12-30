@@ -20,6 +20,7 @@ type fakeSessions struct {
 	next       int
 	resetCalls int
 	setModels  []string
+	setPresets []string
 	getCalls   int
 }
 
@@ -60,6 +61,17 @@ func (f *fakeSessions) SetModel(ctx context.Context, key session.Key, model stri
 	return s, nil
 }
 
+func (f *fakeSessions) SetPreset(ctx context.Context, key session.Key, preset string) (session.Session, error) {
+	s, err := f.GetOrCreate(ctx, key)
+	if err != nil {
+		return s, err
+	}
+	s.Preset = preset
+	f.setPresets = append(f.setPresets, preset)
+	f.sessions[key.String()] = s
+	return s, nil
+}
+
 type fakeRuntime struct {
 	stopResult bool
 	busy       bool
@@ -80,6 +92,14 @@ type fakeCatalog struct {
 
 func (f fakeCatalog) DefaultModel() string { return f.def }
 func (f fakeCatalog) Models() []string     { return f.models }
+
+type fakePresets struct {
+	def   string
+	items []command.PresetInfo
+}
+
+func (f fakePresets) DefaultPreset() string         { return f.def }
+func (f fakePresets) Presets() []command.PresetInfo { return f.items }
 
 type fixture struct {
 	router    *command.Router
@@ -102,6 +122,10 @@ func newFixture(t *testing.T) *fixture {
 		Sessions: f.sess,
 		Runtime:  f.rt,
 		Models:   fakeCatalog{def: "deepseek-chat", models: []string{"deepseek-chat", "deepseek-reasoner"}},
+		Presets: fakePresets{def: "default", items: []command.PresetInfo{
+			{Name: "default", Description: "日常"},
+			{Name: "code", Description: "写代码"},
+		}},
 		Reply: func(ctx context.Context, req command.Request, text string) error {
 			f.replies = append(f.replies, text)
 			f.replyReqs = append(f.replyReqs, req)
@@ -271,10 +295,65 @@ func TestStatusPingHelp(t *testing.T) {
 
 	f.router.Execute(ctx, f.req("/help", auth.TierMember))
 	help := f.lastReply()
-	for _, want := range []string{"/new", "/stop", "/model", "/status", "/ping", "/help"} {
+	for _, want := range []string{"/new", "/stop", "/model", "/preset", "/status", "/ping", "/help"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("help missing %q: %q", want, help)
 		}
+	}
+}
+
+func TestPresetViewAndSwitch(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// Member can view current + available presets.
+	if handled, _ := f.router.Execute(ctx, f.req("/preset", auth.TierMember)); !handled {
+		t.Fatal("preset view not handled")
+	}
+	view := f.lastReply()
+	for _, want := range []string{"当前预设：default（默认）", "default（默认） — 日常", "code — 写代码", "仅主人"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("member view missing %q: %q", want, view)
+		}
+	}
+
+	// Member cannot switch.
+	f.router.Execute(ctx, f.req("/preset code", auth.TierMember))
+	if !strings.Contains(f.lastReply(), "权限不足") || len(f.sess.setPresets) != 0 {
+		t.Fatalf("member switch reply=%q setPresets=%v", f.lastReply(), f.sess.setPresets)
+	}
+
+	// Owner switches to a known preset.
+	f.router.Execute(ctx, f.req("/preset code", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "已切换当前会话预设为 code") {
+		t.Fatalf("owner switch reply = %q", f.lastReply())
+	}
+	if len(f.sess.setPresets) != 1 || f.sess.setPresets[0] != "code" {
+		t.Fatalf("setPresets = %v", f.sess.setPresets)
+	}
+
+	// View reflects the per-session override.
+	f.router.Execute(ctx, f.req("/preset", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "当前预设：code（会话覆盖）") {
+		t.Fatalf("override view = %q", f.lastReply())
+	}
+
+	// Unknown preset is rejected without a write.
+	f.router.Execute(ctx, f.req("/preset bogus", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "未知预设") {
+		t.Fatalf("unknown preset reply = %q", f.lastReply())
+	}
+	if len(f.sess.setPresets) != 1 {
+		t.Fatalf("bogus preset reached SetPreset: %v", f.sess.setPresets)
+	}
+
+	// reset/default clears the override.
+	f.router.Execute(ctx, f.req("/preset reset", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "已恢复默认预设（default）") {
+		t.Fatalf("reset reply = %q", f.lastReply())
+	}
+	if len(f.sess.setPresets) != 2 || f.sess.setPresets[1] != "" {
+		t.Fatalf("setPresets = %v", f.sess.setPresets)
 	}
 }
 

@@ -201,6 +201,34 @@ func TestSetDynamicLockedAndRejected(t *testing.T) {
 	}
 }
 
+func TestPresetsConfig(t *testing.T) {
+	y := baseYAML + `
+presets:
+  default:
+    description: 日常
+    prompt: "简短回答"
+    tools: ["qq_send"]
+  code:
+    description: 写代码
+    tools: ["qq_send", "send_file"]
+`
+	m, err := Load([]byte(y), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cfg := m.Current().Config()
+	if len(cfg.Presets) != 2 || cfg.Presets["default"].Prompt != "简短回答" {
+		t.Fatalf("presets = %+v", cfg.Presets)
+	}
+	if cfg.Agent.Context.WindowTokens != 64000 {
+		t.Errorf("window_tokens default = %d", cfg.Agent.Context.WindowTokens)
+	}
+	bad := baseYAML + "\npresets:\n  code:\n    tools: [\"\"]\n"
+	if _, err := Load([]byte(bad), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})}); err == nil || !strings.Contains(err.Error(), "presets.code.tools") {
+		t.Fatalf("want preset tool validation error, got %v", err)
+	}
+}
+
 func TestValidationErrors(t *testing.T) {
 	good := map[string]string{"TEST_API_KEY": "k"}
 	cases := []struct {

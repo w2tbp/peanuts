@@ -41,6 +41,7 @@ var dynamicExact = map[string]bool{
 	"agent.stream_throttle_ms":          true,
 	"agent.context.compress_at_ratio":   true,
 	"agent.context.keep_recent":         true,
+	"agent.context.window_tokens":       true,
 	"rules.wake.enabled":                true,
 	"rules.wake.strong":                 true,
 	"rules.wake.weak":                   true,
@@ -499,6 +500,19 @@ func validate(c *Config) (warnings []string, err error) {
 	}
 	if c.Agent.Context.KeepRecent < 1 {
 		return nil, fmt.Errorf("config: agent.context.keep_recent must be >= 1")
+	}
+	if c.Agent.Context.WindowTokens < 1 {
+		return nil, fmt.Errorf("config: agent.context.window_tokens must be >= 1")
+	}
+	for name, preset := range c.Presets {
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("config: presets name must not be empty")
+		}
+		for i, toolName := range preset.Tools {
+			if strings.TrimSpace(toolName) == "" {
+				return nil, fmt.Errorf("config: presets.%s.tools[%d] must not be empty", name, i)
+			}
+		}
 	}
 
 	switch c.Rules.StickerLevel {

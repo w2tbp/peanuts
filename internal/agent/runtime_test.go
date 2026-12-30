@@ -391,6 +391,71 @@ func TestRuntimeStrangerHasNoTools(t *testing.T) {
 	}
 }
 
+func TestRuntimePresetPromptAndToolFilter(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	sess.Preset = "cat"
+	reg := tool.NewRegistry()
+	lookup := &fakeTool{name: "lookup", minTier: auth.TierMember, scopes: []string{"both"}, res: tool.Result{Text: "结果"}}
+	secret := &fakeTool{name: "secret", minTier: auth.TierMember, scopes: []string{"both"}, res: tool.Result{Text: "x"}}
+	reg.Register(lookup)
+	reg.Register(secret)
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "c1", Name: "secret", Arguments: `{}`}},
+			agent.Chunk{Done: true, Finish: "tool_calls"},
+		),
+		reply(agent.Chunk{DeltaText: "完成"}, agent.Chunk{Done: true, Finish: "stop"}),
+	}}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Logger: discard(),
+		Presets: map[string]agent.Preset{"cat": {Prompt: "用猫娘口吻回答", Tools: []string{"lookup"}}},
+	})
+	res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "在吗"}, nil)
+	if err != nil || res.Text != "完成" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	reqs := p.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("chat calls = %d, want 2", len(reqs))
+	}
+	if sys := reqs[0].Messages[0].Content; !strings.Contains(sys, "[预设：cat]") || !strings.Contains(sys, "用猫娘口吻回答") {
+		t.Fatalf("system missing preset prompt: %q", sys)
+	}
+	if len(reqs[0].Tools) != 1 || reqs[0].Tools[0].Name != "lookup" {
+		t.Fatalf("preset tool filter = %+v", reqs[0].Tools)
+	}
+	if len(secret.callList()) != 0 {
+		t.Fatalf("disallowed preset tool executed: %+v", secret.callList())
+	}
+	var toolResult string
+	for _, m := range reqs[1].Messages {
+		if m.Role == "tool" {
+			toolResult = m.Content
+		}
+	}
+	if !strings.Contains(toolResult, "not available in the current preset") {
+		t.Fatalf("disallowed tool result = %q", toolResult)
+	}
+
+	// Empty session preset follows DefaultPreset.
+	sess2, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u2")
+	p2 := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+	}}
+	rt2 := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p2, DefaultModel: "m", Sessions: db, Logger: discard(),
+		Presets: map[string]agent.Preset{"default": {Prompt: "默认预设片段"}}, DefaultPreset: "default",
+	})
+	if _, err := rt2.Run(ctx, agent.RunRequest{Session: sess2, SenderID: "u2", Tier: auth.TierMember, Text: "hi"}, nil); err != nil {
+		t.Fatalf("Run default preset: %v", err)
+	}
+	if sys := p2.requests()[0].Messages[0].Content; !strings.Contains(sys, "[预设：default]") || !strings.Contains(sys, "默认预设片段") {
+		t.Fatalf("default preset not applied: %q", sys)
+	}
+}
+
 func TestRuntimeStopCancelsInFlight(t *testing.T) {
 	ctx := context.Background()
 	db := openDB(t)

@@ -3,18 +3,19 @@ package config
 import "time"
 
 type Config struct {
-	Server   ServerConfig    `yaml:"server"`
-	Log      LogConfig       `yaml:"log"`
-	LLM      LLMConfig       `yaml:"llm"`
-	Agent    AgentConfig     `yaml:"agent"`
-	Channels []ChannelConfig `yaml:"channels"`
-	Rules    RulesConfig     `yaml:"rules"`
-	Persona  PersonaConfig   `yaml:"persona"`
-	Memory   MemoryConfig    `yaml:"memory"`
-	Media    MediaConfig     `yaml:"media"`
-	Stickers StickersConfig  `yaml:"stickers"`
-	Tools    ToolsConfig     `yaml:"tools"`
-	Schedule ScheduleConfig  `yaml:"schedule"`
+	Server   ServerConfig            `yaml:"server"`
+	Log      LogConfig               `yaml:"log"`
+	LLM      LLMConfig               `yaml:"llm"`
+	Agent    AgentConfig             `yaml:"agent"`
+	Channels []ChannelConfig         `yaml:"channels"`
+	Rules    RulesConfig             `yaml:"rules"`
+	Persona  PersonaConfig           `yaml:"persona"`
+	Memory   MemoryConfig            `yaml:"memory"`
+	Media    MediaConfig             `yaml:"media"`
+	Stickers StickersConfig          `yaml:"stickers"`
+	Tools    ToolsConfig             `yaml:"tools"`
+	Schedule ScheduleConfig          `yaml:"schedule"`
+	Presets  map[string]PresetConfig `yaml:"presets"`
 }
 
 type ServerConfig struct {
@@ -52,6 +53,7 @@ type AgentConfig struct {
 type ContextConfig struct {
 	CompressAtRatio float64 `yaml:"compress_at_ratio"`
 	KeepRecent      int     `yaml:"keep_recent"`
+	WindowTokens    int     `yaml:"window_tokens"`
 }
 
 type ChannelConfig struct {
@@ -157,6 +159,12 @@ type ScheduleConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
 
+type PresetConfig struct {
+	Description string   `yaml:"description"`
+	Prompt      string   `yaml:"prompt"`
+	Tools       []string `yaml:"tools"`
+}
+
 // Defaults returns the built-in default configuration. Slices/maps are non-nil
 // so that merging YAML maps over defaults never has to special-case nulls.
 func Defaults() Config {
@@ -172,7 +180,7 @@ func Defaults() Config {
 			MaxQueue:          20,
 			HistoryLimit:      10,
 			StreamThrottleMS:  1500,
-			Context:           ContextConfig{CompressAtRatio: 0.75, KeepRecent: 20},
+			Context:           ContextConfig{CompressAtRatio: 0.75, KeepRecent: 20, WindowTokens: 64000},
 		},
 		Channels: []ChannelConfig{},
 		Rules: RulesConfig{
@@ -197,5 +205,6 @@ func Defaults() Config {
 		Stickers: StickersConfig{Dir: "data/stickers"},
 		Tools:    ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}}},
 		Schedule: ScheduleConfig{Enabled: false},
+		Presets:  map[string]PresetConfig{},
 	}
 }

@@ -81,9 +81,13 @@ type RuntimeOptions struct {
 	Persona      persona.Loader
 	// StickerLevel returns the current rules.sticker_level (off|quiet|normal|
 	// active); it is read per turn so admin changes apply without restart.
-	StickerLevel      func() string
-	Deliverer         Deliverer
-	Usage             usage.Store
+	StickerLevel func() string
+	Deliverer    Deliverer
+	Usage        usage.Store
+	// Presets maps preset names to prompt snippets and tool whitelists; an
+	// empty session preset follows DefaultPreset when one is set.
+	Presets           map[string]Preset
+	DefaultPreset     string
 	HistoryLimit      int
 	MaxToolIterations int
 	ProcessingTimeout time.Duration
@@ -105,20 +109,22 @@ type callAcc struct {
 // Runtime assembles context, runs the streaming tool loop, persists messages
 // and records usage. It also implements command's Runtime and ModelCatalog.
 type Runtime struct {
-	provider     Provider
-	defaultModel string
-	models       []string
-	sessions     session.Store
-	tools        tool.Registry
-	persona      persona.Loader
-	stickerLevel func() string
-	deliverer    Deliverer
-	usage        usage.Store
-	historyLimit int
-	maxToolIter  int
-	timeout      time.Duration
-	log          *slog.Logger
-	now          func() time.Time
+	provider      Provider
+	defaultModel  string
+	models        []string
+	sessions      session.Store
+	tools         tool.Registry
+	persona       persona.Loader
+	stickerLevel  func() string
+	presets       map[string]Preset
+	defaultPreset string
+	deliverer     Deliverer
+	usage         usage.Store
+	historyLimit  int
+	maxToolIter   int
+	timeout       time.Duration
+	log           *slog.Logger
+	now           func() time.Time
 
 	mu     sync.Mutex
 	active map[string]*runHandle
@@ -142,21 +148,23 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		models = []string{opts.DefaultModel}
 	}
 	return &Runtime{
-		provider:     opts.Provider,
-		defaultModel: opts.DefaultModel,
-		models:       models,
-		sessions:     opts.Sessions,
-		tools:        opts.Tools,
-		persona:      opts.Persona,
-		stickerLevel: opts.StickerLevel,
-		deliverer:    opts.Deliverer,
-		usage:        opts.Usage,
-		historyLimit: opts.HistoryLimit,
-		maxToolIter:  opts.MaxToolIterations,
-		timeout:      opts.ProcessingTimeout,
-		log:          opts.Logger,
-		now:          opts.Now,
-		active:       make(map[string]*runHandle),
+		provider:      opts.Provider,
+		defaultModel:  opts.DefaultModel,
+		models:        models,
+		sessions:      opts.Sessions,
+		tools:         opts.Tools,
+		persona:       opts.Persona,
+		stickerLevel:  opts.StickerLevel,
+		presets:       opts.Presets,
+		defaultPreset: opts.DefaultPreset,
+		deliverer:     opts.Deliverer,
+		usage:         opts.Usage,
+		historyLimit:  opts.HistoryLimit,
+		maxToolIter:   opts.MaxToolIterations,
+		timeout:       opts.ProcessingTimeout,
+		log:           opts.Logger,
+		now:           opts.Now,
+		active:        make(map[string]*runHandle),
 	}
 }
 
@@ -237,7 +245,11 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 		r.mu.Unlock()
 	}()
 
+	presetName, preset, hasPreset := r.resolvePreset(sess.Preset)
 	system := r.buildSystem(runCtx, req, r.now())
+	if hasPreset && strings.TrimSpace(preset.Prompt) != "" {
+		system = strings.TrimRight(system, "\n") + "\n\n[预设：" + presetName + "]\n" + strings.TrimSpace(preset.Prompt)
+	}
 	messages := []Message{{Role: "system", Content: system}}
 	r.loadHistory(runCtx, req, &messages)
 	messages = append(messages, Message{Role: "user", Content: req.Text})
@@ -260,6 +272,9 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	var specs []ToolSpec
 	if r.tools != nil {
 		for _, t := range r.tools.ForTier(req.Tier, sess.Scope) {
+			if hasPreset && !preset.AllowsTool(t.Name()) {
+				continue
+			}
 			specs = append(specs, ToolSpec{Name: t.Name(), Description: t.Description(), Schema: t.Schema()})
 		}
 	}
@@ -377,7 +392,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 				if runCtx.Err() != nil {
 					break
 				}
-				result := r.execTool(runCtx, req, call)
+				result := r.execTool(runCtx, req, call, preset, hasPreset)
 				messages = append(messages, Message{
 					Role:       "tool",
 					ToolCallID: call.ID,
@@ -474,9 +489,12 @@ func orderedToolCalls(calls map[int]*callAcc) []ToolCall {
 	return out
 }
 
-func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall) string {
+func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, preset Preset, hasPreset bool) string {
 	if r.tools == nil {
 		return "tool error: no tools are available"
+	}
+	if hasPreset && !preset.AllowsTool(call.Name) {
+		return fmt.Sprintf("tool error: tool %s is not available in the current preset", call.Name)
 	}
 	sess := req.Session
 	args := strings.TrimSpace(call.Arguments)
@@ -611,4 +629,39 @@ func tierLabel(t auth.Tier) string {
 	default:
 		return "陌生人"
 	}
+}
+
+// Preset configures a session preset: an optional prompt snippet appended to
+// the system prompt and an optional tool whitelist (empty = all available tools).
+type Preset struct {
+	Prompt string
+	Tools  []string
+}
+
+// AllowsTool reports whether name is visible under the preset.
+func (p Preset) AllowsTool(name string) bool {
+	if len(p.Tools) == 0 {
+		return true
+	}
+	for _, t := range p.Tools {
+		if t == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) resolvePreset(sessionPreset string) (string, Preset, bool) {
+	name := strings.TrimSpace(sessionPreset)
+	if name == "" {
+		name = r.defaultPreset
+	}
+	if name == "" {
+		return "", Preset{}, false
+	}
+	p, ok := r.presets[name]
+	if !ok {
+		return "", Preset{}, false
+	}
+	return name, p, true
 }

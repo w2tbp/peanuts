@@ -30,6 +30,7 @@ type Sessions interface {
 	GetOrCreate(ctx context.Context, key session.Key) (session.Session, error)
 	ResetEpoch(ctx context.Context, key session.Key) (session.Session, error)
 	SetModel(ctx context.Context, key session.Key, model string) (session.Session, error)
+	SetPreset(ctx context.Context, key session.Key, preset string) (session.Session, error)
 }
 
 // Runtime is the agent runtime capability used by /stop and /status.
@@ -44,11 +45,24 @@ type ModelCatalog interface {
 	Models() []string
 }
 
+// PresetInfo describes one configured session preset.
+type PresetInfo struct {
+	Name        string
+	Description string
+}
+
+// PresetCatalog exposes configured session presets.
+type PresetCatalog interface {
+	DefaultPreset() string
+	Presets() []PresetInfo
+}
+
 // Options wires the router's collaborators.
 type Options struct {
 	Sessions Sessions
 	Runtime  Runtime
 	Models   ModelCatalog
+	Presets  PresetCatalog
 	// Reply delivers a command reply (typically via channel.Dispatcher using
 	// req.ReplyRef as the passive anchor).
 	Reply  func(ctx context.Context, req Request, text string) error

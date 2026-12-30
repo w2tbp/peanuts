@@ -69,6 +69,10 @@ func (e *APIError) Unwrap() error {
 
 func (e *APIError) IsPassiveRejected() bool { return e.passive }
 
+// ErrorCode exposes the platform business code so upper layers can map
+// known failures to friendly messages without importing this package.
+func (e *APIError) ErrorCode() int { return e.Code }
+
 // Client is a thin QQ OpenAPI v2 REST client.
 type Client struct {
 	appID            string

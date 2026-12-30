@@ -29,7 +29,10 @@ type Call struct {
 	// MsgIdx is the inbound message's quote index (REFIDX_...) for tools that
 	// quote the current message; empty when the platform provides none.
 	MsgIdx string
-	Args   json.RawMessage
+	// MsgID is the inbound trigger message's platform message ID (for QQ group
+	// events d.id), used by tools such as group_admin recall current.
+	MsgID string
+	Args  json.RawMessage
 }
 
 // Mutation describes a side effect the runtime may need to record.

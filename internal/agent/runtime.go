@@ -663,6 +663,7 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 		SenderID:  req.SenderID,
 		Tier:      req.Tier,
 		MsgIdx:    req.MsgIdx,
+		MsgID:     req.MsgID,
 		Args:      json.RawMessage(args),
 	})
 	if err != nil {
@@ -756,8 +757,13 @@ func renderHistoryMessage(m session.Message, scope channel.Scope) (string, strin
 			return "", "", false
 		}
 		content := m.Content
-		if scope == channel.ScopeGroup && m.SenderName != "" {
-			content = m.SenderName + "：" + content
+		if scope == channel.ScopeGroup {
+			if m.SenderName != "" {
+				content = m.SenderName + "：" + content
+			}
+			if m.MsgID != "" {
+				content += "（msg_id=" + m.MsgID + "）"
+			}
 		}
 		return "user", content, true
 	case "assistant":
@@ -773,7 +779,11 @@ func renderHistoryMessage(m session.Message, scope channel.Scope) (string, strin
 		if label == "" {
 			label = m.SenderID
 		}
-		return "user", fmt.Sprintf("[群聊背景] %s：%s", label, m.Content), true
+		content := fmt.Sprintf("[群聊背景] %s：%s", label, m.Content)
+		if scope == channel.ScopeGroup && m.MsgID != "" {
+			content += "（msg_id=" + m.MsgID + "）"
+		}
+		return "user", content, true
 	}
 	return "", "", false
 }

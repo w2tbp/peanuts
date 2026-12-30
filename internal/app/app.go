@@ -298,6 +298,10 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	tools.Register(tool.SendFile{MediaRoot: mediaRoot, ExtraRoots: extraRoots, AllowAnyPath: allowAnyPath})
 	tools.Register(tool.AskQuestion{Asker: a.prompts})
 	tools.Register(tool.Approval{Approver: a.prompts})
+	groupSvc := groupService{a: a}
+	tools.Register(tool.GroupInfo{Service: groupSvc})
+	tools.Register(tool.GroupMember{Service: groupSvc})
+	tools.Register(tool.GroupAdmin{Service: groupSvc, Approver: a.prompts})
 	tools.Register(tool.StickerSend{Catalog: a.stickers})
 	tools.Register(tool.Recall{Recaller: a.memoryMgr})
 	tools.Register(tool.MemoryNote{Noter: a.memoryMgr})

@@ -168,6 +168,21 @@ type fakeAdapter struct {
 
 	mu    sync.Mutex
 	sends []channel.Outbound
+
+	groupInfo       channel.GroupInfo
+	groupBot        channel.GroupBotState
+	groupErr        error
+	restrictState   channel.GroupRestrictState
+	lastGroupID     string
+	groupInfoCalls  int
+	groupBotCalls   int
+	restrictCalls   int
+	setMuteCalls    int
+	recallCalls     int
+	muteOps         []channel.GroupMuteOp
+	recallIDs       []string
+	groupMemberHits int
+	groupMemberPage channel.GroupMemberPage
 }
 
 func newFakeAdapter(id string) *fakeAdapter {

@@ -314,7 +314,7 @@ func TestRuntimeToolLoopAndDeliver(t *testing.T) {
 	})
 
 	res, err := rt.Run(ctx, agent.RunRequest{
-		Session: sess, SenderID: "u1", SenderName: "张三", Tier: auth.TierMember, Text: "上海天气？", MsgIdx: "REFIDX_9",
+		Session: sess, SenderID: "u1", SenderName: "张三", Tier: auth.TierMember, Text: "上海天气？", MsgIdx: "REFIDX_9", MsgID: "msg-1",
 	}, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -339,7 +339,8 @@ func TestRuntimeToolLoopAndDeliver(t *testing.T) {
 
 	calls := weather.callList()
 	if len(calls) != 1 || string(calls[0].Args) != `{"city":"上海"}` || calls[0].Tier != auth.TierMember ||
-		calls[0].Scope != channel.ScopeGroup || calls[0].PeerID != "g1" || calls[0].SessionID != sess.ID || calls[0].SenderID != "u1" || calls[0].MsgIdx != "REFIDX_9" {
+		calls[0].Scope != channel.ScopeGroup || calls[0].PeerID != "g1" || calls[0].SessionID != sess.ID || calls[0].SenderID != "u1" ||
+		calls[0].MsgIdx != "REFIDX_9" || calls[0].MsgID != "msg-1" {
 		t.Fatalf("weather calls = %+v", calls)
 	}
 
@@ -651,6 +652,67 @@ func TestRuntimeHistoryEpochAndSummary(t *testing.T) {
 	}
 	if limited[1].Content != "[早前对话摘要]\n摘要内容" || limited[2].Content != "小红：现在问" || limited[3].Content != "好" {
 		t.Fatalf("limited messages order = %+v", limited)
+	}
+}
+
+func TestRuntimeGroupHistoryMessageIDs(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	gsess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeGroup, "g1")
+	appendMsg := func(sess session.Session, role, senderID, senderName, content, msgID string) {
+		t.Helper()
+		if _, err := db.AppendMessage(ctx, session.Message{
+			ChannelID: "qq-main", SessionID: sess.ID, Epoch: sess.Epoch, Role: role,
+			SenderID: senderID, SenderName: senderName, Content: content, MsgID: msgID,
+		}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	appendMsg(gsess, "user", "u1", "小明", "上一句", "gm-1")
+	appendMsg(gsess, "context", "u2", "阿强", "大家聊啥", "gm-2")
+	appendMsg(gsess, "user", "u3", "小红", "没有ID", "")
+	appendMsg(gsess, "assistant", "assistant", "peanuts", "上句回答", "am-1")
+
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+	}}
+	rt := agent.NewRuntime(agent.RuntimeOptions{Provider: p, DefaultModel: "m", Sessions: db, HistoryLimit: 10, Logger: discard()})
+	if _, err := rt.Run(ctx, agent.RunRequest{
+		Session: gsess, SenderID: "u9", SenderName: "小刚", Tier: auth.TierMember, Text: "现在问", MsgID: "gm-now",
+	}, nil); err != nil {
+		t.Fatalf("group Run: %v", err)
+	}
+	msgs := p.requests()[0].Messages
+	want := []string{
+		"小明：上一句（msg_id=gm-1）",
+		"[群聊背景] 阿强：大家聊啥（msg_id=gm-2）",
+		"小红：没有ID",
+		"上句回答",
+		"现在问",
+	}
+	if len(msgs) != 1+len(want) {
+		t.Fatalf("group messages len = %d: %+v", len(msgs), msgs)
+	}
+	for i, w := range want {
+		if msgs[i+1].Content != w {
+			t.Errorf("group msg[%d] = %q, want %q", i+1, msgs[i+1].Content, w)
+		}
+	}
+
+	csess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	appendMsg(csess, "user", "u1", "小明", "私聊消息", "cm-1")
+	p2 := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+	}}
+	rt2 := agent.NewRuntime(agent.RuntimeOptions{Provider: p2, DefaultModel: "m", Sessions: db, HistoryLimit: 10, Logger: discard()})
+	if _, err := rt2.Run(ctx, agent.RunRequest{
+		Session: csess, SenderID: "u1", SenderName: "小明", Tier: auth.TierMember, Text: "再问", MsgID: "cm-now",
+	}, nil); err != nil {
+		t.Fatalf("c2c Run: %v", err)
+	}
+	cmsgs := p2.requests()[0].Messages
+	if len(cmsgs) != 3 || cmsgs[1].Content != "私聊消息" {
+		t.Fatalf("c2c history should not include msg_id marker: %+v", cmsgs)
 	}
 }
 

@@ -267,7 +267,7 @@ type Adapter interface {
 }
 
 type Health struct {
-    State      string    // connecting | connected | degraded(限流) | disconnected
+    State      string    // connecting | connected | reconnecting | fatal | disconnected
     Since      time.Time
     LastError  string
     LastEventAt time.Time
@@ -497,7 +497,7 @@ type Manager interface {
 
 - **鉴权**：`POST https://bots.qq.com/app/getAppAccessToken` `{appId, clientSecret}` → `access_token`（约 7200s 有效）+ `expires_in`。适配器内做 token 缓存与提前 60s 刷新；401 时强制刷新并重试一次。
 - **API Base**：`https://api.sgroup.qq.com`，请求头 `Authorization: QQBot <token>`、`X-Union-Appid: <appId>`。
-- **网关**：`GET /gateway` 取 `url`；WS 连接后收 `op=10 hello`（heartbeat_interval）→ 发 `op=2 identify`（token + intents + shard）或 `op=6 resume`（session_id + seq）；周期 `op=1` 心跳；断线按 `op=7 reconnect` / `op=9 invalid session` 策略处理：可 resume 则 resume，否则清 session 重新 identify；指数退避重连（1s → 2s → … 上限 60s）。
+- **网关**：`GET /gateway/bot` 取 `url`；WS 连接后收 `op=10 hello`（heartbeat_interval）→ 发 `op=2 identify`（token + intents + shard）或 `op=6 resume`（session_id + seq）；周期 `op=1` 心跳（2.5× 间隔无 ack 主动断开）；按 `s` 去重；断线按 `op=7 reconnect` / `op=9 invalid session` 策略处理：可 resume 则 resume，否则清 session 重新 identify；致命 close 码（4004/4010–4014/4914/4915）停止重连；指数退避重连（1s → 2s → … 上限 60s）。
 - **Intents**：群与私聊事件（`GROUP_AND_C2C_EVENT = 1 << 25`），其余按需（互动事件 `INTERACTION` 等）。
 - **入站事件归一化**：
   - `C2C_MESSAGE_CREATE` → `Scope=c2c`，`PeerID=author.user_openid`，`Text=content`，附件转 `Attachment`。

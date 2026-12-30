@@ -2,13 +2,19 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NButton, NSpin, NTag } from 'naive-ui'
 import { ApiError, apiFetch } from '../api'
-import type { ChannelStatus, StatusResponse } from '../types'
+import type { ChannelStatus, StatusResponse, UsageDayView, UsageView } from '../types'
 import { formatBytes, formatDuration, formatTime } from '../utils/format'
 
 const status = ref<StatusResponse | null>(null)
 const error = ref('')
 const loading = ref(false)
 let timer: number | undefined
+
+const usage = ref<UsageView | null>(null)
+const usageDays = ref(30)
+const usageRanges = [7, 30, 90]
+const usageLoading = ref(false)
+const usageError = ref('')
 
 async function refresh() {
   loading.value = true
@@ -23,8 +29,28 @@ async function refresh() {
   }
 }
 
+async function loadUsage() {
+  usageLoading.value = true
+  try {
+    usage.value = await apiFetch<UsageView>(`/api/v1/usage?days=${usageDays.value}`)
+    usageError.value = ''
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return
+    usageError.value = e instanceof Error ? e.message : '用量加载失败'
+  } finally {
+    usageLoading.value = false
+  }
+}
+
+function setUsageDays(days: number) {
+  if (usageDays.value === days) return
+  usageDays.value = days
+  void loadUsage()
+}
+
 onMounted(() => {
   void refresh()
+  void loadUsage()
   timer = window.setInterval(() => {
     void refresh()
   }, 5000)
@@ -36,6 +62,28 @@ onBeforeUnmount(() => {
 
 const channels = computed<ChannelStatus[]>(() => status.value?.channels ?? [])
 const warnings = computed(() => status.value?.config_warnings ?? [])
+const usageSeries = computed<UsageDayView[]>(() => usage.value?.series ?? [])
+const usageTotalTokens = computed(() => (usage.value?.totals.input_tokens ?? 0) + (usage.value?.totals.output_tokens ?? 0))
+const usagePeak = computed(() => Math.max(0, ...usageSeries.value.map(dayTokens)))
+const usageActiveDays = computed(() => usageSeries.value.filter((d) => d.turns > 0).length)
+
+function dayTokens(d: UsageDayView): number {
+  return d.input_tokens + d.output_tokens
+}
+
+function barHeight(d: UsageDayView): string {
+  const tokens = dayTokens(d)
+  if (tokens <= 0) return '2px'
+  return `${Math.max(4, (tokens / Math.max(1, usagePeak.value)) * 100)}%`
+}
+
+function avgDuration(): string {
+  const totals = usage.value?.totals
+  if (!totals || totals.turns <= 0) return '—'
+  const ms = totals.duration_ms / totals.turns
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  return `${(ms / 1000).toFixed(1)} s`
+}
 
 function stateType(state: string): 'success' | 'warning' | 'error' | 'default' {
   switch (state) {
@@ -104,6 +152,76 @@ function stateLabel(state: string): string {
           <div class="stat-value">{{ status.memory.goroutines }} goroutines</div>
           <div class="stat-sub">GC 次数 {{ status.memory.num_gc }}</div>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">用量趋势（{{ usage?.days ?? usageDays }} 天）</div>
+          <div class="usage-controls">
+            <div class="filter-chips">
+              <button
+                v-for="d in usageRanges"
+                :key="d"
+                type="button"
+                class="filter-chip"
+                :class="{ active: usageDays === d }"
+                @click="setUsageDays(d)"
+              >
+                {{ d }} 天
+              </button>
+            </div>
+            <n-button size="tiny" quaternary :loading="usageLoading" @click="loadUsage">刷新</n-button>
+          </div>
+        </div>
+        <div v-if="usageError" class="warning-item usage-error">{{ usageError }}</div>
+        <div v-if="!usage && usageLoading" class="center-box">
+          <n-spin size="small" />
+        </div>
+        <template v-if="usage">
+          <div class="stat-grid usage-stats">
+            <div class="usage-stat">
+              <div class="card-title">总 Token</div>
+              <div class="stat-value">{{ usageTotalTokens }}</div>
+              <div class="stat-sub">输入 {{ usage.totals.input_tokens }} · 输出 {{ usage.totals.output_tokens }}</div>
+            </div>
+            <div class="usage-stat">
+              <div class="card-title">对话回合</div>
+              <div class="stat-value">{{ usage.totals.turns }}</div>
+              <div class="stat-sub">活跃 {{ usageActiveDays }} 天 · 错误 {{ usage.totals.errors }} 次</div>
+            </div>
+            <div class="usage-stat">
+              <div class="card-title">缓存命中 Token</div>
+              <div class="stat-value">{{ usage.totals.cached_tokens }}</div>
+              <div class="stat-sub">按 Provider 返回的 cached tokens 统计</div>
+            </div>
+            <div class="usage-stat">
+              <div class="card-title">平均耗时</div>
+              <div class="stat-value">{{ avgDuration() }}</div>
+              <div class="stat-sub">每回合平均，共 {{ (usage.totals.duration_ms / 1000).toFixed(1) }} 秒</div>
+            </div>
+          </div>
+          <div class="usage-chart-wrap">
+            <div class="usage-chart-head muted">
+              <span>{{ usage.from }} → {{ usage.to }}</span>
+              <span>每日 Token（输入 + 输出）<template v-if="usage.totals.errors > 0"> · 警示色为含错误回合</template></span>
+            </div>
+            <div class="usage-chart" role="img" aria-label="每日 Token 用量柱状图">
+              <div
+                v-for="d in usageSeries"
+                :key="d.day"
+                class="usage-bar"
+                :class="{ zero: dayTokens(d) <= 0, error: d.errors > 0 }"
+                :style="{ height: barHeight(d) }"
+                :title="`${d.day}：${dayTokens(d)} Token，${d.turns} 回合${d.errors > 0 ? `，${d.errors} 次错误` : ''}`"
+              ></div>
+            </div>
+            <div class="usage-axis muted">
+              <span>{{ usage.from }}</span>
+              <span>峰值 {{ usagePeak }} Token</span>
+              <span>{{ usage.to }}</span>
+            </div>
+          </div>
+        </template>
       </div>
 
       <div class="card">

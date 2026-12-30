@@ -94,6 +94,7 @@ type Options struct {
 	ToolAdmin    ToolAdmin
 	StickerAdmin StickerAdmin
 	MediaAdmin   MediaAdmin
+	UsageAdmin   UsageAdmin
 	Static       fs.FS // web/dist; nil disables the console
 	Logger       *slog.Logger
 	StartedAt    time.Time
@@ -178,6 +179,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/media", s.withAuth(s.handleMediaView))
 	mux.HandleFunc("POST /api/v1/media/cleanup", s.withAuth(s.handleMediaCleanup))
 	mux.HandleFunc("DELETE /api/v1/media/{id}", s.withAuth(s.handleMediaDelete))
+	mux.HandleFunc("GET /api/v1/usage", s.withAuth(s.handleUsage))
 	mux.Handle("/", s.staticHandler())
 	return mux
 }

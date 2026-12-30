@@ -414,6 +414,41 @@ type MediaAdmin interface {
 	CleanupMedia(ctx context.Context) (MediaCleanupView, error)
 }
 
+// UsageTotalsView aggregates token usage over the trend window.
+type UsageTotalsView struct {
+	Turns        int   `json:"turns"`
+	Errors       int   `json:"errors"`
+	InputTokens  int   `json:"input_tokens"`
+	OutputTokens int   `json:"output_tokens"`
+	CachedTokens int   `json:"cached_tokens"`
+	DurationMS   int64 `json:"duration_ms"`
+}
+
+// UsageDayView is one calendar day in the usage trend series.
+type UsageDayView struct {
+	Day          string `json:"day"`
+	Turns        int    `json:"turns"`
+	Errors       int    `json:"errors"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	CachedTokens int    `json:"cached_tokens"`
+	DurationMS   int64  `json:"duration_ms"`
+}
+
+// UsageView is returned by GET /usage for a 7/30/90-day window.
+type UsageView struct {
+	Days   int             `json:"days"`
+	From   string          `json:"from"`
+	To     string          `json:"to"`
+	Totals UsageTotalsView `json:"totals"`
+	Series []UsageDayView  `json:"series"`
+}
+
+// UsageAdmin serves aggregated usage trends.
+type UsageAdmin interface {
+	UsageTrend(ctx context.Context, days int) (UsageView, error)
+}
+
 func (s *Server) adminUnavailable(w http.ResponseWriter) {
 	writeJSON(w, http.StatusNotImplemented, errorBody{Error: "admin api unavailable"})
 }

@@ -32,6 +32,7 @@ type fakeAdmin struct {
 	stickerDel   [2]string
 	mediaRemoved []int64
 	mediaClean   server.MediaCleanupView
+	usageDays    int
 }
 
 func (f *fakeAdmin) Config() server.ConfigView {
@@ -192,6 +193,16 @@ func (f *fakeAdmin) CleanupMedia(context.Context) (server.MediaCleanupView, erro
 	return f.mediaClean, nil
 }
 
+func (f *fakeAdmin) UsageTrend(_ context.Context, days int) (server.UsageView, error) {
+	f.usageDays = days
+	return server.UsageView{
+		Days:   days,
+		From:   "2026-03-01",
+		To:     "2026-03-07",
+		Totals: server.UsageTotalsView{Turns: 3, InputTokens: 100, OutputTokens: 20},
+	}, nil
+}
+
 func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 	t.Helper()
 	return newTestServer(t, func(o *server.Options) {
@@ -203,6 +214,7 @@ func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 		o.ToolAdmin = admin
 		o.StickerAdmin = admin
 		o.MediaAdmin = admin
+		o.UsageAdmin = admin
 	}).Handler()
 }
 
@@ -235,6 +247,7 @@ func TestAdminRoutesRequireAuthAndReturn501WhenUnavailable(t *testing.T) {
 		{http.MethodGet, "/api/v1/media"},
 		{http.MethodPost, "/api/v1/media/cleanup"},
 		{http.MethodDelete, "/api/v1/media/1"},
+		{http.MethodGet, "/api/v1/usage"},
 	}
 	for _, rt := range routes {
 		rec := doJSON(t, h, rt.method, rt.path, "", nil)
@@ -622,5 +635,36 @@ func TestAdminMedia(t *testing.T) {
 	}
 	if len(admin.mediaRemoved) != 2 || admin.mediaRemoved[0] != 999 || admin.mediaRemoved[1] != 5 {
 		t.Errorf("removed ids = %v", admin.mediaRemoved)
+	}
+}
+
+func TestAdminUsage(t *testing.T) {
+	admin := &fakeAdmin{}
+	h := adminServer(t, admin)
+
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/usage", testToken, nil)
+	if rec.Code != http.StatusOK || admin.usageDays != 30 {
+		t.Fatalf("default usage = %d days=%d body=%s", rec.Code, admin.usageDays, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"series":[]`) || !strings.Contains(rec.Body.String(), `"input_tokens":100`) {
+		t.Errorf("usage body = %s", rec.Body.String())
+	}
+	for _, tc := range []struct {
+		days string
+		want int
+	}{
+		{"7", http.StatusOK},
+		{"90", http.StatusOK},
+		{"14", http.StatusBadRequest},
+		{"abc", http.StatusBadRequest},
+		{"0", http.StatusBadRequest},
+	} {
+		rec = doJSON(t, h, http.MethodGet, "/api/v1/usage?days="+tc.days, testToken, nil)
+		if rec.Code != tc.want {
+			t.Errorf("usage days=%s = %d, want %d", tc.days, rec.Code, tc.want)
+		}
+		if tc.want == http.StatusOK && admin.usageDays != map[string]int{"7": 7, "90": 90}[tc.days] {
+			t.Errorf("handler passed days=%d for %s", admin.usageDays, tc.days)
+		}
 	}
 }

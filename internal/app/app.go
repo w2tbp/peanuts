@@ -392,6 +392,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		ToolAdmin:    a,
 		StickerAdmin: a,
 		MediaAdmin:   a,
+		UsageAdmin:   a,
 		Static:       web.Dist(),
 		Logger:       log,
 		StartedAt:    a.startedAt,

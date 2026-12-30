@@ -312,3 +312,25 @@ export interface MediaCleanupView {
   removed: number
   freed_bytes: number
 }
+
+
+export interface UsageTotalsView {
+  turns: number
+  errors: number
+  input_tokens: number
+  output_tokens: number
+  cached_tokens: number
+  duration_ms: number
+}
+
+export interface UsageDayView extends UsageTotalsView {
+  day: string
+}
+
+export interface UsageView {
+  days: number
+  from: string
+  to: string
+  totals: UsageTotalsView
+  series: UsageDayView[]
+}

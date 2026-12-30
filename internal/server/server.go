@@ -126,6 +126,9 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("server: listen %s: %w", s.opts.Addr, err)
 	}
 	s.log.Info("admin server listening", "addr", ln.Addr().String())
+	// Derive request contexts from ctx so long-lived SSE streams end promptly
+	// on shutdown instead of holding Shutdown open until the client leaves.
+	s.httpSrv.BaseContext = func(net.Listener) context.Context { return ctx }
 	errCh := make(chan error, 1)
 	go func() { errCh <- s.httpSrv.Serve(ln) }()
 	select {

@@ -771,13 +771,13 @@ channels:
 		}
 		defer a.Close()
 		found := false
-		for _, w := range a.warnings {
+		for _, w := range a.Warnings() {
 			if strings.Contains(w, "owners is empty") {
 				found = true
 			}
 		}
 		if !found {
-			t.Fatalf("warnings = %v", a.warnings)
+			t.Fatalf("warnings = %v", a.Warnings())
 		}
 	})
 }

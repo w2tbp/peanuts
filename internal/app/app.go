@@ -38,21 +38,45 @@ type Options struct {
 	Version    string
 	// AdapterFactory overrides channel adapter construction (used by tests).
 	AdapterFactory func(cfg config.ChannelConfig, log *slog.Logger) (channel.Adapter, error)
+	// QRConnect overrides the QQ QR binding client (used by tests).
+	QRConnect *qqofficial.QRConnect
+}
+
+// sharedMiddlewares are channel-independent pipeline stages built once.
+type sharedMiddlewares struct {
+	dedup   pipeline.Middleware
+	history pipeline.Middleware
+	command pipeline.Middleware
+	wake    pipeline.Middleware
+	trigger pipeline.Middleware
 }
 
 type App struct {
-	opts      Options
-	log       *slog.Logger
-	ring      *kernel.LogRing
-	db        *storage.DB
-	provider  *agent.OpenAI
-	sessions  *session.Manager
-	runtime   *agent.Runtime
-	commands  *command.Router
-	server    *server.Server
-	channels  []*channelRuntime
-	warnings  []string
-	startedAt time.Time
+	opts        Options
+	log         *slog.Logger
+	ring        *kernel.LogRing
+	db          *storage.DB
+	cfgMgr      *config.Manager
+	provider    *agent.OpenAI
+	sessions    *session.Manager
+	runtime     *agent.Runtime
+	commands    *command.Router
+	server      *server.Server
+	mw          sharedMiddlewares
+	missingWarn string
+	startedAt   time.Time
+
+	// chMu guards channels and runCtx; runCtx is non-nil while Run is active.
+	chMu     sync.RWMutex
+	channels []*channelRuntime
+	runCtx   context.Context
+
+	// bindMu guards bindSess and the bind worker lifecycle; bindOp serializes
+	// credential persistence against unbind.
+	bindMu     sync.Mutex
+	bindOp     sync.Mutex
+	bindClient *qqofficial.QRConnect
+	bindSess   *bindSession
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -68,6 +92,7 @@ type App struct {
 var (
 	_ agent.Deliverer      = (*App)(nil)
 	_ server.DebugChatter  = (*App)(nil)
+	_ server.Binder        = (*App)(nil)
 	_ pipeline.HistorySink = (*App)(nil)
 )
 
@@ -110,13 +135,6 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		return nil, err
 	}
 	log = log.With("component", "peanuts")
-	warnings := append([]string(nil), cfgMgr.Warnings()...)
-	if missingWarn != "" {
-		warnings = append([]string{missingWarn}, warnings...)
-	}
-	for _, w := range warnings {
-		log.Warn("config warning", "warning", w)
-	}
 
 	token := strings.TrimSpace(cfg.Server.AdminToken)
 	if token == "" {
@@ -127,15 +145,24 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	bindClient := opts.QRConnect
+	if bindClient == nil {
+		bindClient = &qqofficial.QRConnect{}
+	}
 	a := &App{
-		opts:       opts,
-		log:        log,
-		ring:       ring,
-		db:         db,
-		warnings:   warnings,
-		startedAt:  time.Now(),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		opts:        opts,
+		log:         log,
+		ring:        ring,
+		db:          db,
+		cfgMgr:      cfgMgr,
+		missingWarn: missingWarn,
+		startedAt:   time.Now(),
+		bindClient:  bindClient,
+		baseCtx:     baseCtx,
+		baseCancel:  baseCancel,
+	}
+	for _, w := range a.Warnings() {
+		log.Warn("config warning", "warning", w)
 	}
 
 	// LLM provider (config validation guarantees the default provider exists).
@@ -199,16 +226,17 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	a.server = server.New(server.Options{
-		Addr:      cfg.Server.Listen,
-		Token:     token,
-		Version:   opts.Version,
-		Ring:      ring,
-		Channels:  a.channelStatuses,
-		Warnings:  a.warnings,
-		Debug:     a,
-		Static:    web.Dist(),
-		Logger:    log,
-		StartedAt: a.startedAt,
+		Addr:       cfg.Server.Listen,
+		Token:      token,
+		Version:    opts.Version,
+		Ring:       ring,
+		Channels:   a.channelStatuses,
+		WarningsFn: a.currentWarnings,
+		Binder:     a,
+		Debug:      a,
+		Static:     web.Dist(),
+		Logger:     log,
+		StartedAt:  a.startedAt,
 	})
 
 	success = true
@@ -222,24 +250,17 @@ func providerModels(cfg *config.Config) []string {
 	return nil
 }
 
-// setupChannels builds per-channel adapters, dispatchers and pipeline chains.
-// The shared middlewares (dedup/history/command/wake/trigger) are constructed
-// once; access and tier are per channel.
+// setupChannels builds shared pipeline middlewares and a runtime for every
+// enabled qqofficial channel that already has bot credentials. Channels
+// without credentials stay unbound until bound via QR in the admin console.
 func (a *App) setupChannels(cfg *config.Config) error {
-	factory := a.opts.AdapterFactory
-	if factory == nil {
-		factory = defaultAdapter
+	a.mw = sharedMiddlewares{
+		dedup:   pipeline.NewDedup(10*time.Minute, 0),
+		history: pipeline.NewHistory(pipeline.HistoryOptions{Limit: cfg.Agent.HistoryLimit, Sink: a, Log: a.log}),
+		command: pipeline.NewCommand(a.commands),
+		wake:    pipeline.NewWake(pipeline.WakeOptions{}),
+		trigger: pipeline.NewTrigger(),
 	}
-	dedup := pipeline.NewDedup(10*time.Minute, 0)
-	history := pipeline.NewHistory(pipeline.HistoryOptions{
-		Limit: cfg.Agent.HistoryLimit,
-		Sink:  a,
-		Log:   a.log,
-	})
-	cmdMW := pipeline.NewCommand(a.commands)
-	wake := pipeline.NewWake(pipeline.WakeOptions{})
-	trigger := pipeline.NewTrigger()
-
 	for _, cc := range cfg.Channels {
 		if !cc.Enabled {
 			a.log.Info("channel disabled, skipping", "channel", cc.ID)
@@ -250,48 +271,62 @@ func (a *App) setupChannels(cfg *config.Config) error {
 			continue
 		}
 		if cc.AppID == "" || cc.AppSecret == "" {
-			a.log.Warn("channel missing app credentials, skipping", "channel", cc.ID)
+			a.log.Info("channel unbound; scan QR in admin console to bind", "channel", cc.ID)
 			continue
 		}
-		access, err := pipeline.NewAccess(pipeline.AccessConfig{
-			C2CMode:    cc.Access.C2CMode,
-			C2CAllow:   cc.Access.C2CAllow,
-			C2CDeny:    cc.Access.C2CDeny,
-			GroupMode:  cc.Access.GroupMode,
-			GroupAllow: cc.Access.GroupAllow,
-			GroupDeny:  cc.Access.GroupDeny,
-		})
+		cr, err := a.buildChannelRuntime(cc)
 		if err != nil {
-			return fmt.Errorf("app: channel %s: %w", cc.ID, err)
+			return err
 		}
-		clog := a.log.With("channel", cc.ID)
-		adapter, err := factory(cc, clog)
-		if err != nil {
-			return fmt.Errorf("app: channel %s adapter: %w", cc.ID, err)
-		}
-		dispatcher := channel.NewDispatcher(adapter, channel.DispatcherOptions{
-			ChunkLimit: cc.TextChunkLimit,
-			Logger:     clog,
-		})
-		chain := pipeline.NewChain(
-			dedup,
-			access,
-			pipeline.NewTier(pipeline.TierOptions{Owners: cc.Owners}),
-			cmdMW,
-			history,
-			wake,
-			trigger,
-		)
-		a.channels = append(a.channels, &channelRuntime{
-			id:         cc.ID,
-			cfg:        cc,
-			adapter:    adapter,
-			dispatcher: dispatcher,
-			chain:      chain,
-		})
+		a.channels = append(a.channels, cr)
 		a.log.Info("channel configured", "channel", cc.ID)
 	}
 	return nil
+}
+
+// buildChannelRuntime constructs the adapter, dispatcher and pipeline chain
+// for one bound channel.
+func (a *App) buildChannelRuntime(cc config.ChannelConfig) (*channelRuntime, error) {
+	factory := a.opts.AdapterFactory
+	if factory == nil {
+		factory = defaultAdapter
+	}
+	access, err := pipeline.NewAccess(pipeline.AccessConfig{
+		C2CMode:    cc.Access.C2CMode,
+		C2CAllow:   cc.Access.C2CAllow,
+		C2CDeny:    cc.Access.C2CDeny,
+		GroupMode:  cc.Access.GroupMode,
+		GroupAllow: cc.Access.GroupAllow,
+		GroupDeny:  cc.Access.GroupDeny,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("app: channel %s: %w", cc.ID, err)
+	}
+	clog := a.log.With("channel", cc.ID)
+	adapter, err := factory(cc, clog)
+	if err != nil {
+		return nil, fmt.Errorf("app: channel %s adapter: %w", cc.ID, err)
+	}
+	dispatcher := channel.NewDispatcher(adapter, channel.DispatcherOptions{
+		ChunkLimit: cc.TextChunkLimit,
+		Logger:     clog,
+	})
+	chain := pipeline.NewChain(
+		a.mw.dedup,
+		access,
+		pipeline.NewTier(pipeline.TierOptions{Owners: cc.Owners}),
+		a.mw.command,
+		a.mw.history,
+		a.mw.wake,
+		a.mw.trigger,
+	)
+	return &channelRuntime{
+		id:         cc.ID,
+		cfg:        cc,
+		adapter:    adapter,
+		dispatcher: dispatcher,
+		chain:      chain,
+	}, nil
 }
 
 func defaultAdapter(cfg config.ChannelConfig, log *slog.Logger) (channel.Adapter, error) {
@@ -399,14 +434,13 @@ func (a *App) Run(ctx context.Context) error {
 	stopWatch := context.AfterFunc(ctx, cancel)
 	defer stopWatch()
 
+	a.chMu.Lock()
+	a.runCtx = runCtx
 	for _, cr := range a.channels {
-		cr := cr
-		a.wg.Add(1)
-		go func() {
-			defer a.wg.Done()
-			a.serveChannel(runCtx, cr)
-		}()
+		a.startChannelLocked(runCtx, cr)
 	}
+	a.chMu.Unlock()
+
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -416,6 +450,9 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 
 	<-runCtx.Done()
+	a.chMu.Lock()
+	a.runCtx = nil
+	a.chMu.Unlock()
 	a.wg.Wait()
 	return a.Err()
 }
@@ -456,9 +493,22 @@ func (a *App) Err() error {
 	return a.fatalErr
 }
 
-// Warnings returns the configuration warnings surfaced at startup.
+// Warnings returns the current configuration warnings, including dynamic
+// snapshot validation warnings (e.g. an unbound channel).
 func (a *App) Warnings() []string {
-	return append([]string(nil), a.warnings...)
+	return a.currentWarnings()
+}
+
+func (a *App) currentWarnings() []string {
+	var out []string
+	if a.missingWarn != "" {
+		out = append(out, a.missingWarn)
+	}
+	if a.cfgMgr != nil {
+		out = append(out, a.cfgMgr.RejectWarnings()...)
+		out = append(out, a.cfgMgr.Current().Warnings()...)
+	}
+	return out
 }
 
 // ProbeLLM checks the default LLM provider is reachable and returns the
@@ -474,18 +524,38 @@ func (a *App) ProbeLLM(ctx context.Context) (int, error) {
 type ChannelProbe struct {
 	ID      string
 	Skipped bool
+	Reason  string
 	Err     error
 }
 
-// ProbeChannels checks connectivity for each enabled channel whose adapter
-// supports probing (Probe(context.Context) error).
+// ProbeChannels checks connectivity for each enabled qqofficial channel whose
+// adapter supports probing (Probe(context.Context) error). Unbound channels
+// are reported as skipped with a hint.
 func (a *App) ProbeChannels(ctx context.Context) []ChannelProbe {
-	out := make([]ChannelProbe, 0, len(a.channels))
-	for _, cr := range a.channels {
-		p := ChannelProbe{ID: cr.id}
+	cfg := a.cfgMgr.Current().Config()
+	out := make([]ChannelProbe, 0, len(cfg.Channels))
+	for _, cc := range cfg.Channels {
+		if !cc.Enabled || cc.Kind != "qqofficial" {
+			continue
+		}
+		p := ChannelProbe{ID: cc.ID}
+		if cc.AppID == "" || cc.AppSecret == "" {
+			p.Skipped = true
+			p.Reason = "尚未绑定机器人凭据（请在管理台扫码绑定）"
+			out = append(out, p)
+			continue
+		}
+		cr := a.channelByID(cc.ID)
+		if cr == nil {
+			p.Skipped = true
+			p.Reason = "通道未启动"
+			out = append(out, p)
+			continue
+		}
 		prober, ok := cr.adapter.(interface{ Probe(context.Context) error })
 		if !ok {
 			p.Skipped = true
+			p.Reason = "适配器不支持探测"
 			out = append(out, p)
 			continue
 		}

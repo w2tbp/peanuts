@@ -23,15 +23,123 @@ type channelRuntime struct {
 	adapter    channel.Adapter
 	dispatcher *channel.Dispatcher
 	chain      *pipeline.Chain
+
+	// Guarded by App.chMu.
+	started bool
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 func (a *App) channelByID(id string) *channelRuntime {
+	a.chMu.RLock()
+	defer a.chMu.RUnlock()
+	return a.channelLocked(id)
+}
+
+// channelLocked finds a runtime; caller must hold a.chMu.
+func (a *App) channelLocked(id string) *channelRuntime {
 	for _, cr := range a.channels {
 		if cr.id == id {
 			return cr
 		}
 	}
 	return nil
+}
+
+// startChannelLocked launches the serve goroutine for a runtime; caller must
+// hold a.chMu.
+func (a *App) startChannelLocked(runCtx context.Context, cr *channelRuntime) {
+	if cr.started {
+		return
+	}
+	cctx, cancel := context.WithCancel(runCtx)
+	cr.cancel = cancel
+	cr.done = make(chan struct{})
+	cr.started = true
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer close(cr.done)
+		a.serveChannel(cctx, cr)
+	}()
+}
+
+// stopChannelLocked cancels a runtime and returns its done channel (nil when
+// it was never started); caller must hold a.chMu.
+func (a *App) stopChannelLocked(cr *channelRuntime) chan struct{} {
+	if !cr.started {
+		return nil
+	}
+	cr.started = false
+	if cr.cancel != nil {
+		cr.cancel()
+	}
+	return cr.done
+}
+
+// removeChannelLocked drops a runtime from the active list; caller must hold
+// a.chMu.
+func (a *App) removeChannelLocked(id string) {
+	out := a.channels[:0]
+	for _, cr := range a.channels {
+		if cr.id != id {
+			out = append(out, cr)
+		}
+	}
+	a.channels = out
+}
+
+func waitDone(ctx context.Context, done <-chan struct{}, timeout time.Duration) {
+	if done == nil {
+		return
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
+// activateChannel installs (or replaces) the runtime for a bound channel and
+// starts it immediately when Run is active.
+func (a *App) activateChannel(cc config.ChannelConfig) error {
+	a.chMu.Lock()
+	old := a.channelLocked(cc.ID)
+	var oldDone chan struct{}
+	if old != nil {
+		oldDone = a.stopChannelLocked(old)
+		a.removeChannelLocked(cc.ID)
+	}
+	a.chMu.Unlock()
+	waitDone(a.baseCtx, oldDone, 5*time.Second)
+
+	cr, err := a.buildChannelRuntime(cc)
+	if err != nil {
+		return err
+	}
+	a.chMu.Lock()
+	a.channels = append(a.channels, cr)
+	if a.runCtx != nil && a.runCtx.Err() == nil {
+		a.startChannelLocked(a.runCtx, cr)
+	}
+	a.chMu.Unlock()
+	a.log.Info("channel activated", "channel", cc.ID)
+	return nil
+}
+
+// deactivateChannel stops and removes the runtime for a channel.
+func (a *App) deactivateChannel(id string) {
+	a.chMu.Lock()
+	old := a.channelLocked(id)
+	var done chan struct{}
+	if old != nil {
+		done = a.stopChannelLocked(old)
+		a.removeChannelLocked(id)
+	}
+	a.chMu.Unlock()
+	waitDone(a.baseCtx, done, 5*time.Second)
 }
 
 // serveChannel runs one channel: the adapter's Start loop in its own
@@ -246,11 +354,30 @@ func (a *App) health(channelID string) channel.Health {
 }
 
 func (a *App) channelStatuses() []server.ChannelStatus {
-	out := make([]server.ChannelStatus, 0, len(a.channels))
-	for _, cr := range a.channels {
+	cfg := a.cfgMgr.Current().Config()
+	a.chMu.RLock()
+	defer a.chMu.RUnlock()
+	out := make([]server.ChannelStatus, 0, len(cfg.Channels))
+	for _, cc := range cfg.Channels {
+		if !cc.Enabled || cc.Kind != "qqofficial" {
+			continue
+		}
+		bound := cc.AppID != "" && cc.AppSecret != ""
+		cr := a.channelLocked(cc.ID)
+		if cr == nil {
+			st := server.ChannelStatus{ID: cc.ID, Bound: bound}
+			if !bound {
+				st.State = "unbound"
+			} else {
+				st.State = "disabled"
+			}
+			out = append(out, st)
+			continue
+		}
 		h := cr.adapter.Health()
 		out = append(out, server.ChannelStatus{
-			ID:          cr.id,
+			ID:          cc.ID,
+			Bound:       bound,
 			State:       h.State,
 			Since:       h.Since,
 			LastError:   h.LastError,

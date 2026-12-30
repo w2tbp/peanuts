@@ -151,7 +151,11 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	for _, p := range probes {
 		switch {
 		case p.Skipped:
-			fmt.Fprintf(stdout, "  [跳过] 通道 %s: 适配器不支持探测\n", p.ID)
+			reason := p.Reason
+			if reason == "" {
+				reason = "适配器不支持探测"
+			}
+			fmt.Fprintf(stdout, "  [跳过] 通道 %s: %s\n", p.ID, reason)
 		case p.Err != nil:
 			failed = true
 			fmt.Fprintf(stdout, "  [失败] 通道 %s: %v\n", p.ID, p.Err)

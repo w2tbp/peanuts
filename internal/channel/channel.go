@@ -38,6 +38,19 @@ type Event struct {
 	// group @ message). QuoteBot is true when the message quotes a bot reply.
 	AtBot    bool
 	QuoteBot bool
+	// RawType is the platform event type (e.g. GROUP_AT_MESSAGE_CREATE),
+	// kept for adapters that need platform-specific wake semantics.
+	RawType  string
+	Mentions []Mention
+}
+
+// Mention is one @ entity attached to an inbound message.
+type Mention struct {
+	ID       string
+	Nickname string
+	Username string
+	IsYou    bool
+	Bot      bool
 }
 
 type Attachment struct {

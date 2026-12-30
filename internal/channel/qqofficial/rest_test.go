@@ -693,6 +693,9 @@ func TestNormalizeDispatch(t *testing.T) {
 		if ev.AtBot {
 			t.Errorf("AtBot should be false: %+v", ev)
 		}
+		if ev.RawType != "GROUP_MESSAGE_CREATE" || len(ev.Mentions) != 1 || ev.Mentions[0].ID != "bot" || ev.Mentions[0].IsYou {
+			t.Errorf("raw type/mentions = %+v", ev)
+		}
 	})
 
 	t.Run("group full message with mention", func(t *testing.T) {

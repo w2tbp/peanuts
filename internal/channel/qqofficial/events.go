@@ -41,9 +41,11 @@ type messageEvent struct {
 	Author      msgAuthor       `json:"author"`
 	Attachments []msgAttachment `json:"attachments"`
 	Mentions    []struct {
-		ID    string `json:"id"`
-		IsYou bool   `json:"is_you"`
-		Bot   bool   `json:"bot"`
+		ID       string `json:"id"`
+		Nickname string `json:"nickname"`
+		Username string `json:"username"`
+		IsYou    bool   `json:"is_you"`
+		Bot      bool   `json:"bot"`
 	} `json:"mentions"`
 	MessageReference *struct {
 		MessageID string `json:"message_id"`
@@ -115,6 +117,7 @@ func normalizeDispatch(channelID string, frame dispatchFrame, now time.Time) (ch
 			ReceivedAt:  now,
 			Raw:         frame.D,
 			AtBot:       true,
+			RawType:     frame.T,
 		}
 		if d.ID == "" {
 			ev.ReplyRef = nil
@@ -154,6 +157,8 @@ func normalizeDispatch(channelID string, frame dispatchFrame, now time.Time) (ch
 			ReceivedAt:  now,
 			Raw:         frame.D,
 			AtBot:       atBot,
+			RawType:     frame.T,
+			Mentions:    mapMentions(d.Mentions),
 		}
 		if d.ID == "" {
 			ev.ReplyRef = nil
@@ -259,6 +264,29 @@ func mapAttachments(in []msgAttachment) []channel.Attachment {
 			Size:     a.Size,
 			MIME:     a.ContentType,
 			ASRText:  a.ASRReferText,
+		})
+	}
+	return out
+}
+
+func mapMentions(in []struct {
+	ID       string `json:"id"`
+	Nickname string `json:"nickname"`
+	Username string `json:"username"`
+	IsYou    bool   `json:"is_you"`
+	Bot      bool   `json:"bot"`
+}) []channel.Mention {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]channel.Mention, 0, len(in))
+	for _, m := range in {
+		out = append(out, channel.Mention{
+			ID:       m.ID,
+			Nickname: m.Nickname,
+			Username: m.Username,
+			IsYou:    m.IsYou,
+			Bot:      m.Bot,
 		})
 	}
 	return out

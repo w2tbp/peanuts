@@ -258,7 +258,26 @@ func (a *App) setupChannels(cfg *config.Config) error {
 		dedup:   pipeline.NewDedup(10*time.Minute, 0),
 		history: pipeline.NewHistory(pipeline.HistoryOptions{Limit: cfg.Agent.HistoryLimit, Sink: a, Log: a.log}),
 		command: pipeline.NewCommand(a.commands),
-		wake:    pipeline.NewWake(pipeline.WakeOptions{}),
+		wake: pipeline.NewWake(pipeline.WakeOptions{
+			Words: func() pipeline.WakeWordTables {
+				wc := a.cfgMgr.Current().Config().Rules.Wake
+				if !wc.Enabled {
+					return pipeline.WakeWordTables{}
+				}
+				return pipeline.WakeWordTables{Strong: wc.Strong, Weak: wc.Weak, Excludes: wc.Excludes}
+			},
+			AppID: func(channelID string) string {
+				for _, cc := range a.cfgMgr.Current().Config().Channels {
+					if cc.ID == channelID {
+						return cc.AppID
+					}
+				}
+				return ""
+			},
+			OnHit: func(channelID string, hit pipeline.WakeHit, ev channel.Event) {
+				a.log.Debug("group wake word hit", "channel", channelID, "word", hit.Word, "tier", string(hit.Tier), "sender", ev.SenderID)
+			},
+		}),
 		trigger: pipeline.NewTrigger(),
 	}
 	for _, cc := range cfg.Channels {

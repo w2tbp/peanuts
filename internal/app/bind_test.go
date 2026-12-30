@@ -203,6 +203,9 @@ channels:
       c2c_allow: ["u1"]
       group_mode: allowlist
       group_allow: ["g1"]
+rules:
+  quiet_window:
+    idle_ms: 0
 `, llmURL, creds)
 }
 

@@ -107,7 +107,7 @@ func newFixture(t *testing.T, cfg AccessConfig, owners []string, histLimit int, 
 	exec := &fakeExecutor{known: map[string]bool{"/ping": true, "/stop": true}}
 	sink := &fakeSink{}
 	hist := NewHistory(HistoryOptions{Limit: histLimit, Sink: sink, Log: testLogger()})
-	wake := NewWake(WakeOptions{Active: active})
+	wake := NewWake(WakeOptions{Active: active, Untriggered: hist.RecordUntriggered})
 	chain := NewChain(
 		NewDedup(time.Minute, 256),
 		acc,
@@ -115,6 +115,8 @@ func newFixture(t *testing.T, cfg AccessConfig, owners []string, histLimit int, 
 		NewCommand(exec),
 		hist,
 		wake,
+		NewQuietWindow(QuietWindowOptions{}),
+		NewFragmentMerge(),
 		NewTrigger(),
 	)
 	return &fixture{access: acc, tier: NewTier(TierOptions{Owners: owners}), hist: hist, wake: wake, exec: exec, sink: sink, chain: chain}
@@ -134,7 +136,7 @@ func defaultAccessConfig() AccessConfig {
 func TestChainMiddlewareOrder(t *testing.T) {
 	fx := newFixture(t, defaultAccessConfig(), []string{"u-owner"}, 10, nil)
 	got := strings.Join(fx.chain.Middlewares(), ",")
-	want := "dedup,access,tier,command,history,wake,trigger"
+	want := "dedup,access,tier,command,history,wake,quietwindow,fragmentmerge,trigger"
 	if got != want {
 		t.Fatalf("middleware order = %s, want %s", got, want)
 	}
@@ -544,15 +546,24 @@ func TestHistoryRingLimitAndDisable(t *testing.T) {
 	if h.Snapshot("other") != nil {
 		t.Error("other session should be empty")
 	}
-	if sink.count() != 5 {
-		t.Errorf("sink count = %d, want 5", sink.count())
+	if sink.count() != 0 {
+		t.Errorf("history Handle must not persist; sink count = %d", sink.count())
+	}
+	// Only wake-dropped messages are persisted as context.
+	h.RecordUntriggered(ctx, &Message{Ev: groupEvent("h5", "g1", "mem1", "闲聊", false), SessionKey: "s1", ReceivedAt: baseTime})
+	if sink.count() != 1 {
+		t.Errorf("sink count after RecordUntriggered = %d, want 1", sink.count())
 	}
 
 	// Non-group and non-message events are not buffered.
 	c2c := &Message{Ev: c2cEvent("x", "u1", "hi"), SessionKey: "s2", ReceivedAt: baseTime}
 	_ = h.Handle(ctx, c2c, noop)
+	h.RecordUntriggered(ctx, c2c)
 	if h.Snapshot("s2") != nil {
 		t.Error("c2c message should not enter group history buffer")
+	}
+	if sink.count() != 1 {
+		t.Errorf("c2c RecordUntriggered must not persist, sink=%d", sink.count())
 	}
 
 	// Disabled history: no buffer, no sink.
@@ -562,6 +573,7 @@ func TestHistoryRingLimitAndDisable(t *testing.T) {
 	if err := disabled.Handle(ctx, m, noop); err != nil {
 		t.Fatal(err)
 	}
+	disabled.RecordUntriggered(ctx, m)
 	if disabled.Snapshot("s3") != nil || sink2.count() != 0 {
 		t.Errorf("disabled history recorded: snap=%v sink=%d", disabled.Snapshot("s3"), sink2.count())
 	}
@@ -570,17 +582,12 @@ func TestHistoryRingLimitAndDisable(t *testing.T) {
 func TestHistorySinkErrorDoesNotBreakChain(t *testing.T) {
 	sink := &fakeSink{err: errors.New("db down")}
 	h := NewHistory(HistoryOptions{Limit: 5, Sink: sink, Log: testLogger()})
-	nextCalled := false
 	m := &Message{Ev: groupEvent("h1", "g1", "mem1", "text", false), SessionKey: "s1", ReceivedAt: baseTime}
-	if err := h.Handle(context.Background(), m, func(ctx context.Context, m *Message) error {
-		nextCalled = true
-		return nil
-	}); err != nil {
+	if err := h.Handle(context.Background(), m, func(ctx context.Context, m *Message) error { return nil }); err != nil {
 		t.Fatalf("Handle returned error: %v", err)
 	}
-	if !nextCalled {
-		t.Error("next should still be called when the sink fails")
-	}
+	// A failing sink is logged and swallowed by RecordUntriggered.
+	h.RecordUntriggered(context.Background(), m)
 	if len(h.Snapshot("s1")) != 1 {
 		t.Error("in-memory buffer should still record the message")
 	}

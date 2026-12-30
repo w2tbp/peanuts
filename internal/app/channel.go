@@ -273,14 +273,24 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 	}
 }
 
-// RecordGroupMessage implements pipeline.HistorySink: untriggered group
-// messages are persisted as role=context for later agent turns. Messages that
-// addressed the bot are skipped because the agent transcript already stores
-// them as role=user.
-func (a *App) RecordGroupMessage(ctx context.Context, m *pipeline.Message) error {
-	if m.Ev.AtBot || m.Ev.QuoteBot {
-		return nil
+// releaseTrigger receives a Trigger emitted asynchronously by a quietwindow
+// flush. A stopped channel or cancelled context drops the batch.
+func (a *App) releaseTrigger(ctx context.Context, tr *pipeline.Trigger) {
+	if tr == nil || tr.Message == nil || ctx.Err() != nil {
+		return
 	}
+	cr := a.channelByID(tr.Message.Ev.ChannelID)
+	if cr == nil {
+		return
+	}
+	a.dispatchTrigger(ctx, cr, tr)
+}
+
+// RecordGroupMessage implements pipeline.HistorySink: untriggered group
+// messages (dropped by wake) are persisted as role=context for later agent
+// turns. Triggered messages never reach this sink: the agent transcript stores
+// them as role=user (merged text for quietwindow batches).
+func (a *App) RecordGroupMessage(ctx context.Context, m *pipeline.Message) error {
 	if strings.TrimSpace(m.Ev.Text) == "" {
 		return nil
 	}

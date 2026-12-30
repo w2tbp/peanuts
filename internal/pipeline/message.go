@@ -21,7 +21,8 @@ type Message struct {
 	Drop        bool   // stop the chain and produce no trigger
 	SilentDrop  bool   // blacklisted/unauthorized: no output, no persistence
 	TriggerText string
-	History     []HistoryItem // recent prior group history, excluding the current message
+	History     []HistoryItem  // recent prior group history, excluding the current message
+	Fragments   []FragmentView // per-fragment views when a quietwindow batch was merged
 	ReplyRef    *channel.ReplyRef
 	ReceivedAt  time.Time
 }

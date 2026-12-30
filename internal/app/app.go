@@ -44,11 +44,13 @@ type Options struct {
 
 // sharedMiddlewares are channel-independent pipeline stages built once.
 type sharedMiddlewares struct {
-	dedup   pipeline.Middleware
-	history pipeline.Middleware
-	command pipeline.Middleware
-	wake    pipeline.Middleware
-	trigger pipeline.Middleware
+	dedup         pipeline.Middleware
+	history       pipeline.Middleware
+	command       pipeline.Middleware
+	wake          pipeline.Middleware
+	quiet         *pipeline.QuietWindow
+	fragmentMerge pipeline.Middleware
+	trigger       pipeline.Middleware
 }
 
 type App struct {
@@ -254,11 +256,30 @@ func providerModels(cfg *config.Config) []string {
 // enabled qqofficial channel that already has bot credentials. Channels
 // without credentials stay unbound until bound via QR in the admin console.
 func (a *App) setupChannels(cfg *config.Config) error {
+	trigger := pipeline.NewTrigger()
+	fragmentMerge := pipeline.NewFragmentMerge()
+	quiet := pipeline.NewQuietWindow(pipeline.QuietWindowOptions{
+		Config: func() pipeline.QuietWindowConfig {
+			qw := a.cfgMgr.Current().Config().Rules.QuietWindow
+			return pipeline.QuietWindowConfig{
+				IdleMS:       qw.IdleMS,
+				EmptyShellMS: qw.EmptyShellMS,
+				MaxWaitMS:    qw.MaxWaitMS,
+				MaxFragments: qw.MaxFragments,
+			}
+		},
+		Tail:    pipeline.NewChain(fragmentMerge, trigger),
+		Release: a.releaseTrigger,
+		Logger:  a.log,
+	})
+	history := pipeline.NewHistory(pipeline.HistoryOptions{Limit: cfg.Agent.HistoryLimit, Sink: a, Log: a.log})
 	a.mw = sharedMiddlewares{
 		dedup:   pipeline.NewDedup(10*time.Minute, 0),
-		history: pipeline.NewHistory(pipeline.HistoryOptions{Limit: cfg.Agent.HistoryLimit, Sink: a, Log: a.log}),
+		history: history,
 		command: pipeline.NewCommand(a.commands),
 		wake: pipeline.NewWake(pipeline.WakeOptions{
+			Active:      quiet.Active,
+			Untriggered: history.RecordUntriggered,
 			Words: func() pipeline.WakeWordTables {
 				wc := a.cfgMgr.Current().Config().Rules.Wake
 				if !wc.Enabled {
@@ -278,7 +299,9 @@ func (a *App) setupChannels(cfg *config.Config) error {
 				a.log.Debug("group wake word hit", "channel", channelID, "word", hit.Word, "tier", string(hit.Tier), "sender", ev.SenderID)
 			},
 		}),
-		trigger: pipeline.NewTrigger(),
+		quiet:         quiet,
+		fragmentMerge: fragmentMerge,
+		trigger:       trigger,
 	}
 	for _, cc := range cfg.Channels {
 		if !cc.Enabled {
@@ -337,6 +360,8 @@ func (a *App) buildChannelRuntime(cc config.ChannelConfig) (*channelRuntime, err
 		a.mw.command,
 		a.mw.history,
 		a.mw.wake,
+		a.mw.quiet,
+		a.mw.fragmentMerge,
 		a.mw.trigger,
 	)
 	return &channelRuntime{
@@ -481,6 +506,9 @@ func (a *App) Run(ctx context.Context) error {
 func (a *App) Close() error {
 	a.closeOnce.Do(func() {
 		a.baseCancel()
+		if a.mw.quiet != nil {
+			a.mw.quiet.Close()
+		}
 		if a.sessions != nil {
 			a.sessions.Close()
 		}

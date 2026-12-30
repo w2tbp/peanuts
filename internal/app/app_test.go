@@ -228,6 +228,9 @@ channels:
       group_mode: allowlist
       group_allow: ["g1"]
       group_deny: ["g-denied"]
+rules:
+  quiet_window:
+    idle_ms: 0
 `, llmURL)
 }
 

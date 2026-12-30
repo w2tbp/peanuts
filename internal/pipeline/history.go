@@ -23,6 +23,10 @@ type HistoryOptions struct {
 // History keeps a per-peer ring buffer of group messages passed through the
 // chain. It runs before wake so untriggered group chat remains available as
 // context without triggering a reply. Commands never reach this stage.
+// Triggered messages are persisted by the agent runtime as role=user (merged
+// text for quietwindow batches); only messages wake drops are persisted here
+// as role=context via RecordUntriggered, so a triggered message never shows up
+// twice or collides on its msg_id.
 type History struct {
 	limit int
 	sink  HistorySink
@@ -74,12 +78,22 @@ func (h *History) Handle(ctx context.Context, m *Message, next Next) error {
 		MsgID:      msgID,
 		At:         m.ReceivedAt,
 	})
-	if h.sink != nil {
-		if err := h.sink.RecordGroupMessage(ctx, m); err != nil {
-			h.log.Warn("group history persist failed", "session", m.SessionKey, "err", err)
-		}
-	}
 	return next(ctx, m)
+}
+
+// RecordUntriggered persists a group message that wake dropped (role=context).
+// It is a no-op when history is disabled, for non-group events, or without a
+// sink; sink errors are logged and never break the chain.
+func (h *History) RecordUntriggered(ctx context.Context, m *Message) {
+	if h == nil || h.limit <= 0 || h.sink == nil {
+		return
+	}
+	if m == nil || m.Ev.Kind != channel.KindMessage || m.Ev.Scope != channel.ScopeGroup {
+		return
+	}
+	if err := h.sink.RecordGroupMessage(ctx, m); err != nil {
+		h.log.Warn("group history persist failed", "session", m.SessionKey, "err", err)
+	}
 }
 
 func (h *History) append(sessionKey string, item HistoryItem) {

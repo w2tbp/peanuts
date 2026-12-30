@@ -22,6 +22,9 @@ type WakeOptions struct {
 	AppID func(channelID string) string
 	// OnHit reports an implicit wake-word hit (debug logging).
 	OnHit func(channelID string, hit WakeHit, ev channel.Event)
+	// Untriggered is called for a group message dropped by wake so history can
+	// persist it as role=context (only untriggered chat reaches persistence).
+	Untriggered func(ctx context.Context, m *Message)
 }
 
 // Wake decides whether a message triggers the agent. C2C always triggers;
@@ -59,6 +62,9 @@ func (w *Wake) Handle(ctx context.Context, m *Message, next Next) error {
 			return next(ctx, m)
 		}
 		m.Drop = true
+		if w.opts.Untriggered != nil {
+			w.opts.Untriggered(ctx, m)
+		}
 		return nil
 	default:
 		m.Drop = true

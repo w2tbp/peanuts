@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,6 +88,42 @@ func (p *OpenAI) Name() string { return p.name }
 func (p *OpenAI) Wait() { p.wg.Wait() }
 
 func (p *OpenAI) endpoint(path string) string { return p.baseURL + path }
+
+// CompleteImage asks a vision-capable model to answer prompt about one image.
+// It reuses the streaming endpoint with a data URL image part and returns the
+// concatenated text.
+func (p *OpenAI) CompleteImage(ctx context.Context, model, prompt string, image []byte, mimeType string) (string, error) {
+	if len(image) == 0 {
+		return "", errors.New("openai: empty image")
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "image/png"
+	}
+	dataURL := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(image)
+	stream, err := p.Chat(ctx, Request{
+		Model: model,
+		Messages: []Message{{
+			Role:    "user",
+			Content: prompt,
+			Images:  []ImagePart{{URL: dataURL}},
+		}},
+		Stream: true,
+	})
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	for chunk := range stream {
+		if chunk.Err != nil {
+			return "", chunk.Err
+		}
+		out.WriteString(chunk.DeltaText)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out.String()), nil
+}
 
 func (p *OpenAI) setAuth(req *http.Request) {
 	if p.apiKey != "" {

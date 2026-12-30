@@ -24,8 +24,10 @@ import (
 // ---------- fake LLM (OpenAI-compatible) ----------
 
 type llmMsg struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	Name       string          `json:"name,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
 }
 
 func (m llmMsg) text() string {
@@ -37,16 +39,23 @@ func (m llmMsg) text() string {
 }
 
 type llmCall struct {
-	Model    string   `json:"model"`
-	Stream   bool     `json:"stream"`
-	Messages []llmMsg `json:"messages"`
+	Model    string          `json:"model"`
+	Stream   bool            `json:"stream"`
+	Messages []llmMsg        `json:"messages"`
+	Tools    json.RawMessage `json:"tools"`
+}
+
+type fakeToolCall struct {
+	Name string
+	Args string
 }
 
 type fakeLLM struct {
-	srv    *httptest.Server
-	mu     sync.Mutex
-	calls  []llmCall
-	status int
+	srv      *httptest.Server
+	mu       sync.Mutex
+	calls    []llmCall
+	status   int
+	toolHook func(call llmCall) (fakeToolCall, bool)
 }
 
 func newFakeLLM(t *testing.T) *fakeLLM {
@@ -106,11 +115,31 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
 	status := f.status
+	hook := f.toolHook
 	f.mu.Unlock()
 	if status != 0 {
 		w.WriteHeader(status)
 		fmt.Fprint(w, `{"error":{"message":"bad model"}}`)
 		return
+	}
+	if hook != nil {
+		if tc, ok := hook(call); ok {
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunk := map[string]any{
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{"tool_calls": []any{map[string]any{
+						"index": 0, "id": "call_1", "type": "function",
+						"function": map[string]any{"name": tc.Name, "arguments": tc.Args},
+					}}},
+					"finish_reason": "tool_calls",
+				}},
+				"usage": map[string]any{"prompt_tokens": 8, "completion_tokens": 3},
+			}
+			b, _ := json.Marshal(chunk)
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+			return
+		}
 	}
 	reply := "回复:" + lastUserText(call.Messages)
 	w.Header().Set("Content-Type", "text/event-stream")

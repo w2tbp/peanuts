@@ -66,6 +66,7 @@ type App struct {
 	db          *storage.DB
 	cfgMgr      *config.Manager
 	provider    *agent.OpenAI
+	visionProv  *agent.OpenAI
 	mediaMgr    *media.Manager
 	sessions    *session.Manager
 	runtime     *agent.Runtime
@@ -197,6 +198,31 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	} else {
 		log.Warn("llm default provider not usable; agent runs will report not configured")
 	}
+	var visionDescriber tool.ImageDescriber
+	if vc := cfg.Media.Vision; vc.Enabled {
+		model := strings.TrimSpace(vc.Model)
+		vpc, ok := cfg.LLM.Providers[vc.Provider]
+		if !ok || strings.TrimSpace(vpc.BaseURL) == "" || model == "" {
+			log.Warn("vision provider not usable; describe_image tool disabled", "provider", vc.Provider)
+		} else {
+			vp := a.provider
+			if vp == nil || vc.Provider != cfg.LLM.DefaultProvider {
+				vp = agent.NewOpenAI(agent.OpenAIConfig{
+					Name:    vc.Provider,
+					BaseURL: vpc.BaseURL,
+					APIKey:  vpc.APIKey,
+					Models:  vpc.Models,
+					Logger:  log,
+				})
+				a.visionProv = vp
+			}
+			visionDescriber = media.NewVision(media.VisionOptions{
+				Caller: vp,
+				Model:  model,
+				Logger: log,
+			})
+		}
+	}
 
 	pc := cfg.Persona
 	personaLoader := persona.NewFileLoaderOptions(persona.FileLoaderOptions{
@@ -216,6 +242,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		AllowAnyPath: !cfg.Tools.SendFile.RestrictPaths,
 	})
 	tools.Register(tool.StickerSend{Catalog: stickerLib})
+	if visionDescriber != nil {
+		tools.Register(tool.DescribeImage{
+			MediaRoot: filepath.Join(opts.DataDir, "media"),
+			Describer: visionDescriber,
+		})
+	}
 
 	a.sessions = session.NewManager(baseCtx, db, session.Options{
 		MaxQueue: cfg.Agent.MaxQueue,
@@ -644,6 +676,9 @@ func (a *App) Close() error {
 		a.wg.Wait()
 		if a.provider != nil {
 			a.provider.Wait()
+		}
+		if a.visionProv != nil {
+			a.visionProv.Wait()
 		}
 		if a.db != nil {
 			a.closeErr = a.db.Close()

@@ -263,6 +263,7 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			Tier:        msg.SenderTier,
 			Text:        msg.TriggerText,
 			MsgID:       msgID,
+			MsgIdx:      ev.MsgIdx,
 			Attachments: ev.Attachments,
 		}, nil)
 		if a.memoryMgr != nil {

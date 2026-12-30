@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -312,7 +314,7 @@ func TestRuntimeToolLoopAndDeliver(t *testing.T) {
 	})
 
 	res, err := rt.Run(ctx, agent.RunRequest{
-		Session: sess, SenderID: "u1", SenderName: "张三", Tier: auth.TierMember, Text: "上海天气？",
+		Session: sess, SenderID: "u1", SenderName: "张三", Tier: auth.TierMember, Text: "上海天气？", MsgIdx: "REFIDX_9",
 	}, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -337,7 +339,7 @@ func TestRuntimeToolLoopAndDeliver(t *testing.T) {
 
 	calls := weather.callList()
 	if len(calls) != 1 || string(calls[0].Args) != `{"city":"上海"}` || calls[0].Tier != auth.TierMember ||
-		calls[0].Scope != channel.ScopeGroup || calls[0].PeerID != "g1" || calls[0].SessionID != sess.ID || calls[0].SenderID != "u1" {
+		calls[0].Scope != channel.ScopeGroup || calls[0].PeerID != "g1" || calls[0].SessionID != sess.ID || calls[0].SenderID != "u1" || calls[0].MsgIdx != "REFIDX_9" {
 		t.Fatalf("weather calls = %+v", calls)
 	}
 
@@ -1450,6 +1452,62 @@ func TestRuntimeProactiveUsesOnlyQQSendAndSkipsPersistence(t *testing.T) {
 	msgs, err := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10)
 	if err != nil || len(msgs) != 0 {
 		t.Fatalf("proactive turn persisted transcript rows: %+v err=%v", msgs, err)
+	}
+}
+
+func TestRuntimeProactiveDeliversCardAndMedia(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	mediaDir := t.TempDir()
+	pic := filepath.Join(mediaDir, "pic.png")
+	if err := os.WriteFile(pic, []byte("PNG"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := tool.NewRegistry()
+	reg.Register(tool.QQSend{MediaRoot: mediaDir})
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "call_card", Name: "qq_send", Arguments: `{"card":{"title":"标题","description":"描述","url":"https://example.com/a","pic_url":"https://example.com/p.png"}}`}},
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 1, ID: "call_media", Name: "qq_send", Arguments: `{"content":"看图","media":{"path":"pic.png"}}`}},
+			agent.Chunk{Done: true, Finish: "tool_calls"},
+		),
+		reply(
+			agent.Chunk{DeltaText: "好的"},
+			agent.Chunk{Done: true, Finish: "stop"},
+		),
+	}}
+	deliv := &fakeDeliverer{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Deliverer: deliv,
+		HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+	res, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "system", SenderName: "peanuts", Tier: auth.TierOwner,
+		Text: "请根据当前机会决定是否主动说点什么。", Proactive: true, ProactiveHint: "机会类型：随性（70 分）",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	wantDelivered := []string{"[图文卡片] 标题", "[图片] pic.png"}
+	if len(res.Delivered) != len(wantDelivered) || res.Delivered[0] != wantDelivered[0] || res.Delivered[1] != wantDelivered[1] {
+		t.Fatalf("delivered = %+v, want %+v", res.Delivered, wantDelivered)
+	}
+	if len(deliv.sent) != 2 {
+		t.Fatalf("outbound = %+v", deliv.sent)
+	}
+	cardOut := deliv.sent[0]
+	if cardOut.Kind != channel.OutKindCard || cardOut.Card == nil || cardOut.Card.Title != "标题" || cardOut.Card.URL != "https://example.com/a" ||
+		cardOut.Scope != channel.ScopeC2C || cardOut.PeerID != "u1" {
+		t.Fatalf("card outbound = %+v", cardOut)
+	}
+	mediaOut := deliv.sent[1]
+	if mediaOut.Kind != channel.OutKindMedia || mediaOut.Media == nil || mediaOut.Media.Kind != "image" ||
+		mediaOut.Media.Path != pic || mediaOut.Media.Filename != "pic.png" || mediaOut.Text != "看图" {
+		t.Fatalf("media outbound = %+v", mediaOut)
+	}
+	if msgs, _ := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10); len(msgs) != 0 {
+		t.Fatalf("transcript rows = %+v", msgs)
 	}
 }
 

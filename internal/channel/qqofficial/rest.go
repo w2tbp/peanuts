@@ -385,15 +385,35 @@ type Media struct {
 	FileInfo string `json:"file_info"`
 }
 
+// MessageReference quotes an earlier inbound message by its REFIDX id.
+type MessageReference struct {
+	MessageID string `json:"message_id"`
+}
+
+type TuwenContent struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	URL         string `json:"url"`
+	PicURL      string `json:"pic_url"`
+}
+
+// TuwenCard is the QQ official 图文卡片 payload (msg_type=8).
+type TuwenCard struct {
+	Type    string       `json:"type"`
+	Content TuwenContent `json:"content"`
+}
+
 type SendPayload struct {
-	MsgType  int               `json:"msg_type"`
-	Content  string            `json:"content"`
-	MsgID    string            `json:"msg_id,omitempty"`
-	MsgSeq   int               `json:"msg_seq,omitempty"`
-	EventID  string            `json:"event_id,omitempty"`
-	Markdown *Markdown         `json:"markdown,omitempty"`
-	Keyboard *channel.Keyboard `json:"keyboard,omitempty"`
-	Media    *Media            `json:"media,omitempty"`
+	MsgType          int               `json:"msg_type"`
+	Content          string            `json:"content"`
+	MsgID            string            `json:"msg_id,omitempty"`
+	MsgSeq           int               `json:"msg_seq,omitempty"`
+	EventID          string            `json:"event_id,omitempty"`
+	Markdown         *Markdown         `json:"markdown,omitempty"`
+	Keyboard         *channel.Keyboard `json:"keyboard,omitempty"`
+	Media            *Media            `json:"media,omitempty"`
+	Card             *TuwenCard        `json:"card,omitempty"`
+	MessageReference *MessageReference `json:"message_reference,omitempty"`
 }
 
 func messagePath(scope channel.Scope, peerID string) string {

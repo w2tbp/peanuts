@@ -53,6 +53,9 @@ type RunRequest struct {
 	Tier       auth.Tier
 	Text       string
 	MsgID      string
+	// MsgIdx is the inbound quote index (REFIDX_...) forwarded to tools so
+	// qq_send can quote the current message.
+	MsgIdx string
 	// Attachments are the current message attachments, enriched by the
 	// pipeline attachment stage with cached LocalPath values.
 	Attachments []channel.Attachment
@@ -74,8 +77,9 @@ type RunResult struct {
 	Usage      Usage
 	Iterations int
 	Stopped    bool
-	// Delivered holds text messages actually sent through qq_send during the
-	// turn (proactive mode uses it to decide whether the model spoke).
+	// Delivered summarizes messages actually sent through qq_send during the
+	// turn: text content, or a short marker for cards and media (proactive
+	// mode uses it to decide whether the model spoke).
 	Delivered []string
 }
 
@@ -650,6 +654,7 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 		PeerID:    sess.PeerID,
 		SenderID:  req.SenderID,
 		Tier:      req.Tier,
+		MsgIdx:    req.MsgIdx,
 		Args:      json.RawMessage(args),
 	})
 	if err != nil {
@@ -676,8 +681,10 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 			if out.Kind == channel.OutKindMedia && out.Media != nil && mediaSent != nil {
 				*mediaSent++
 			}
-			if req.Proactive && out.Kind == channel.OutKindText && strings.TrimSpace(out.Text) != "" && delivered != nil {
-				*delivered = append(*delivered, out.Text)
+			if req.Proactive && delivered != nil {
+				if summary := deliveredSummary(out); summary != "" {
+					*delivered = append(*delivered, summary)
+				}
 			}
 		}
 	}
@@ -1055,10 +1062,45 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 			b.WriteString(hint)
 			b.WriteString("\n")
 		}
-		b.WriteString("这是一次主动搭话机会：如果你想开口，请调用 qq_send 发送消息（一次调用一条）；如果不想打扰对方，就保持沉默。\n")
+		b.WriteString("这是一次主动搭话机会：如果你想开口，请调用 qq_send 发送消息（一次调用一条，可发文本、媒体或图文卡片）；如果不想打扰对方，就保持沉默。\n")
 		b.WriteString("当前只有 qq_send 可用；直接输出的普通文本不会发送给用户。")
 	}
 	return b.String()
+}
+
+// deliveredSummary condenses a delivered outbound into one persisted line for
+// proactive transcript backfill.
+func deliveredSummary(out channel.Outbound) string {
+	switch out.Kind {
+	case "", channel.OutKindText, channel.OutKindMarkdown:
+		return strings.TrimSpace(out.Text)
+	case channel.OutKindCard:
+		if out.Card != nil {
+			if title := strings.TrimSpace(out.Card.Title); title != "" {
+				return "[图文卡片] " + title
+			}
+		}
+		return "[图文卡片]"
+	case channel.OutKindMedia:
+		label := "[文件]"
+		name := ""
+		if out.Media != nil {
+			switch out.Media.Kind {
+			case "image":
+				label = "[图片]"
+			case "video":
+				label = "[视频]"
+			case "voice":
+				label = "[语音]"
+			}
+			name = strings.TrimSpace(out.Media.Filename)
+		}
+		if name != "" {
+			return label + " " + name
+		}
+		return label
+	}
+	return ""
 }
 
 func tierLabel(t auth.Tier) string {

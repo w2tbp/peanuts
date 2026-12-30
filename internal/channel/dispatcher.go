@@ -100,6 +100,9 @@ func (d *Dispatcher) Send(ctx context.Context, msg Outbound) ([]Receipt, error) 
 			part.Media = nil
 			part.Card = nil
 			part.Keyboard = nil
+			if i > 0 {
+				part.QuoteID = ""
+			}
 			if i == len(chunks)-1 {
 				part.Keyboard = keyboard
 			}

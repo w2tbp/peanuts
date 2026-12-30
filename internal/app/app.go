@@ -291,12 +291,11 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	})
 	tools := tool.NewRegistry()
 	a.tools = tools
-	tools.Register(tool.QQSend{})
-	tools.Register(tool.SendFile{
-		MediaRoot:    filepath.Join(opts.DataDir, "media"),
-		ExtraRoots:   resolveDataPaths(opts.DataDir, cfg.Tools.SendFile.ExtraRoots),
-		AllowAnyPath: !cfg.Tools.SendFile.RestrictPaths,
-	})
+	mediaRoot := filepath.Join(opts.DataDir, "media")
+	extraRoots := resolveDataPaths(opts.DataDir, cfg.Tools.SendFile.ExtraRoots)
+	allowAnyPath := !cfg.Tools.SendFile.RestrictPaths
+	tools.Register(tool.QQSend{MediaRoot: mediaRoot, ExtraRoots: extraRoots, AllowAnyPath: allowAnyPath})
+	tools.Register(tool.SendFile{MediaRoot: mediaRoot, ExtraRoots: extraRoots, AllowAnyPath: allowAnyPath})
 	tools.Register(tool.AskQuestion{Asker: a.prompts})
 	tools.Register(tool.Approval{Approver: a.prompts})
 	tools.Register(tool.StickerSend{Catalog: a.stickers})

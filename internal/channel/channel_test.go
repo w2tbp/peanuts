@@ -297,6 +297,97 @@ func TestDispatcherDegradesMarkdownAndCard(t *testing.T) {
 	}
 }
 
+func TestCardValidate(t *testing.T) {
+	valid := func() *Card {
+		return &Card{Title: "标题", Desc: "描述", URL: "https://example.com/a", CoverURL: "https://example.com/p.png"}
+	}
+	tests := []struct {
+		name    string
+		card    *Card
+		wantErr string
+	}{
+		{name: "valid", card: valid()},
+		{name: "uppercase scheme ok", card: &Card{Title: "T", Desc: "D", URL: "HTTPS://e.com", CoverURL: "https://c"}},
+		{name: "nil card", card: nil, wantErr: "card"},
+		{name: "empty title", card: &Card{Title: " ", Desc: "D", URL: "https://e", CoverURL: "https://c"}, wantErr: "title 不能为空"},
+		{name: "title 50 ok", card: &Card{Title: strings.Repeat("字", 50), Desc: "D", URL: "https://e", CoverURL: "https://c"}},
+		{name: "title too long", card: &Card{Title: strings.Repeat("字", 51), Desc: "D", URL: "https://e", CoverURL: "https://c"}, wantErr: "title 最多 50 字"},
+		{name: "empty desc", card: &Card{Title: "T", Desc: "", URL: "https://e", CoverURL: "https://c"}, wantErr: "description 不能为空"},
+		{name: "desc 200 ok", card: &Card{Title: "T", Desc: strings.Repeat("字", 200), URL: "https://e", CoverURL: "https://c"}},
+		{name: "desc too long", card: &Card{Title: "T", Desc: strings.Repeat("字", 201), URL: "https://e", CoverURL: "https://c"}, wantErr: "description 最多 200 字"},
+		{name: "empty url", card: &Card{Title: "T", Desc: "D", URL: " ", CoverURL: "https://c"}, wantErr: "url 不能为空"},
+		{name: "http url", card: &Card{Title: "T", Desc: "D", URL: "http://e.com", CoverURL: "https://c"}, wantErr: "https://"},
+		{name: "url too long", card: &Card{Title: "T", Desc: "D", URL: "https://" + strings.Repeat("a", 1020), CoverURL: "https://c"}, wantErr: "url 最多 1024 字符"},
+		{name: "empty pic", card: &Card{Title: "T", Desc: "D", URL: "https://e", CoverURL: ""}, wantErr: "pic_url 不能为空"},
+		{name: "http pic", card: &Card{Title: "T", Desc: "D", URL: "https://e", CoverURL: "http://c/p.png"}, wantErr: "pic_url 必须是以 https:// 开头"},
+		{name: "pic too long", card: &Card{Title: "T", Desc: "D", URL: "https://e", CoverURL: "https://" + strings.Repeat("p", 1020)}, wantErr: "pic_url 最多 1024 字符"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.card.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want contains %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDispatcherCardPassThroughAndQuoteFirstChunk(t *testing.T) {
+	ctx := context.Background()
+	d, fa := newTestDispatcher(Capabilities{Markdown: true, Card: true, MaxTextLen: 12}, DispatcherOptions{ChunkLimit: 100})
+	d.Remember(ScopeGroup, "G1", ReplyRef{MsgID: "m1"})
+
+	card := &Card{Title: "T", Desc: "D", URL: "https://e", CoverURL: "https://c"}
+	r, err := d.Send(ctx, Outbound{Scope: ScopeGroup, PeerID: "G1", Kind: OutKindCard, Card: card, QuoteID: "REFIDX_c"})
+	if err != nil || len(r) != 1 || !r[0].Passive || r[0].Seq != 1 {
+		t.Fatalf("card send = %+v err=%v", r, err)
+	}
+	sent := fa.snapshot()
+	if sent[0].Kind != OutKindCard || sent[0].Card == nil || sent[0].Card.Title != "T" || sent[0].QuoteID != "REFIDX_c" || sent[0].ReplyTo == nil || sent[0].ReplyTo.MsgID != "m1" {
+		t.Fatalf("card sent = %+v", sent[0])
+	}
+
+	// Multi-chunk text only carries QuoteID on the first chunk; seq is shared.
+	text := strings.Repeat("abcdefghij", 4)
+	r, err = d.Send(ctx, Outbound{Scope: ScopeGroup, PeerID: "G1", Kind: OutKindText, Text: text, QuoteID: "REFIDX_t"})
+	if err != nil {
+		t.Fatalf("chunked send: %v", err)
+	}
+	if len(r) < 3 {
+		t.Fatalf("expected >=3 chunks, got %d", len(r))
+	}
+	sent = fa.snapshot()
+	chunks := sent[1:]
+	for i, m := range chunks {
+		wantQuote := ""
+		if i == 0 {
+			wantQuote = "REFIDX_t"
+		}
+		if m.QuoteID != wantQuote {
+			t.Errorf("chunk %d quote = %q, want %q", i, m.QuoteID, wantQuote)
+		}
+		if m.ReplyTo == nil || m.ReplyTo.Seq != i+2 {
+			t.Errorf("chunk %d anchor = %+v", i, m.ReplyTo)
+		}
+	}
+
+	// Card degradation keeps QuoteID.
+	d2, fa2 := newTestDispatcher(Capabilities{Card: false}, DispatcherOptions{})
+	if _, err := d2.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindCard, Card: card, QuoteID: "REFIDX_d"}); err != nil {
+		t.Fatalf("degrade send: %v", err)
+	}
+	deg := fa2.snapshot()
+	if len(deg) != 1 || deg[0].Kind != OutKindText || deg[0].QuoteID != "REFIDX_d" || !strings.Contains(deg[0].Text, "T") {
+		t.Fatalf("degraded card = %+v", deg)
+	}
+}
+
 func TestAnchorTTLExpiry(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	cache := NewAnchorCache(time.Minute, 10*time.Minute)

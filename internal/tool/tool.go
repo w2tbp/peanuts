@@ -26,7 +26,10 @@ type Call struct {
 	PeerID    string
 	SenderID  string
 	Tier      auth.Tier
-	Args      json.RawMessage
+	// MsgIdx is the inbound message's quote index (REFIDX_...) for tools that
+	// quote the current message; empty when the platform provides none.
+	MsgIdx string
+	Args   json.RawMessage
 }
 
 // Mutation describes a side effect the runtime may need to record.

@@ -81,7 +81,7 @@ func (a *Adapter) Capabilities() channel.Capabilities {
 		Markdown:   true,
 		Streaming:  false,
 		Media:      []string{"image", "file", "voice", "video"},
-		Card:       false,
+		Card:       true,
 		Buttons:    true,
 		MaxTextLen: 4500,
 	}
@@ -185,12 +185,32 @@ func (a *Adapter) Send(ctx context.Context, msg channel.Outbound) (channel.Recei
 			return channel.Receipt{}, err
 		}
 		p.MsgType = 7
-		p.Content = ""
+		p.Content = msg.Text
 		p.Media = &Media{FileInfo: fileInfo}
 	case channel.OutKindCard:
-		return channel.Receipt{}, fmt.Errorf("%w: qqofficial cards are not enabled yet", channel.ErrUnsupported)
+		if msg.Card == nil {
+			return channel.Receipt{}, fmt.Errorf("qqofficial: card outbound without card payload")
+		}
+		if err := msg.Card.Validate(); err != nil {
+			return channel.Receipt{}, fmt.Errorf("qqofficial: invalid card: %w", err)
+		}
+		p.MsgType = 8
+		p.Content = ""
+		p.Card = &TuwenCard{
+			Type: "tuwen",
+			Content: TuwenContent{
+				Title:       strings.TrimSpace(msg.Card.Title),
+				Description: strings.TrimSpace(msg.Card.Desc),
+				URL:         strings.TrimSpace(msg.Card.URL),
+				PicURL:      strings.TrimSpace(msg.Card.CoverURL),
+			},
+		}
 	default:
 		return channel.Receipt{}, fmt.Errorf("%w: kind %q", channel.ErrUnsupported, msg.Kind)
+	}
+
+	if q := strings.TrimSpace(msg.QuoteID); q != "" {
+		p.MessageReference = &MessageReference{MessageID: q}
 	}
 
 	if msg.ReplyTo.Valid() {

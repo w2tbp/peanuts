@@ -205,7 +205,7 @@ func (f *fakeAdapter) Send(ctx context.Context, msg channel.Outbound) (channel.R
 }
 
 func (f *fakeAdapter) Capabilities() channel.Capabilities {
-	return channel.Capabilities{Markdown: true, Buttons: true, MaxTextLen: 4500}
+	return channel.Capabilities{Markdown: true, Card: true, Buttons: true, MaxTextLen: 4500}
 }
 
 func (f *fakeAdapter) Health() channel.Health {

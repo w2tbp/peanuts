@@ -545,7 +545,7 @@ func TestAdapterSendPayloads(t *testing.T) {
 		t.Errorf("ID = %q", ad.ID())
 	}
 	caps := ad.Capabilities()
-	if !caps.Markdown || !caps.Buttons || caps.Streaming || caps.Card || caps.MaxTextLen != 4500 || len(caps.Media) != 4 {
+	if !caps.Markdown || !caps.Buttons || caps.Streaming || !caps.Card || caps.MaxTextLen != 4500 || len(caps.Media) != 4 {
 		t.Errorf("caps = %+v", caps)
 	}
 	if h := ad.Health(); h.State != "disconnected" {
@@ -560,10 +560,10 @@ func TestAdapterSendPayloads(t *testing.T) {
 	if err != nil || rec.PlatformMsgID != "out-1" {
 		t.Fatalf("send markdown: %+v err=%v", rec, err)
 	}
-	// 2. Text with interaction event anchor (seq must be omitted).
+	// 2. Text with interaction event anchor (seq must be omitted) and quote.
 	if _, err := ad.Send(ctx, channel.Outbound{
 		Scope: channel.ScopeC2C, PeerID: "u1", Kind: channel.OutKindText,
-		Text: "hello", ReplyTo: &channel.ReplyRef{EventID: "e1"},
+		Text: "hello", ReplyTo: &channel.ReplyRef{EventID: "e1"}, QuoteID: "REFIDX_t1",
 	}); err != nil {
 		t.Fatalf("send text: %v", err)
 	}
@@ -583,14 +583,30 @@ func TestAdapterSendPayloads(t *testing.T) {
 	if _, err := ad.Send(ctx, channel.Outbound{
 		Scope: channel.ScopeGroup, PeerID: "g1", Kind: channel.OutKindMedia,
 		Media: &channel.OutMedia{Kind: "image", Path: path},
+		Text:  "看图",
 	}); err != nil {
 		t.Fatalf("send media file: %v", err)
 	}
-	// 5. Card is unsupported.
-	if _, err := ad.Send(ctx, channel.Outbound{Scope: channel.ScopeC2C, PeerID: "u1", Kind: channel.OutKindCard, Card: &channel.Card{Title: "T"}}); !errors.Is(err, channel.ErrUnsupported) {
-		t.Fatalf("card err = %v", err)
+	// 5. Tuwen card with quote and fixed card fields.
+	if _, err := ad.Send(ctx, channel.Outbound{
+		Scope: channel.ScopeC2C, PeerID: "u1", Kind: channel.OutKindCard,
+		Card: &channel.Card{
+			Title: " 标题 ", Desc: " 描述 ",
+			URL: "https://example.com/a", CoverURL: " https://example.com/p.png ",
+		},
+		ReplyTo: &channel.ReplyRef{MsgID: "m5", Seq: 3},
+		QuoteID: "REFIDX_c1",
+	}); err != nil {
+		t.Fatalf("send card: %v", err)
 	}
-	// 6. Oversized local file is rejected before upload.
+	// 6. Invalid cards are rejected before any request.
+	if _, err := ad.Send(ctx, channel.Outbound{Scope: channel.ScopeC2C, PeerID: "u1", Kind: channel.OutKindCard, Card: &channel.Card{Title: "T"}}); err == nil || !strings.Contains(err.Error(), "description") {
+		t.Fatalf("invalid card err = %v", err)
+	}
+	if _, err := ad.Send(ctx, channel.Outbound{Scope: channel.ScopeC2C, PeerID: "u1", Kind: channel.OutKindCard}); err == nil {
+		t.Fatal("nil card should fail")
+	}
+	// 7. Oversized local file is rejected before upload.
 	big := filepath.Join(dir, "big.bin")
 	f, err := os.Create(big)
 	if err != nil {
@@ -609,8 +625,8 @@ func TestAdapterSendPayloads(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	// Expected: markdown send, text send, upload+send, upload+send = 6 requests.
-	if len(reqs) != 6 {
+	// Expected: markdown send, text send, upload+send, upload+send, card = 7 requests.
+	if len(reqs) != 7 {
 		t.Fatalf("requests = %d: %+v", len(reqs), reqs)
 	}
 	if reqs[0].path != "/v2/groups/g1/messages" {
@@ -633,6 +649,9 @@ func TestAdapterSendPayloads(t *testing.T) {
 	if _, has := b["msg_seq"]; has {
 		t.Errorf("event reply must not carry msg_seq: %v", b)
 	}
+	if ref, _ := b["message_reference"].(map[string]any); ref["message_id"] != "REFIDX_t1" {
+		t.Errorf("text message_reference = %v", b["message_reference"])
+	}
 
 	if reqs[2].path != "/v2/users/u1/files" || reqs[2].body["file_type"] != float64(1) || reqs[2].body["url"] != "https://img/a.png" || reqs[2].body["srv_send_msg"] != false {
 		t.Errorf("media upload body = %s %v", reqs[2].path, reqs[2].body)
@@ -648,8 +667,22 @@ func TestAdapterSendPayloads(t *testing.T) {
 	if reqs[4].path != "/v2/groups/g1/files" || reqs[4].body["file_data"] != base64.StdEncoding.EncodeToString([]byte("PNGDATA")) || reqs[4].body["file_name"] != "pic.png" {
 		t.Errorf("file upload body = %s %v", reqs[4].path, reqs[4].body)
 	}
-	if reqs[5].body["msg_type"] != float64(7) {
-		t.Errorf("file message = %v", reqs[5].body)
+	if b = reqs[5].body; b["msg_type"] != float64(7) || b["content"] != "看图" {
+		t.Errorf("file message = %v", b)
+	}
+
+	b = reqs[6].body
+	if reqs[6].path != "/v2/users/u1/messages" || b["msg_type"] != float64(8) || b["content"] != "" || b["msg_id"] != "m5" || b["msg_seq"] != float64(3) {
+		t.Errorf("card message = %s %v", reqs[6].path, b)
+	}
+	card, _ := b["card"].(map[string]any)
+	cc, _ := card["content"].(map[string]any)
+	if card["type"] != "tuwen" || cc["title"] != "标题" || cc["description"] != "描述" ||
+		cc["url"] != "https://example.com/a" || cc["pic_url"] != "https://example.com/p.png" {
+		t.Errorf("card payload = %v", b["card"])
+	}
+	if ref, _ := b["message_reference"].(map[string]any); ref["message_id"] != "REFIDX_c1" {
+		t.Errorf("card message_reference = %v", b["message_reference"])
 	}
 }
 
@@ -774,6 +807,30 @@ func TestNormalizeDispatch(t *testing.T) {
 			`{"id":"m4","group_openid":"g1","content":"在吗","author":{"member_openid":"mem1"},"mentions":[{"id":"bot","is_you":true}]}`), now)
 		if !ok || !ev.AtBot {
 			t.Fatalf("ok=%v event=%+v", ok, ev)
+		}
+	})
+
+	t.Run("c2c message scene quote index", func(t *testing.T) {
+		ev, ok := normalizeDispatch("qq-main", frame("C2C_MESSAGE_CREATE",
+			`{"id":"m1","content":"hi","author":{"user_openid":"u1"},"message_scene":{"source":"default","ext":["msg_idx=REFIDX_abc123","ref_msg_idx=TMP_1","auth_token=x"]}}`), now)
+		if !ok || ev.MsgIdx != "REFIDX_abc123" {
+			t.Fatalf("ok=%v event=%+v", ok, ev)
+		}
+	})
+
+	t.Run("group at message scene quote index", func(t *testing.T) {
+		ev, ok := normalizeDispatch("qq-main", frame("GROUP_AT_MESSAGE_CREATE",
+			`{"id":"m2","group_openid":"g1","content":"你好","author":{"member_openid":"mem1"},"message_scene":{"source":"default","ext":["ref_msg_idx=TMP_9","msg_idx=REFIDX_g9"]}}`), now)
+		if !ok || ev.MsgIdx != "REFIDX_g9" {
+			t.Fatalf("ok=%v event=%+v", ok, ev)
+		}
+	})
+
+	t.Run("group message without message scene", func(t *testing.T) {
+		ev, ok := normalizeDispatch("qq-main", frame("GROUP_MESSAGE_CREATE",
+			`{"id":"m3","group_openid":"g1","content":"随便","author":{"member_openid":"mem1"}}`), now)
+		if !ok || ev.MsgIdx != "" {
+			t.Fatalf("ok=%v msg_idx=%q", ok, ev.MsgIdx)
 		}
 	})
 

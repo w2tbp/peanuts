@@ -2,7 +2,10 @@ package channel
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Scope string
@@ -42,6 +45,10 @@ type Event struct {
 	// kept for adapters that need platform-specific wake semantics.
 	RawType  string
 	Mentions []Mention
+	// MsgIdx is the platform quote index of this message (QQ message_scene
+	// ext msg_idx=REFIDX_...); it is not the passive-reply MsgID. Quoting this
+	// message later uses it as message_reference.message_id.
+	MsgIdx string
 	// Interaction carries button callback details for KindInteraction events.
 	Interaction *Interaction
 }
@@ -114,6 +121,7 @@ type Outbound struct {
 	Card      *Card
 	Keyboard  *Keyboard // optional inline buttons for markdown messages
 	ReplyTo   *ReplyRef // nil => active push (msg_seq assigned by Dispatcher)
+	QuoteID   string    // optional message_reference.message_id (quote an inbound message)
 	StreamKey string
 }
 
@@ -165,6 +173,48 @@ type OutMedia struct {
 
 type Card struct {
 	Title, Desc, URL, CoverURL string
+}
+
+// Validate checks the QQ tuwen (msg_type=8) card constraints: non-empty title
+// (<=50 runes), non-empty description (<=200 runes), and https URLs (<=1024
+// chars) for both url and pic_url. The platform only returns a generic error,
+// so field-level messages are produced here.
+func (c *Card) Validate() error {
+	if c == nil {
+		return fmt.Errorf("card 不能为空")
+	}
+	title := strings.TrimSpace(c.Title)
+	if title == "" {
+		return fmt.Errorf("title 不能为空")
+	}
+	if n := utf8.RuneCountInString(title); n > 50 {
+		return fmt.Errorf("title 最多 50 字（当前 %d）", n)
+	}
+	desc := strings.TrimSpace(c.Desc)
+	if desc == "" {
+		return fmt.Errorf("description 不能为空")
+	}
+	if n := utf8.RuneCountInString(desc); n > 200 {
+		return fmt.Errorf("description 最多 200 字（当前 %d）", n)
+	}
+	if err := validateCardURL("url", c.URL); err != nil {
+		return err
+	}
+	return validateCardURL("pic_url", c.CoverURL)
+}
+
+func validateCardURL(field, raw string) error {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return fmt.Errorf("%s 不能为空", field)
+	}
+	if len(u) > 1024 {
+		return fmt.Errorf("%s 最多 1024 字符（当前 %d）", field, len(u))
+	}
+	if !strings.HasPrefix(strings.ToLower(u), "https://") {
+		return fmt.Errorf("%s 必须是以 https:// 开头的链接", field)
+	}
+	return nil
 }
 
 type Capabilities struct {

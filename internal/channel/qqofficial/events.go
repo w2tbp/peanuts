@@ -50,6 +50,27 @@ type messageEvent struct {
 	MessageReference *struct {
 		MessageID string `json:"message_id"`
 	} `json:"message_reference"`
+	MessageScene *messageScene `json:"message_scene"`
+}
+
+type messageScene struct {
+	Source string   `json:"source"`
+	Ext    []string `json:"ext"`
+}
+
+// sceneMsgIdx extracts msg_idx (REFIDX_...) from message_scene.ext entries of
+// the form "key=value".
+func sceneMsgIdx(scene *messageScene) string {
+	if scene == nil {
+		return ""
+	}
+	for _, item := range scene.Ext {
+		k, v, ok := strings.Cut(item, "=")
+		if ok && strings.TrimSpace(k) == "msg_idx" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 type interactionEvent struct {
@@ -127,6 +148,7 @@ func normalizeDispatch(channelID string, frame dispatchFrame, now time.Time) (ch
 			Raw:         frame.D,
 			AtBot:       true,
 			RawType:     frame.T,
+			MsgIdx:      sceneMsgIdx(d.MessageScene),
 		}
 		if d.ID == "" {
 			ev.ReplyRef = nil
@@ -151,7 +173,7 @@ func normalizeDispatch(channelID string, frame dispatchFrame, now time.Time) (ch
 				atBot = true
 			}
 		}
-		// MessageReference (引用消息) is kept in Raw for P1 quote-wake support.
+		// MsgIdx carries the message_scene quote index for quoting replies.
 		ev := channel.Event{
 			ID:          eventID(channelID, d.ID, frame, now),
 			Kind:        channel.KindMessage,
@@ -168,6 +190,7 @@ func normalizeDispatch(channelID string, frame dispatchFrame, now time.Time) (ch
 			AtBot:       atBot,
 			RawType:     frame.T,
 			Mentions:    mapMentions(d.Mentions),
+			MsgIdx:      sceneMsgIdx(d.MessageScene),
 		}
 		if d.ID == "" {
 			ev.ReplyRef = nil

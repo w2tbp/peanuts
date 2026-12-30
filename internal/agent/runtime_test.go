@@ -126,12 +126,14 @@ func (f *fakeUsage) all() []usage.Record {
 }
 
 type fakeDeliverer struct {
-	mu   sync.Mutex
-	sent []channel.Outbound
+	mu        sync.Mutex
+	channelID string
+	sent      []channel.Outbound
 }
 
-func (f *fakeDeliverer) Deliver(ctx context.Context, out channel.Outbound) error {
+func (f *fakeDeliverer) Deliver(ctx context.Context, channelID string, out channel.Outbound) error {
 	f.mu.Lock()
+	f.channelID = channelID
 	f.sent = append(f.sent, out)
 	f.mu.Unlock()
 	return nil
@@ -322,6 +324,9 @@ func TestRuntimeToolLoopAndDeliver(t *testing.T) {
 
 	if len(deliv.sent) != 1 {
 		t.Fatalf("delivered = %+v", deliv.sent)
+	}
+	if deliv.channelID != "qq-main" {
+		t.Fatalf("deliver channel = %q", deliv.channelID)
 	}
 	out := deliv.sent[0]
 	if out.Text != "马上来" || out.Scope != channel.ScopeGroup || out.PeerID != "g1" || out.Kind != channel.OutKindText {

@@ -69,7 +69,7 @@ type RunResult struct {
 
 // Deliverer sends outbound messages produced by tools (e.g. qq_send).
 type Deliverer interface {
-	Deliver(ctx context.Context, out channel.Outbound) error
+	Deliver(ctx context.Context, channelID string, out channel.Outbound) error
 }
 
 type RuntimeOptions struct {
@@ -493,7 +493,7 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall) s
 	}
 	if r.deliverer != nil {
 		for _, out := range res.Deliver {
-			if err := r.deliverer.Deliver(ctx, out); err != nil {
+			if err := r.deliverer.Deliver(ctx, sess.ChannelID, out); err != nil {
 				r.log.Warn("tool deliver failed", "tool", call.Name, "err", err)
 				return fmt.Sprintf("tool deliver failed: %v", err)
 			}

@@ -12,7 +12,8 @@ admin.token
 
 # frontend
 web/node_modules/
-web/dist/
+web/dist/*
+!web/dist/.gitkeep
 
 # go
 *.test

@@ -2055,3 +2055,125 @@ pre,
     gap: 8px;
   }
 }
+
+/* ---------- backups ---------- */
+
+.backups-intro {
+  line-height: 1.65;
+}
+
+.backups-intro + .backups-intro {
+  margin-top: 6px;
+}
+
+.backups-upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+
+.backups-upload-row .upload-field {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.backups-upload-row .backups-upload-submit {
+  flex: 0 0 auto;
+}
+
+.backups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.backups-item {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.backups-item-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.backups-info {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.backups-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  word-break: break-all;
+}
+
+.backups-meta {
+  margin-top: 4px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.backups-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.backups-result {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.backups-result-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.backups-result-meta {
+  word-break: break-all;
+}
+
+@media (max-width: 768px) {
+  .backups-actions {
+    width: 100%;
+  }
+
+  .backups-actions .n-button {
+    flex: 1;
+  }
+
+  .backups-upload-row .backups-upload-submit {
+    flex-basis: 100%;
+  }
+
+  .backups-upload-submit .n-button {
+    width: 100%;
+  }
+}

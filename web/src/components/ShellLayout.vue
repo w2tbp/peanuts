@@ -22,6 +22,7 @@ const navs = [
   { name: 'extensions', path: '/extensions', label: '扩展' },
   { name: 'schedule', path: '/schedule', label: '排期' },
   { name: 'settings', path: '/settings', label: '设置' },
+  { name: 'backups', path: '/backups', label: '备份' },
   { name: 'logs', path: '/logs', label: '实时日志' },
   { name: 'debug', path: '/debug', label: '调试对话' },
 ]

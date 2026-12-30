@@ -19,6 +19,7 @@ import (
 
 	"peanuts/internal/agent"
 	"peanuts/internal/auth"
+	"peanuts/internal/backup"
 	"peanuts/internal/channel"
 	"peanuts/internal/channel/qqofficial"
 	"peanuts/internal/command"
@@ -74,6 +75,7 @@ type App struct {
 	visionProv     *agent.OpenAI
 	mediaMgr       *media.Manager
 	ttsSvc         *tts.Service
+	backupMgr      *backup.Manager
 	memoryMgr      *memory.Service
 	prompts        *interaction.Manager
 	tools          *tool.MemoryRegistry
@@ -294,7 +296,27 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Log:               log,
 	})
 	a.persona = personaLoader
-	a.stickers = sticker.New(resolveStickerDir(opts.DataDir, cfg.Stickers.Dir))
+	stickersDir := resolveStickerDir(opts.DataDir, cfg.Stickers.Dir)
+	a.stickers = sticker.New(stickersDir)
+	backupConfigPath := filepath.Join(opts.DataDir, "config.yaml")
+	if strings.TrimSpace(opts.ConfigPath) != "" {
+		backupConfigPath = opts.ConfigPath
+	}
+	backupMgr, err := backup.New(backup.Options{
+		DataDir:     opts.DataDir,
+		ConfigPath:  backupConfigPath,
+		PersonaDir:  filepath.Join(opts.DataDir, "persona"),
+		StickersDir: stickersDir,
+		Store:       db,
+		ValidateDB:  storage.ValidateDatabase,
+		Version:     opts.Version,
+		Logger:      log,
+	})
+	if err != nil {
+		baseCancel()
+		return nil, fmt.Errorf("app: init backup manager: %w", err)
+	}
+	a.backupMgr = backupMgr
 	// The memory service is always built so memory.enabled can be toggled from
 	// the admin console without a restart; disabled turns are no-ops.
 	var embedder memory.Embedder
@@ -480,6 +502,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		UsageAdmin:     a,
 		JobAdmin:       a,
 		ExtensionAdmin: a,
+		BackupAdmin:    a,
 		Static:         web.Dist(),
 		Logger:         log,
 		StartedAt:      a.startedAt,

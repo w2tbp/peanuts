@@ -15,6 +15,7 @@ import ToolsView from './views/ToolsView.vue'
 import ExtensionsView from './views/ExtensionsView.vue'
 import SettingsView from './views/SettingsView.vue'
 import ScheduleView from './views/ScheduleView.vue'
+import BackupsView from './views/BackupsView.vue'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -35,6 +36,7 @@ const router = createRouter({
         { path: 'extensions', name: 'extensions', component: ExtensionsView, meta: { title: '扩展' } },
         { path: 'schedule', name: 'schedule', component: ScheduleView, meta: { title: '排期' } },
         { path: 'settings', name: 'settings', component: SettingsView, meta: { title: '设置' } },
+        { path: 'backups', name: 'backups', component: BackupsView, meta: { title: '备份' } },
         { path: 'logs', name: 'logs', component: LogsView, meta: { title: '实时日志' } },
         { path: 'debug', name: 'debug', component: DebugView, meta: { title: '调试对话' } },
       ],

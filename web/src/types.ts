@@ -448,3 +448,26 @@ export interface JobRunView {
 export interface JobsResponse {
   jobs: JobView[]
 }
+
+export interface BackupInfo {
+  name: string
+  size: number
+  created_at: string
+  app_version?: string
+  database_bytes?: number
+  files?: number
+}
+
+export interface BackupsResponse {
+  backups: BackupInfo[]
+}
+
+export interface BackupRestoreResult {
+  restored_at: string
+  source: string
+  pre_restore_backup: string
+  files: number
+  database_bytes: number
+  restart_required: boolean
+  message: string
+}

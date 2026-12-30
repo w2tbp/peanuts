@@ -97,6 +97,7 @@ type Options struct {
 	UsageAdmin     UsageAdmin
 	JobAdmin       JobAdmin
 	ExtensionAdmin ExtensionAdmin
+	BackupAdmin    BackupAdmin
 	Static         fs.FS // web/dist; nil disables the console
 	Logger         *slog.Logger
 	StartedAt      time.Time
@@ -196,6 +197,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/jobs/{id}", s.withAuth(s.handleJobUpdate))
 	mux.HandleFunc("DELETE /api/v1/jobs/{id}", s.withAuth(s.handleJobDelete))
 	mux.HandleFunc("POST /api/v1/jobs/{id}/run", s.withAuth(s.handleJobRun))
+	mux.HandleFunc("GET /api/v1/backups", s.withAuth(s.handleBackupsList))
+	mux.HandleFunc("POST /api/v1/backups", s.withAuth(s.handleBackupCreate))
+	mux.HandleFunc("POST /api/v1/backups/restore", s.withAuth(s.handleBackupRestoreUpload))
+	mux.HandleFunc("GET /api/v1/backups/{name}/download", s.withAuth(s.handleBackupDownload))
+	mux.HandleFunc("DELETE /api/v1/backups/{name}", s.withAuth(s.handleBackupDelete))
+	mux.HandleFunc("POST /api/v1/backups/{name}/restore", s.withAuth(s.handleBackupRestore))
 	mux.Handle("/", s.staticHandler())
 	return mux
 }

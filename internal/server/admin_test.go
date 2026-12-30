@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -46,6 +47,14 @@ type fakeAdmin struct {
 	extPatch server.ExtensionToolPatch
 	extAct   string
 	extErr   error
+
+	backupName    string
+	backupList    []server.BackupInfo
+	backupCreate  server.BackupInfo
+	backupZip     []byte
+	backupUpload  []byte
+	backupRestore server.BackupRestoreResult
+	backupErr     error
 }
 
 func (f *fakeAdmin) Config() server.ConfigView {
@@ -351,6 +360,68 @@ func (f *fakeAdmin) UpdateExtensionTool(_ context.Context, name string, patch se
 	}, nil
 }
 
+func (f *fakeAdmin) ListBackups(context.Context) ([]server.BackupInfo, error) {
+	if f.backupErr != nil {
+		return nil, f.backupErr
+	}
+	return f.backupList, nil
+}
+
+func (f *fakeAdmin) CreateBackup(context.Context) (server.BackupInfo, error) {
+	if f.backupErr != nil {
+		return server.BackupInfo{}, f.backupErr
+	}
+	if f.backupCreate.Name == "" {
+		return server.BackupInfo{Name: "backup-1.zip", Size: 10, CreatedAt: time.Unix(1700000000, 0).UTC(), Files: 2, DatabaseBytes: 5}, nil
+	}
+	return f.backupCreate, nil
+}
+
+func (f *fakeAdmin) OpenBackup(_ context.Context, name string) (io.ReadCloser, server.BackupInfo, error) {
+	f.backupName = name
+	if f.backupErr != nil {
+		return nil, server.BackupInfo{}, f.backupErr
+	}
+	body := f.backupZip
+	if body == nil {
+		body = []byte("PK-fake-backup")
+	}
+	return io.NopCloser(bytes.NewReader(body)), server.BackupInfo{Name: name, Size: int64(len(body))}, nil
+}
+
+func (f *fakeAdmin) DeleteBackup(_ context.Context, name string) error {
+	f.backupName = name
+	return f.backupErr
+}
+
+func (f *fakeAdmin) RestoreBackup(_ context.Context, name string) (server.BackupRestoreResult, error) {
+	f.backupName = name
+	if f.backupErr != nil {
+		return server.BackupRestoreResult{}, f.backupErr
+	}
+	if f.backupRestore.RestoredAt.IsZero() {
+		return server.BackupRestoreResult{RestoredAt: time.Unix(1700000000, 0).UTC(), Source: name, PreRestoreBackup: "pre-restore.zip", Files: 1, DatabaseBytes: 5, RestartRequired: true, Message: "ok"}, nil
+	}
+	return f.backupRestore, nil
+}
+
+func (f *fakeAdmin) RestoreBackupUpload(_ context.Context, r io.Reader) (server.BackupRestoreResult, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return server.BackupRestoreResult{}, err
+	}
+	f.backupUpload = data
+	if f.backupErr != nil {
+		return server.BackupRestoreResult{}, f.backupErr
+	}
+	if f.backupRestore.RestoredAt.IsZero() {
+		return server.BackupRestoreResult{RestoredAt: time.Unix(1700000000, 0).UTC(), Source: "upload", PreRestoreBackup: "pre-restore.zip", Files: 1, DatabaseBytes: 5, RestartRequired: true, Message: "ok"}, nil
+	}
+	res := f.backupRestore
+	res.Source = "upload"
+	return res, nil
+}
+
 func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 	t.Helper()
 	return newTestServer(t, func(o *server.Options) {
@@ -365,6 +436,7 @@ func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 		o.UsageAdmin = admin
 		o.JobAdmin = admin
 		o.ExtensionAdmin = admin
+		o.BackupAdmin = admin
 	}).Handler()
 }
 
@@ -412,6 +484,12 @@ func TestAdminRoutesRequireAuthAndReturn501WhenUnavailable(t *testing.T) {
 		{http.MethodPatch, "/api/v1/jobs/job-1"},
 		{http.MethodDelete, "/api/v1/jobs/job-1"},
 		{http.MethodPost, "/api/v1/jobs/job-1/run"},
+		{http.MethodGet, "/api/v1/backups"},
+		{http.MethodPost, "/api/v1/backups"},
+		{http.MethodGet, "/api/v1/backups/backup-1.zip/download"},
+		{http.MethodDelete, "/api/v1/backups/backup-1.zip"},
+		{http.MethodPost, "/api/v1/backups/restore"},
+		{http.MethodPost, "/api/v1/backups/backup-1.zip/restore"},
 	}
 	for _, rt := range routes {
 		rec := doJSON(t, h, rt.method, rt.path, "", nil)

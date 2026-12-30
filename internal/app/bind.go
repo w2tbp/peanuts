@@ -80,7 +80,10 @@ func (a *App) BindState() server.BindState {
 	if sess != nil && sess.channelID == cc.ID {
 		st.Phase = sess.phase
 		st.URL = sess.url
-		st.IssuedAt = sess.issuedAt
+		if !sess.issuedAt.IsZero() {
+			issued := sess.issuedAt
+			st.IssuedAt = &issued
+		}
 		st.Reason = sess.reason
 		st.AppID = sess.appID
 		a.bindMu.Unlock()

@@ -343,12 +343,15 @@ func TestQRBindHotActivationAndPersistence(t *testing.T) {
 	if st.Phase != "waiting" || st.Bound || st.URL == "" || !strings.Contains(st.URL, "task_id=task-1") {
 		t.Fatalf("waiting state = %+v", st)
 	}
-	issued := st.IssuedAt
+	if st.IssuedAt == nil {
+		t.Fatal("waiting state missing issued_at")
+	}
+	issued := *st.IssuedAt
 	st2, err := a.StartBind(context.Background())
 	if err != nil {
 		t.Fatalf("StartBind again: %v", err)
 	}
-	if st2.URL != st.URL || !st2.IssuedAt.Equal(issued) {
+	if st2.URL != st.URL || st2.IssuedAt == nil || !st2.IssuedAt.Equal(issued) {
 		t.Fatalf("StartBind should be idempotent: %+v vs %+v", st2, st)
 	}
 	if qr.createCount() != 1 {

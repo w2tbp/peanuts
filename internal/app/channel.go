@@ -379,10 +379,17 @@ func (a *App) channelStatuses() []server.ChannelStatus {
 			ID:          cc.ID,
 			Bound:       bound,
 			State:       h.State,
-			Since:       h.Since,
+			Since:       nonZeroTime(h.Since),
 			LastError:   h.LastError,
-			LastEventAt: h.LastEventAt,
+			LastEventAt: nonZeroTime(h.LastEventAt),
 		})
 	}
 	return out
+}
+
+func nonZeroTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
 }

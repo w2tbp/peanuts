@@ -25,24 +25,24 @@ import (
 
 // ChannelStatus is a snapshot of one channel adapter's health.
 type ChannelStatus struct {
-	ID          string    `json:"id"`
-	Bound       bool      `json:"bound"`
-	State       string    `json:"state"`
-	Since       time.Time `json:"since,omitempty"`
-	LastError   string    `json:"last_error,omitempty"`
-	LastEventAt time.Time `json:"last_event_at,omitempty"`
+	ID          string     `json:"id"`
+	Bound       bool       `json:"bound"`
+	State       string     `json:"state"`
+	Since       *time.Time `json:"since,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	LastEventAt *time.Time `json:"last_event_at,omitempty"`
 }
 
 // BindState is the QR bind state of the primary QQ channel.
 type BindState struct {
-	ChannelID string    `json:"channel_id,omitempty"`
-	Phase     string    `json:"phase"` // idle | waiting | saving | bound | failed | unavailable
-	Bound     bool      `json:"bound"`
-	URL       string    `json:"url,omitempty"`
-	IssuedAt  time.Time `json:"issued_at,omitempty"`
-	AppID     string    `json:"app_id,omitempty"`
-	Reason    string    `json:"reason,omitempty"`
-	LockedBy  string    `json:"locked_by,omitempty"`
+	ChannelID string     `json:"channel_id,omitempty"`
+	Phase     string     `json:"phase"` // idle | waiting | saving | bound | failed | unavailable
+	Bound     bool       `json:"bound"`
+	URL       string     `json:"url,omitempty"`
+	IssuedAt  *time.Time `json:"issued_at,omitempty"`
+	AppID     string     `json:"app_id,omitempty"`
+	Reason    string     `json:"reason,omitempty"`
+	LockedBy  string     `json:"locked_by,omitempty"`
 }
 
 // Binder drives QQ QR binding: start/refresh an ephemeral bind task, report

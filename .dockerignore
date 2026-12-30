@@ -12,6 +12,7 @@ web/dist
 admin.token
 /peanuts
 /peanuts.exe
+/build
 *.test
 *.out
 .DS_Store

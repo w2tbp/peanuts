@@ -3,7 +3,7 @@
 # 安装步骤（假设二进制与数据都在 /opt/peanuts）：
 #   sudo useradd --system --home /opt/peanuts --shell /usr/sbin/nologin peanuts
 #   sudo mkdir -p /opt/peanuts/data
-#   sudo cp peanuts /opt/peanuts/peanuts
+#   sudo cp build/peanuts /opt/peanuts/peanuts
 #   sudo cp configs/config.example.yaml /opt/peanuts/data/config.yaml
 #   sudo cp deploy/peanuts.env.example /opt/peanuts/peanuts.env   # 填入真实密钥
 #   sudo chown -R peanuts:peanuts /opt/peanuts/data

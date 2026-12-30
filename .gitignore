@@ -6,6 +6,7 @@
 admin.token
 
 # build output
+/build/
 /peanuts
 /peanuts.exe
 /dist/

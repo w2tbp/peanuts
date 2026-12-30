@@ -31,11 +31,12 @@ pnpm install
 pnpm build
 cd ..
 
-# 构建后端（内嵌 web/dist）
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.1.0" -o peanuts ./cmd/peanuts
+# 构建后端（内嵌 web/dist），产物统一输出到 build/ 目录
+mkdir -p build
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.1.0" -o build/peanuts ./cmd/peanuts
 ```
 
-Windows 下输出为 `peanuts.exe`，后文命令请按平台替换后缀。该构建命令与 [deploy/Dockerfile](deploy/Dockerfile) 一致。
+Windows 下输出为 `build/peanuts.exe`，后文命令请按平台替换为 `./build/peanuts.exe`。`build/` 目录已加入 `.gitignore`，所有编译产物都放在这里，不要放在仓库根目录。该构建参数与 [deploy/Dockerfile](deploy/Dockerfile) 一致。
 
 ### 2. 准备配置与密钥
 
@@ -70,7 +71,7 @@ $env:QQ_BOT_APP_SECRET = "..."
 ### 3. 检查配置与连通性
 
 ```bash
-./peanuts check --data data
+./build/peanuts check --data data
 ```
 
 输出示例：
@@ -88,7 +89,7 @@ peanuts 0.1.0 配置检查
 ### 4. 启动
 
 ```bash
-./peanuts serve --data data
+./build/peanuts serve --data data
 ```
 
 - 默认读取 `<data>/config.yaml`（也可用 `--config path` 指定）；SQLite、人格文件、媒体等数据都在 `--data` 目录（默认 `data`）。
@@ -203,6 +204,7 @@ peanuts/
 │   ├── storage/            # 唯一 SQL 归属（SQLite 迁移与各领域持久化）
 │   └── usage/              # 用量模型
 ├── web/                    # Vue 3 管理台（构建产物内嵌进二进制）
+├── build/                  # 编译产物目录（gitignore，如 build/peanuts.exe）
 ├── configs/config.example.yaml
 ├── deploy/                 # systemd / Dockerfile / docker-compose / env 模板
 └── docs/DESIGN.md          # 详细设计文档
@@ -223,7 +225,7 @@ go test ./... -count=1
 ```
 
 - 使用纯 Go SQLite（`modernc.org/sqlite`，`CGO_ENABLED=0`），默认环境不支持 `go test -race`。
-- 前端开发：先启动后端 `./peanuts serve --data data`，再执行 `cd web && pnpm dev`（`http://localhost:5173`，`/api` 代理到 `http://127.0.0.1:8787`）；修改后执行 `pnpm build`（`vue-tsc --noEmit && vite build`）更新内嵌产物。
+- 前端开发：先启动后端 `./build/peanuts serve --data data`，再执行 `cd web && pnpm dev`（`http://localhost:5173`，`/api` 代理到 `http://127.0.0.1:8787`）；修改后执行 `pnpm build`（`vue-tsc --noEmit && vite build`）更新内嵌产物。
 - 实测资源占用与内存预算见 [docs/DESIGN.md](docs/DESIGN.md) §9。
 
 ## 当前进度

@@ -1,0 +1,24 @@
+# runtime data
+/data/
+*.db
+*.db-wal
+*.db-shm
+admin.token
+
+# build output
+/peanuts
+/peanuts.exe
+/dist/
+
+# frontend
+web/node_modules/
+web/dist/
+
+# go
+*.test
+*.out
+
+# editor / os
+.DS_Store
+.idea/
+.vscode/

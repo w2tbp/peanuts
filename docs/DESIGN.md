@@ -215,6 +215,7 @@ type Attachment struct {
 type ReplyRef struct {
     MsgID string
     EventID string
+    Seq int // 仅由 Dispatcher 填充的 msg_seq（同一锚点递增；上层与工具不填）
 }
 
 // 出站统一消息：由具体适配器降级到平台能力。

@@ -23,9 +23,13 @@ func RegisterBuiltins(r *Router) {
 		Usage:   "/new（/reset /clear）",
 		Desc:    "开始新对话，之前的消息不再进入上下文",
 		Run: func(ctx context.Context, req Request, args []string) (string, error) {
-			s, err := r.opts.Sessions.ResetEpoch(ctx, keyOf(req))
+			key := keyOf(req)
+			s, err := r.opts.Sessions.ResetEpoch(ctx, key)
 			if err != nil {
 				return "", err
+			}
+			if r.opts.OnNewSession != nil {
+				r.opts.OnNewSession(key)
 			}
 			return fmt.Sprintf("已开始新对话（epoch %d），之前的消息不再作为上下文。", s.Epoch), nil
 		},

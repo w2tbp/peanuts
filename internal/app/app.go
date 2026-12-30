@@ -45,7 +45,7 @@ type Options struct {
 // sharedMiddlewares are channel-independent pipeline stages built once.
 type sharedMiddlewares struct {
 	dedup         pipeline.Middleware
-	history       pipeline.Middleware
+	history       *pipeline.History
 	command       pipeline.Middleware
 	wake          pipeline.Middleware
 	quiet         *pipeline.QuietWindow
@@ -217,8 +217,13 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Models:   a.runtime,
 		Reply:    a.commandReply,
 		Health:   a.health,
-		Now:      time.Now,
-		Logger:   log,
+		OnNewSession: func(key session.Key) {
+			if a.mw.history != nil {
+				a.mw.history.Reset(key.String())
+			}
+		},
+		Now:    time.Now,
+		Logger: log,
 	})
 	command.RegisterBuiltins(a.commands)
 

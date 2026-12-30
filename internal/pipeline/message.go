@@ -29,11 +29,12 @@ type Message struct {
 
 // HistoryItem is one line of the per-peer group history ring buffer.
 type HistoryItem struct {
-	SenderID   string
-	SenderName string
-	Text       string
-	MsgID      string
-	At         time.Time
+	SenderID    string
+	SenderName  string
+	Text        string
+	Attachments []channel.Attachment
+	MsgID       string
+	At          time.Time
 }
 
 // Trigger is emitted when a message passed every stage and should be handed to

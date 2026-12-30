@@ -53,8 +53,11 @@ type Options struct {
 	// req.ReplyRef as the passive anchor).
 	Reply  func(ctx context.Context, req Request, text string) error
 	Health func(channelID string) channel.Health
-	Now    func() time.Time
-	Logger *slog.Logger
+	// OnNewSession is called after /new resets the session epoch so callers can
+	// drop per-session in-memory caches (e.g. the group history ring).
+	OnNewSession func(key session.Key)
+	Now          func() time.Time
+	Logger       *slog.Logger
 }
 
 // Router matches slash commands and executes them; unknown "/xxx" texts are

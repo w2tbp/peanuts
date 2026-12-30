@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"log/slog"
 	"strings"
@@ -248,7 +249,7 @@ func TestPipelineGroupWakeAndHistory(t *testing.T) {
 		t.Errorf("sink=%d, want 1", fx.sink.count())
 	}
 	buf := fx.hist.Snapshot(plain.SessionKey)
-	if len(buf) != 1 || buf[0].Text != "  今天吃什么  " || buf[0].SenderID != "mem1" || buf[0].MsgID != "pm-g1" {
+	if len(buf) != 1 || buf[0].Text != "今天吃什么" || buf[0].SenderID != "mem1" || buf[0].MsgID != "pm-g1" {
 		t.Fatalf("history = %+v", buf)
 	}
 	if activeCalls[0][0] != plain.SessionKey || activeCalls[0][1] != "mem1" {
@@ -268,7 +269,7 @@ func TestPipelineGroupWakeAndHistory(t *testing.T) {
 	if tr.Message.TriggerText != "随便吧" {
 		t.Errorf("triggerText = %q", tr.Message.TriggerText)
 	}
-	if len(tr.Message.History) != 1 || tr.Message.History[0].Text != "  今天吃什么  " {
+	if len(tr.Message.History) != 1 || tr.Message.History[0].Text != "今天吃什么" {
 		t.Errorf("history on trigger = %+v", tr.Message.History)
 	}
 	if tr.Message.ReplyRef == nil || tr.Message.ReplyRef.MsgID != "pm-g2" {
@@ -576,6 +577,65 @@ func TestHistoryRingLimitAndDisable(t *testing.T) {
 	disabled.RecordUntriggered(ctx, m)
 	if disabled.Snapshot("s3") != nil || sink2.count() != 0 {
 		t.Errorf("disabled history recorded: snap=%v sink=%d", disabled.Snapshot("s3"), sink2.count())
+	}
+}
+
+func TestHistorySanitizeAttachmentsDedupeAndReset(t *testing.T) {
+	ctx := context.Background()
+	sink := &fakeSink{}
+	h := NewHistory(HistoryOptions{Limit: 10, Sink: sink, Log: testLogger()})
+	noop := func(ctx context.Context, m *Message) error { return nil }
+
+	ext := base64.StdEncoding.EncodeToString([]byte(`{"text":"微笑"}`))
+	ev := groupEvent("h1", "g1", "mem1", `<faceType=1,faceId="14",ext="`+ext+`"> 看这个 [<face,id=5/>]`, false)
+	ev.Attachments = []channel.Attachment{
+		{Kind: "image"},
+		{Kind: "file", Filename: "report.pdf", Size: 2048},
+	}
+	m := &Message{Ev: ev, SessionKey: "s1", ReceivedAt: baseTime}
+	if err := h.Handle(ctx, m, noop); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	dupEv := ev
+	dupEv.ID = "h1-dup"
+	dupEv.Text = "重复投递"
+	if err := h.Handle(ctx, &Message{Ev: dupEv, SessionKey: "s1", ReceivedAt: baseTime}, noop); err != nil {
+		t.Fatalf("Handle dup: %v", err)
+	}
+
+	snap := h.Snapshot("s1")
+	if len(snap) != 1 {
+		t.Fatalf("snapshot len = %d, want 1 (duplicate msg id ignored): %+v", len(snap), snap)
+	}
+	if snap[0].Text != "【表情: 微笑】 看这个" {
+		t.Fatalf("history text = %q, want sanitized", snap[0].Text)
+	}
+	if len(snap[0].Attachments) != 2 || snap[0].Attachments[1].Filename != "report.pdf" {
+		t.Fatalf("history attachments = %+v", snap[0].Attachments)
+	}
+
+	dropped := &Message{Ev: ev, SessionKey: "s1", ReceivedAt: baseTime}
+	h.RecordUntriggered(ctx, dropped)
+	if sink.count() != 1 {
+		t.Fatalf("sink count = %d, want 1", sink.count())
+	}
+	want := "【表情: 微笑】 看这个\n[图片]\n[文件: report.pdf (2.0 KB)]"
+	if got := sink.items[0].Ev.Text; got != want {
+		t.Fatalf("persisted context = %q, want %q", got, want)
+	}
+	if dropped.Ev.Text == want {
+		t.Fatal("RecordUntriggered must not mutate the caller's message")
+	}
+
+	empty := &Message{Ev: groupEvent("h2", "g1", "mem1", "   ", false), SessionKey: "s1", ReceivedAt: baseTime}
+	h.RecordUntriggered(ctx, empty)
+	if sink.count() != 1 {
+		t.Fatalf("empty message persisted: sink count = %d", sink.count())
+	}
+
+	h.Reset("s1")
+	if h.Snapshot("s1") != nil {
+		t.Fatalf("Reset did not clear buffer: %+v", h.Snapshot("s1"))
 	}
 }
 

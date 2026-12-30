@@ -7,12 +7,12 @@ peanuts 是一个面向 QQ 的 AI 机器人平台：Go 单体服务 + 内嵌 Vue
 ## 特性
 
 - **单二进制、低占用**：Go 1.26（纯 Go SQLite，`CGO_ENABLED=0`）+ 前端内嵌；发布版二进制约 12MB，实测空闲进程 WorkingSet 约 16.5MB、Go 堆约 2.2MB，无需 Node/Python 常驻。
-- **QQ 官方 API 接入**：App access token 缓存刷新、WebSocket 网关鉴权/心跳/断线重连与 resume、事件归一化、文本与 Markdown 出站、被动回复锚点与 `msg_seq` 统一分配（含超时/超限降级主动消息）、长文本自动分段。
+- **QQ 官方 API 接入**：App access token 缓存刷新、WebSocket 网关鉴权/心跳/断线重连与 resume、事件归一化、文本与 Markdown 出站、被动回复锚点与 `msg_seq` 统一分配（含超时/超限降级主动消息）、长文本自动分段；**管理台扫码绑定机器人**，无需手动填写 AppID/AppSecret。
 - **固定顺序消息管线**：`dedup → access → tier → command → history → wake → trigger`；黑名单/未授权消息零落盘、零下载、零回复。
 - **会话与 Agent**：每会话串行队列 + epoch（`/new` 重置、`/stop` 中断在途生成）；会话映射与消息历史持久化在 SQLite，重启保留；OpenAI 兼容流式工具循环，兼容 DeepSeek `deepseek-chat` / `deepseek-reasoner`（`reasoning_content` 单独解析，不混入回复）。
 - **人格文件**：`<data>/persona/direct.md`、`<data>/persona/group.md` 与 `persona/lessons/*.md` 自动热加载（保存即生效），缺失时仅使用内置基础规则。
 - **内置命令**：`/new`（`/reset` `/clear`）、`/stop`、`/status`（`/bot-status`）、`/model [名称]`、`/ping`、`/help`。
-- **Web 管理台**：admin token 登录、概览（运行状态/内存/通道健康/配置警告）、实时日志（SSE）、调试对话（不经过 QQ，直接测 Agent）。
+- **Web 管理台**：admin token 登录、概览（运行状态/内存/通道健康/配置警告）、**接入绑定**（QQ 扫码绑定机器人、刷新二维码、解绑）、实时日志（SSE）、调试对话（不经过 QQ，直接测 Agent）。
 - **配置检查**：`peanuts check` 校验配置并探测 LLM 与 QQ 通道连通性。
 - **部署**：systemd 单元、多阶段 Dockerfile 与 docker-compose。
 
@@ -47,21 +47,21 @@ cp configs/config.example.yaml data/config.yaml
 
 按需修改 `data/config.yaml`：
 - `channels[0].access`：访问控制白名单（见[访问控制与身份](#访问控制与身份)）；
-- `llm` 与 `channels` 中的密钥使用 `${VAR}` 占位，由环境变量注入。
+- `llm` 中的密钥使用 `${VAR}` 占位，由环境变量注入。
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...        # LLM API Key
-export QQ_BOT_APP_ID=...              # QQ 开放平台机器人 AppID
-export QQ_BOT_APP_SECRET=...          # QQ 开放平台机器人 AppSecret
 ```
 
 PowerShell：
 
 ```powershell
 $env:DEEPSEEK_API_KEY = "sk-..."
-$env:QQ_BOT_APP_ID = "..."
-$env:QQ_BOT_APP_SECRET = "..."
 ```
+
+**QQ 机器人凭据不用手动填**：保持 `configs/config.example.yaml` 默认即可（不写 `app_id` / `app_secret`），启动后在管理台「接入绑定」页用手机 QQ 扫码，程序会自动创建绑定任务、轮询结果并把 AppID/AppSecret 写入 SQLite settings，同时热启动通道，重启后自动恢复。二维码过期会自动换新，也可在页面手动刷新或解绑。
+
+如果确实想在配置文件或环境变量里显式锁定凭据，可在 `channels[0]` 下填写 `app_id` / `app_secret`（或 `${QQ_BOT_APP_ID}` / `${QQ_BOT_APP_SECRET}`）；此时凭据来源为 file/env，管理台只读，无法扫码覆盖。
 
 要点：
 - 配置优先级：**默认值 < SQLite settings < `config.yaml` / 环境变量**；`config.yaml` 是只读启动基线，程序不会回写。
@@ -78,13 +78,14 @@ $env:QQ_BOT_APP_SECRET = "..."
 
 ```
 peanuts 0.1.0 配置检查
+  [警告] channels[0] (qq-main): 尚未绑定机器人凭据，请在管理台扫码绑定
   [警告] channels[0] (qq-main): owners is empty — no one will get owner tier or owner-only tools
   [通过] LLM: 2 个模型可用
-  [通过] 通道 qq-main: 凭证有效，网关可达
+  [跳过] 通道 qq-main: 尚未绑定机器人凭据（请在管理台扫码绑定）
 检查通过
 ```
 
-`check` 会真实请求 LLM 的 `/models` 接口，并探测每个启用通道的 token 与网关地址（15 秒超时）；任一失败打印 `检查未通过` 并以退出码 1 结束。
+`check` 会真实请求 LLM 的 `/models` 接口，并探测每个启用通道的 token 与网关地址（15 秒超时）；任一失败打印 `检查未通过` 并以退出码 1 结束。尚未扫码绑定凭据的通道只给警告并跳过探测，不阻塞启动。
 
 ### 4. 启动
 
@@ -99,6 +100,8 @@ peanuts 0.1.0 配置检查
 ### 5. 登录管理台
 
 浏览器打开 `http://127.0.0.1:8787`，输入 `<data>/admin.token` 的内容（或 `server.admin_token` 中显式配置的值）。token 保存在浏览器 localStorage；接口返回 401 时管理台会清除 token 并退回登录页。
+
+登录后进入「接入绑定」页会自动生成二维码，用手机 QQ 扫码完成机器人绑定；绑定成功后概览页的通道状态从「未绑定」变为「已连接」，无需重启服务。
 
 ## 访问控制与身份
 
@@ -138,7 +141,8 @@ QQ 通道默认 `c2c_mode: allowlist`、`group_mode: allowlist`，**名单为空
 ## 管理台与 API
 
 管理台源码在 [web/](web)（Vue 3 + Vite + TypeScript + Naive UI + Pinia），构建后由 Go 通过 `//go:embed` 内嵌：
-- **概览**：版本、运行时长、内存与 goroutine、通道健康（连接状态/最后事件/最后错误）、配置警告，5 秒轮询。
+- **概览**：版本、运行时长、内存与 goroutine、通道健康（连接状态/未绑定提示/最后事件/最后错误）、配置警告，5 秒轮询。
+- **接入绑定**：展示 QQ 扫码绑定二维码与绑定链接，2 秒轮询绑定状态，过期自动换码；支持重新绑定与解绑（文件/环境变量锁定时只读）。
 - **实时日志**：历史日志 + SSE 实时追加，支持级别与关键字过滤、自动滚动、复制。
 - **调试对话**：直接调用 Agent 运行时（会话隔离为 `debug/c2c/admin`），展示回复、模型、token 用量与轮次。
 - 暗/亮主题（暖色低眩光配色），窄屏自适应。
@@ -152,6 +156,12 @@ REST API（请求头 `Authorization: Bearer <admin_token>`）：
 | POST | `/api/v1/events/ticket` | 申请一次性 SSE ticket（30 秒有效，仅内存保存） |
 | GET | `/api/v1/events?ticket=` | SSE 流：`ready` / `log` 帧 + 心跳 |
 | POST | `/api/v1/debug/chat` | `{"message":"..."}` → 调试对话结果 |
+| GET | `/api/v1/bind/qq` | 当前 QQ 绑定状态（phase/url/app_id/locked_by 等） |
+| POST | `/api/v1/bind/qq/start` | 为未绑定通道创建扫码任务（等待中幂等） |
+| POST | `/api/v1/bind/qq/refresh` | 丢弃当前任务并生成新二维码（可覆盖已绑定） |
+| POST | `/api/v1/bind/qq/unbind` | 取消任务、删除已保存凭据并停止通道 |
+
+扫码绑定错误语义：凭据被 `config.yaml`/环境变量锁定或没有可用通道返回 409（锁定响应带 `locked_by: file|env`），上游 QQ 接口失败返回 502，解绑时存储失败返回 500。
 
 SSE 使用一次性短时效 ticket，避免长期 admin token 出现在 URL 与反向代理日志中。
 
@@ -230,5 +240,6 @@ go test ./... -count=1
 
 ## 当前进度
 
-- **P0（已完成）**：单二进制启动、QQ 官方 API 私聊/群 @ 多轮对话、会话重启保留、被动回复降级与 `msg_seq`、内置命令、Web 管理台（登录/概览/实时日志/调试对话）、黑名单/未授权零副作用、空闲内存实测约 16.5MB WorkingSet；DeepSeek `deepseek-chat` / `deepseek-reasoner` 已用真实 API 联调通过。
+- **P0（已完成）**：单二进制启动、QQ 官方 API 私聊/群 @ 多轮对话、会话重启保留、被动回复降级与 `msg_seq`、内置命令、Web 管理台（登录/概览/接入绑定/实时日志/调试对话）、黑名单/未授权零副作用、空闲内存实测约 16.5MB WorkingSet；DeepSeek `deepseek-chat` / `deepseek-reasoner` 已用真实 API 联调通过。
+- **QQ 扫码绑定（已完成）**：管理台「接入绑定」页 + `/api/v1/bind/qq*` 接口 + q.qq.com 绑定协议客户端（create_bind_task / poll_bind_result / AES-GCM 解密），凭据写入 SQLite settings 并热启动通道，重启自动恢复；支持过期自动换码、刷新、解绑与文件/env 锁定只读。
 - **P1 / P2 / P3（规划中）**：唤醒词引擎、静默窗口/分片合并、人格 lessons、梗图库、记忆（FTS5 + 可选向量 + RRF）、媒体账本、管理台配置表单、主动搭话、MCP 扩展、OneBot v11 适配器与多通道等，详见 [docs/DESIGN.md](docs/DESIGN.md) §10。

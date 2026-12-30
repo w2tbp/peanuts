@@ -1,5 +1,5 @@
 # peanuts 单机部署（在 deploy/ 目录下执行）：
-#   cp peanuts.env.example peanuts.env    # 填入 DEEPSEEK_API_KEY / QQ_BOT_APP_ID / QQ_BOT_APP_SECRET
+#   cp peanuts.env.example peanuts.env    # 填入 DEEPSEEK_API_KEY（QQ 机器人凭据启动后在管理台扫码绑定）
 #   mkdir -p data && cp ../configs/config.example.yaml data/config.yaml
 #   sudo chown -R 65532:65532 data        # 运行镜像用户为 distroless nonroot（uid 65532）
 #   docker compose up -d --build

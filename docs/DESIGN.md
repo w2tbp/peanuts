@@ -516,7 +516,7 @@ type Manager interface {
 - **流式**：若平台流式接口可用（akane 的 `openStream` 路径），实现 `StreamKey` 增量刷新；不可用或群聊场景则退化为「节流缓冲 + 最终一次性分段发送」。`Capabilities.Streaming` 如实上报，上层不假设。
 - **分段**：Markdown 感知切分（代码块/表格不截断，长度上限取 `Capabilities.MaxTextLen` 与配置 `text_chunk_limit` 较小值）。
 - **断线与健康**：`Health()` 暴露 state / last error / last event；管理台「接入」页实时显示。
-- **扫码绑定**：akane 上游的扫码创建机器人流程（`qqbot-connector`）属于 P2 可选增强，不阻塞主链路。
+- **扫码绑定（已实现）**：对齐 akane 上游 `qqbot-connector` 的扫码创建机器人流程。`QQConnect` 客户端对接 `https://q.qq.com/lite/create_bind_task`（随机 32 字节 key 标准 base64）与 `poll_bind_result`（status 0/1/2/3 = NONE/PENDING/COMPLETED/EXPIRED）；完成后用 key 做 AES-256-GCM 解密 `bot_encrypt_secret`（布局 nonce(12)||ciphertext||tag(16)）得到 AppSecret，`bot_appid` 兼容字符串/数字。绑定页 URL 为 `https://q.qq.com/qqbot/openclaw/connect.html?task_id=…&source=peanuts&_wv=2`。App 层状态机：`BindState()` 给出 idle/waiting/saving/bound/failed/unavailable；2s 轮询，EXPIRED 自动重建任务换码；COMPLETED 后把 `channels.N.app_id/app_secret` 写入 SQLite settings（`SetDynamicMany` 原子发布）并热启动/重启通道；`Unbind` 取消任务、删除两键并停止通道。配置文件或环境变量提供的凭据（`Source` 为 `file`/`env`）锁定为只读（`locked_by`），拒绝扫码覆盖。管理 API：`GET /api/v1/bind/qq`、`POST /api/v1/bind/qq/{start,refresh,unbind}`；Web 管理台「接入绑定」页展示二维码、轮询状态、刷新与解绑。未绑定通道不阻塞启动（配置警告 + 通道状态 `unbound` + `check` 跳过探测）。
 
 不变量：
 
@@ -892,8 +892,10 @@ channels:
   - id: qq-main
     kind: qqofficial
     enabled: true
-    app_id: ${QQ_BOT_APP_ID}
-    app_secret: ${QQ_BOT_APP_SECRET}
+    # 机器人凭据无需手动填写：启动后在管理台「接入绑定」页扫码，凭据写入 SQLite settings 并热启动通道。
+    # 也可显式填写以下两项（文件/env 来源优先级最高，会锁定为只读）：
+    # app_id: ${QQ_BOT_APP_ID}
+    # app_secret: ${QQ_BOT_APP_SECRET}
     streaming: true
     text_chunk_limit: 4500
     access:
@@ -955,7 +957,7 @@ schedule:
 
 ## 9. 部署与资源预算
 
-- **构建**：`CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o peanuts ./cmd/peanuts`；前端 `cd web && pnpm build` 后 Go 侧 embed。
+- **构建**：`CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o build/peanuts ./cmd/peanuts`（产物统一放 `build/`）；前端 `cd web && pnpm build` 后 Go 侧 embed。
 - **systemd**：`deploy/peanuts.service`（`Restart=always`、`MemoryMax=256M`、`WorkingDirectory=/opt/peanuts`、`EnvironmentFile` 放密钥）。
 - **Docker**：多阶段构建（node 构建前端 → golang 构建 → `FROM gcr.io/distroless/static-debian12` 或 alpine，体积约 20–30MB 镜像），`deploy/Dockerfile` + `docker-compose.yml`，挂载 `./data`。
 - **内存预算**（目标值，P0 已完成实测校准，见下）：
@@ -980,7 +982,7 @@ schedule:
 范围：config（config.yaml 基线 + SQLite settings 读取骨架）、storage(migrate)、kernel(bus/生命周期)、channel/qqofficial（token、WS 网关、入站归一化、文本与 markdown 出站、被动回复三级兜底、msgid-cache、reply-limiter、分段、Dispatcher 统一分配 msg_seq）、pipeline 基础链（按 §5.3 顺序：dedup → access → tier → command → history → wake（仅 @ 触发）→ trigger）、session（映射、串行队列、epoch）、agent（openai-compatible 流式 + tool loop 骨架）、内置命令 `/new /stop /status /model /ping /help`、server API 子集（`GET /status`、`GET /logs`、`POST /events/ticket` + `GET /events`、`POST /debug/chat`）、Web 薄壳（登录 / 概览 / 日志 / 调试对话）。
 
 验收：
-1. 单二进制启动，配置 AppID/Secret + DeepSeek Key 后，QQ 私聊与群 @ 可正常多轮对话，流式生效、断线自动重连。
+1. 单二进制启动，扫码绑定机器人（或显式配置 AppID/Secret）+ DeepSeek Key 后，QQ 私聊与群 @ 可正常多轮对话，流式生效、断线自动重连。
 2. 重启后会话映射与消息历史保留。
 3. 被动回复超时/超频自动降级主动推送，不丢回复；同一轮多条出站 `msg_seq` 连续不重复。
 4. `/new /stop /status /model` 生效；`/stop` 能中断在途生成且不受任何攒批延迟影响。
@@ -994,9 +996,11 @@ schedule:
 
 验收：列一张「akane 特性 → peanuts 对应配置/工具/命令」对照表逐项勾选；核心中间件（wake/quietwindow/fragmentmerge/access）在 fake Channel 上跑端到端用例。
 
+> 已提前实现：QQ 扫码绑定（`internal/channel/qqofficial/qrconnect.go`、`internal/app/bind.go`、`/api/v1/bind/qq*`、管理台「接入绑定」页，详见 §5.2）。
+
 ### P2 — 对齐 dsh-roost 关键能力
 
-范围：三层记忆（facts/diary/graph + 夜间巩固 + `/forget` 三档 + `memory_note/search`）、主动搭话/觉醒（机会打分 + 冷却 + 静默时段 + `/silent`）、`qq_send` 工具化发言与引用/@/卡片（`msg_type=8`）、上下文压缩完善（新会话+摘要开场）、群管只读与写操作（带审批中继）、MCP 扩展管理器 + 管理台扩展页、用量趋势图（7/30/90 天）、TTS 接口（可插拔 Provider，默认关）、一键备份/恢复、（可选）扫码创建机器人绑定。
+范围：三层记忆（facts/diary/graph + 夜间巩固 + `/forget` 三档 + `memory_note/search`）、主动搭话/觉醒（机会打分 + 冷却 + 静默时段 + `/silent`）、`qq_send` 工具化发言与引用/@/卡片（`msg_type=8`）、上下文压缩完善（新会话+摘要开场）、群管只读与写操作（带审批中继）、MCP 扩展管理器 + 管理台扩展页、用量趋势图（7/30/90 天）、TTS 接口（可插拔 Provider，默认关）、一键备份/恢复。
 
 ### P3 — 扩展与多实例
 

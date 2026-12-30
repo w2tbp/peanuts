@@ -1,0 +1,232 @@
+# peanuts
+
+peanuts 是一个面向 QQ 的 AI 机器人平台：Go 单体服务 + 内嵌 Vue 3 管理台，单二进制部署、低内存占用。当前实现 QQ 官方机器人 API（AppID/AppSecret）接入与 OpenAI 兼容 LLM（DeepSeek 已实测），接入、管线、会话、Agent、存储、管理台按领域分层，便于后续扩展通道与记忆/人格/梗图等模块。
+
+详细架构、数据模型与里程碑见 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 特性
+
+- **单二进制、低占用**：Go 1.26（纯 Go SQLite，`CGO_ENABLED=0`）+ 前端内嵌；发布版二进制约 12MB，实测空闲进程 WorkingSet 约 16.5MB、Go 堆约 2.2MB，无需 Node/Python 常驻。
+- **QQ 官方 API 接入**：App access token 缓存刷新、WebSocket 网关鉴权/心跳/断线重连与 resume、事件归一化、文本与 Markdown 出站、被动回复锚点与 `msg_seq` 统一分配（含超时/超限降级主动消息）、长文本自动分段。
+- **固定顺序消息管线**：`dedup → access → tier → command → history → wake → trigger`；黑名单/未授权消息零落盘、零下载、零回复。
+- **会话与 Agent**：每会话串行队列 + epoch（`/new` 重置、`/stop` 中断在途生成）；会话映射与消息历史持久化在 SQLite，重启保留；OpenAI 兼容流式工具循环，兼容 DeepSeek `deepseek-chat` / `deepseek-reasoner`（`reasoning_content` 单独解析，不混入回复）。
+- **人格文件**：`<data>/persona/direct.md`、`<data>/persona/group.md` 与 `persona/lessons/*.md` 自动热加载（保存即生效），缺失时仅使用内置基础规则。
+- **内置命令**：`/new`（`/reset` `/clear`）、`/stop`、`/status`（`/bot-status`）、`/model [名称]`、`/ping`、`/help`。
+- **Web 管理台**：admin token 登录、概览（运行状态/内存/通道健康/配置警告）、实时日志（SSE）、调试对话（不经过 QQ，直接测 Agent）。
+- **配置检查**：`peanuts check` 校验配置并探测 LLM 与 QQ 通道连通性。
+- **部署**：systemd 单元、多阶段 Dockerfile 与 docker-compose。
+
+> 当前为 P0 范围。配置中 `memory` / `stickers` / `schedule` / `rules.wake` 词表等字段已预留，对应功能按设计文档 P1–P3 逐步实现；P0 群聊仅 @ 触发，不启用唤醒词与静默窗口。
+
+## 快速开始
+
+### 1. 构建
+
+需要 Go ≥ 1.26；重新构建前端还需要 Node ≥ 18 与 pnpm 9。
+
+```bash
+# 构建管理台产物（仓库只跟踪 web/dist/.gitkeep，首次构建必须执行）
+cd web
+pnpm install
+pnpm build
+cd ..
+
+# 构建后端（内嵌 web/dist）
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.1.0" -o peanuts ./cmd/peanuts
+```
+
+Windows 下输出为 `peanuts.exe`，后文命令请按平台替换后缀。该构建命令与 [deploy/Dockerfile](deploy/Dockerfile) 一致。
+
+### 2. 准备配置与密钥
+
+```bash
+mkdir -p data
+cp configs/config.example.yaml data/config.yaml
+```
+
+按需修改 `data/config.yaml`：
+- `channels[0].access`：访问控制白名单（见[访问控制与身份](#访问控制与身份)）；
+- `llm` 与 `channels` 中的密钥使用 `${VAR}` 占位，由环境变量注入。
+
+```bash
+export DEEPSEEK_API_KEY=sk-...        # LLM API Key
+export QQ_BOT_APP_ID=...              # QQ 开放平台机器人 AppID
+export QQ_BOT_APP_SECRET=...          # QQ 开放平台机器人 AppSecret
+```
+
+PowerShell：
+
+```powershell
+$env:DEEPSEEK_API_KEY = "sk-..."
+$env:QQ_BOT_APP_ID = "..."
+$env:QQ_BOT_APP_SECRET = "..."
+```
+
+要点：
+- 配置优先级：**默认值 < SQLite settings < `config.yaml` / 环境变量**；`config.yaml` 是只读启动基线，程序不会回写。
+- `${VAR}` / `${VAR:-default}` 展开会扫描整个文件（包括注释），注释里不要写未定义变量的占位。
+- 所有字段及默认值见 [configs/config.example.yaml](configs/config.example.yaml)，示例配置本身可被 `peanuts check` 直接加载校验。
+
+### 3. 检查配置与连通性
+
+```bash
+./peanuts check --data data
+```
+
+输出示例：
+
+```
+peanuts 0.1.0 配置检查
+  [警告] channels[0] (qq-main): owners is empty — no one will get owner tier or owner-only tools
+  [通过] LLM: 2 个模型可用
+  [通过] 通道 qq-main: 凭证有效，网关可达
+检查通过
+```
+
+`check` 会真实请求 LLM 的 `/models` 接口，并探测每个启用通道的 token 与网关地址（15 秒超时）；任一失败打印 `检查未通过` 并以退出码 1 结束。
+
+### 4. 启动
+
+```bash
+./peanuts serve --data data
+```
+
+- 默认读取 `<data>/config.yaml`（也可用 `--config path` 指定）；SQLite、人格文件、媒体等数据都在 `--data` 目录（默认 `data`）。
+- 管理台默认监听 `http://127.0.0.1:8787`。
+- 首次启动若未配置 `server.admin_token`，会生成随机 token 写入 `<data>/admin.token`（权限 0600），日志同时提示路径。
+
+### 5. 登录管理台
+
+浏览器打开 `http://127.0.0.1:8787`，输入 `<data>/admin.token` 的内容（或 `server.admin_token` 中显式配置的值）。token 保存在浏览器 localStorage；接口返回 401 时管理台会清除 token 并退回登录页。
+
+## 访问控制与身份
+
+QQ 通道默认 `c2c_mode: allowlist`、`group_mode: allowlist`，**名单为空时会静默丢弃所有消息**（不落盘、不回复）。
+
+| 模式 | 行为 |
+|---|---|
+| `allowlist`（默认） | 仅名单内的 `openid` / `group_openid` 可用，命中者身份为 member |
+| `open` | 所有人可用；不在名单中的用户身份为 stranger（仅聊天，无工具，命令受限） |
+| `disabled` | 拒绝该场景全部消息 |
+
+- `c2c_allow` / `c2c_deny` 填用户 openid；`group_allow` / `group_deny` 填群 `group_openid`；`deny` 始终优先。
+- `owners` 填主人 openid，身份为 owner（可切换会话模型等）；为空时启动给出强警告，任何工具都不会以 owner 档暴露。
+- 获取 openid 的最快方式：把 `log.level` 设为 `debug` 启动，给机器人发一条消息，从日志的 `qq dispatch` 行查看 openid / group_openid；或调试期临时将对应模式设为 `open`。
+- 身份层级：`stranger < member < admin < owner`。`/help` 按身份过滤显示；`/model` 查看所有 member 可用，切换仅 owner。
+
+群聊触发（P0）：仅 @机器人 触发对话（引用/回复不单独触发），其余群消息只写入历史上下文；私聊始终触发。斜杠命令 `/...` 零延迟短路，不进入历史、不触发模型。
+
+## 命令行
+
+```
+用法: peanuts <子命令> [参数]
+
+子命令:
+  serve [--config path] [--data dir]   启动机器人与管理台（默认）
+  check [--config path] [--data dir]   校验配置并探测 LLM / QQ 连通性
+  version                              打印版本
+  help                                 显示本帮助
+```
+
+- 不带子命令、或首个参数以 `-` 开头时等价于 `serve`。
+- `--config` 默认 `<data>/config.yaml`；文件不存在时使用默认值 + 环境变量并给出警告。
+- 退出码：`0` 成功；`1` 配置无效或运行失败；`2` 用法错误。
+- `serve` 响应 `SIGINT` / `SIGTERM`，优雅关闭：取消请求上下文 → 等待通道停止 → 关闭会话与数据库。
+- `version` 可通过 `-ldflags "-X main.version=..."` 注入。
+
+## 管理台与 API
+
+管理台源码在 [web/](web)（Vue 3 + Vite + TypeScript + Naive UI + Pinia），构建后由 Go 通过 `//go:embed` 内嵌：
+- **概览**：版本、运行时长、内存与 goroutine、通道健康（连接状态/最后事件/最后错误）、配置警告，5 秒轮询。
+- **实时日志**：历史日志 + SSE 实时追加，支持级别与关键字过滤、自动滚动、复制。
+- **调试对话**：直接调用 Agent 运行时（会话隔离为 `debug/c2c/admin`），展示回复、模型、token 用量与轮次。
+- 暗/亮主题（暖色低眩光配色），窄屏自适应。
+
+REST API（请求头 `Authorization: Bearer <admin_token>`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/status` | 运行状态、内存、通道健康、配置警告 |
+| GET | `/api/v1/logs?level=&limit=` | 最近日志（可按级别过滤） |
+| POST | `/api/v1/events/ticket` | 申请一次性 SSE ticket（30 秒有效，仅内存保存） |
+| GET | `/api/v1/events?ticket=` | SSE 流：`ready` / `log` 帧 + 心跳 |
+| POST | `/api/v1/debug/chat` | `{"message":"..."}` → 调试对话结果 |
+
+SSE 使用一次性短时效 ticket，避免长期 admin token 出现在 URL 与反向代理日志中。
+
+## 部署
+
+### systemd
+
+使用 [deploy/peanuts.service](deploy/peanuts.service) 与 [deploy/peanuts.env.example](deploy/peanuts.env.example)；单元文件头部注释含完整安装步骤。要点：
+
+- 安装目录 `/opt/peanuts`，`WorkingDirectory=/opt/peanuts`，数据目录 `/opt/peanuts/data`；
+- 密钥放在 `/opt/peanuts/peanuts.env`（`EnvironmentFile`，`chmod 600`）；
+- `Restart=always`、`MemoryMax=256M`；只读根文件系统，仅 `/opt/peanuts/data` 可写。
+
+### Docker
+
+使用 [deploy/Dockerfile](deploy/Dockerfile)（node 构建前端 → golang 构建 → `gcr.io/distroless/static-debian12:nonroot`）与 [deploy/docker-compose.yml](deploy/docker-compose.yml)：
+
+```bash
+cd deploy
+cp peanuts.env.example peanuts.env    # 填入真实密钥
+mkdir -p data && cp ../configs/config.example.yaml data/config.yaml
+# 容器内监听地址必须为 0.0.0.0:8787（默认 127.0.0.1 仅容器回环可达）
+# 编辑 data/config.yaml 将 server.listen 改为 0.0.0.0:8787
+sudo chown -R 65532:65532 data        # 运行用户为 distroless nonroot（uid 65532）
+docker compose up -d --build
+```
+
+- 端口只发布到宿主机 `127.0.0.1:8787`，建议用 Caddy/Nginx 反向代理或 SSH 隧道访问管理台。
+- `mem_limit: 256m`、`read_only: true`，仅 `/app/data` 持久化（只读根文件系统另挂载 `/tmp` tmpfs）。
+
+## 目录结构
+
+```
+peanuts/
+├── cmd/peanuts/            # CLI 入口（serve/check/version/help）
+├── internal/
+│   ├── app/                # 唯一装配层：把各子系统接在一起
+│   ├── config/             # 配置结构、默认值、校验、env 展开、三层合并
+│   ├── kernel/             # 日志环形缓冲与 tee 处理器
+│   ├── channel/            # 通道接口与 Dispatcher（分段/锚点/msg_seq/降级）
+│   │   └── qqofficial/     # QQ 官方 API 适配器（token/网关/REST/事件归一化）
+│   ├── pipeline/           # 固定顺序消息管线及中间件
+│   ├── session/            # 会话映射、每会话串行队列、epoch
+│   ├── agent/              # OpenAI 兼容流式供应商 + 工具循环运行时
+│   ├── tool/               # 工具注册表与内置工具（qq_send）
+│   ├── persona/            # 人格文件加载与热更新
+│   ├── command/            # 斜杠命令路由与内置命令
+│   ├── auth/               # 身份层级（stranger/member/admin/owner）
+│   ├── server/             # 管理 API、SSE、静态资源托管
+│   ├── storage/            # 唯一 SQL 归属（SQLite 迁移与各领域持久化）
+│   └── usage/              # 用量模型
+├── web/                    # Vue 3 管理台（构建产物内嵌进二进制）
+├── configs/config.example.yaml
+├── deploy/                 # systemd / Dockerfile / docker-compose / env 模板
+└── docs/DESIGN.md          # 详细设计文档
+```
+
+分层约束（详见设计文档）：
+- `cmd/peanuts` 只负责参数解析与生命周期，装配只发生在 `internal/app`；
+- 领域包不得直接导入 `database/sql`，SQL 统一收口在 `internal/storage`；
+- 跨模块只用接口调用或总线，接口定义在消费方；
+- 禁止裸 `go func()`，协程统一由 ctx + WaitGroup 管控。
+
+## 开发与测试
+
+```bash
+go build ./...
+go vet ./...
+go test ./... -count=1
+```
+
+- 使用纯 Go SQLite（`modernc.org/sqlite`，`CGO_ENABLED=0`），默认环境不支持 `go test -race`。
+- 前端开发：先启动后端 `./peanuts serve --data data`，再执行 `cd web && pnpm dev`（`http://localhost:5173`，`/api` 代理到 `http://127.0.0.1:8787`）；修改后执行 `pnpm build`（`vue-tsc --noEmit && vite build`）更新内嵌产物。
+- 实测资源占用与内存预算见 [docs/DESIGN.md](docs/DESIGN.md) §9。
+
+## 当前进度
+
+- **P0（已完成）**：单二进制启动、QQ 官方 API 私聊/群 @ 多轮对话、会话重启保留、被动回复降级与 `msg_seq`、内置命令、Web 管理台（登录/概览/实时日志/调试对话）、黑名单/未授权零副作用、空闲内存实测约 16.5MB WorkingSet；DeepSeek `deepseek-chat` / `deepseek-reasoner` 已用真实 API 联调通过。
+- **P1 / P2 / P3（规划中）**：唤醒词引擎、静默窗口/分片合并、人格 lessons、梗图库、记忆（FTS5 + 可选向量 + RRF）、媒体账本、管理台配置表单、主动搭话、MCP 扩展、OneBot v11 适配器与多通道等，详见 [docs/DESIGN.md](docs/DESIGN.md) §10。

@@ -298,6 +298,7 @@ func (a *App) UpdateSettings(ctx context.Context, req server.SettingsUpdate) (se
 	if err := a.cfgMgr.ApplyDynamic(set, unset); err != nil {
 		return server.ConfigView{}, err
 	}
+	a.syncTTSTool()
 
 	touched := make(map[int]bool)
 	for k := range set {

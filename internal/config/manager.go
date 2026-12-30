@@ -57,6 +57,13 @@ var dynamicExact = map[string]bool{
 	"memory.consolidate.enabled":        true,
 	"memory.consolidate.schedule":       true,
 	"media.enabled":                     true,
+	"tts.enabled":                       true,
+	"tts.provider":                      true,
+	"tts.model":                         true,
+	"tts.voice":                         true,
+	"tts.format":                        true,
+	"tts.speed":                         true,
+	"tts.max_chars":                     true,
 	"schedule.enabled":                  true,
 	"schedule.threshold":                true,
 	"schedule.cooldown_minutes":         true,
@@ -672,6 +679,32 @@ func validate(c *Config) (warnings []string, err error) {
 		if _, ok := c.LLM.Providers[c.Media.Vision.Provider]; !ok {
 			return nil, fmt.Errorf("config: media.vision.provider %q is not defined in llm.providers", c.Media.Vision.Provider)
 		}
+	}
+
+	ts := c.TTS
+	if strings.TrimSpace(ts.Model) == "" {
+		return nil, fmt.Errorf("config: tts.model must not be empty")
+	}
+	if strings.TrimSpace(ts.Voice) == "" {
+		return nil, fmt.Errorf("config: tts.voice must not be empty")
+	}
+	switch strings.ToLower(strings.TrimSpace(ts.Format)) {
+	case "mp3", "opus", "aac", "flac", "wav":
+	default:
+		return nil, fmt.Errorf("config: tts.format %q must be mp3|opus|aac|flac|wav", ts.Format)
+	}
+	if ts.Speed < 0.25 || ts.Speed > 4 {
+		return nil, fmt.Errorf("config: tts.speed must be in [0.25, 4]")
+	}
+	if ts.MaxChars < 1 || ts.MaxChars > 2000 {
+		return nil, fmt.Errorf("config: tts.max_chars must be in [1, 2000]")
+	}
+	if p := strings.TrimSpace(ts.Provider); p != "" {
+		if _, ok := c.LLM.Providers[p]; !ok {
+			return nil, fmt.Errorf("config: tts.provider %q is not defined in llm.providers", ts.Provider)
+		}
+	} else if ts.Enabled {
+		return nil, fmt.Errorf("config: tts.provider is required when tts is enabled")
 	}
 	return warnings, nil
 }

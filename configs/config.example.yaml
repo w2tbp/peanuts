@@ -110,6 +110,17 @@ media:
     provider: deepseek
     model: ""
 
+tts:
+  # 语音合成默认关闭：开启后注册 tts_send 语音工具，模型可把文字合成为语音发送。
+  # provider 引用 llm.providers 中支持 OpenAI 兼容 /audio/speech 接口的服务。
+  enabled: false
+  provider: ""             # 例如 deepseek；开启时必填且须存在于 llm.providers
+  model: tts-1
+  voice: alloy
+  format: mp3              # mp3 | opus | aac | flac | wav
+  speed: 1.0               # 语速倍率，0.25 - 4.0
+  max_chars: 500           # 单次合成最大字符数，1 - 2000
+
 stickers:
   dir: data/stickers        # 仅梗图目录；档位见 rules.sticker_level
 

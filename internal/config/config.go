@@ -12,6 +12,7 @@ type Config struct {
 	Persona  PersonaConfig           `yaml:"persona"`
 	Memory   MemoryConfig            `yaml:"memory"`
 	Media    MediaConfig             `yaml:"media"`
+	TTS      TTSConfig               `yaml:"tts"`
 	Stickers StickersConfig          `yaml:"stickers"`
 	Tools    ToolsConfig             `yaml:"tools"`
 	Schedule ScheduleConfig          `yaml:"schedule"`
@@ -144,6 +145,16 @@ type VisionConfig struct {
 	Model    string `yaml:"model"`
 }
 
+type TTSConfig struct {
+	Enabled  bool    `yaml:"enabled"`
+	Provider string  `yaml:"provider"`
+	Model    string  `yaml:"model"`
+	Voice    string  `yaml:"voice"`
+	Format   string  `yaml:"format"`
+	Speed    float64 `yaml:"speed"`
+	MaxChars int     `yaml:"max_chars"`
+}
+
 type StickersConfig struct {
 	Dir string `yaml:"dir"`
 }
@@ -221,6 +232,7 @@ func Defaults() Config {
 			Consolidate: MemoryConsolidateConfig{Enabled: true, Schedule: "0 4 * * *"},
 		},
 		Media:    MediaConfig{Enabled: true, MaxMB: 200, TTLHours: 24, DailyLimit: 200, Vision: VisionConfig{Enabled: false}},
+		TTS:      TTSConfig{Enabled: false, Provider: "", Model: "tts-1", Voice: "alloy", Format: "mp3", Speed: 1.0, MaxChars: 500},
 		Stickers: StickersConfig{Dir: "data/stickers"},
 		Tools: ToolsConfig{
 			SendFile:    SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}, MaxFiles: 4},

@@ -21,6 +21,13 @@ const KEYS = [
   'memory.consolidate.enabled',
   'memory.consolidate.schedule',
   'media.enabled',
+  'tts.enabled',
+  'tts.provider',
+  'tts.model',
+  'tts.voice',
+  'tts.format',
+  'tts.speed',
+  'tts.max_chars',
   'schedule.enabled',
   'schedule.threshold',
   'schedule.cooldown_minutes',
@@ -46,6 +53,24 @@ const NUMERIC_KEYS: readonly SettingKey[] = [
   'schedule.quiet_start',
   'schedule.quiet_end',
   'schedule.goodnight_minutes',
+  'tts.speed',
+  'tts.max_chars',
+]
+
+const TRIMMED_KEYS = new Set<SettingKey>([
+  'agent.processing_timeout',
+  'memory.consolidate.schedule',
+  'tts.provider',
+  'tts.model',
+  'tts.voice',
+])
+
+const formatOptions = [
+  { label: 'MP3 (audio/mpeg)', value: 'mp3' },
+  { label: 'Opus (audio/ogg)', value: 'opus' },
+  { label: 'AAC (audio/aac)', value: 'aac' },
+  { label: 'FLAC (audio/flac)', value: 'flac' },
+  { label: 'WAV (audio/wav)', value: 'wav' },
 ]
 
 const message = useMessage()
@@ -74,6 +99,13 @@ function draftFrom(v: ConfigView): Record<string, any> {
     'memory.consolidate.enabled': asBool(getPath(c, 'memory.consolidate.enabled')),
     'memory.consolidate.schedule': asString(getPath(c, 'memory.consolidate.schedule')),
     'media.enabled': asBool(getPath(c, 'media.enabled')),
+    'tts.enabled': asBool(getPath(c, 'tts.enabled')),
+    'tts.provider': asString(getPath(c, 'tts.provider')),
+    'tts.model': asString(getPath(c, 'tts.model')),
+    'tts.voice': asString(getPath(c, 'tts.voice')),
+    'tts.format': asString(getPath(c, 'tts.format')),
+    'tts.speed': asNumber(getPath(c, 'tts.speed')),
+    'tts.max_chars': asNumber(getPath(c, 'tts.max_chars')),
     'schedule.enabled': asBool(getPath(c, 'schedule.enabled')),
     'schedule.threshold': asNumber(getPath(c, 'schedule.threshold')),
     'schedule.cooldown_minutes': asNumber(getPath(c, 'schedule.cooldown_minutes')),
@@ -93,9 +125,7 @@ function applyView(next: ConfigView) {
 
 function currentValue(key: SettingKey): unknown {
   const v = draft.value[key]
-  return key === 'agent.processing_timeout' || key === 'memory.consolidate.schedule'
-    ? String(v ?? '').trim()
-    : v
+  return TRIMMED_KEYS.has(key) ? String(v ?? '').trim() : v
 }
 
 const dirty = computed(() => KEYS.some((key) => !sameValue(currentValue(key), orig.value[key])))
@@ -458,6 +488,106 @@ async function resetKey(key: string) {
           @reset="resetKey('media.enabled')"
         >
           <n-switch v-model:value="draft['media.enabled']" :disabled="locked('media.enabled')" />
+        </SettingField>
+      </div>
+
+      <div class="card">
+        <div class="card-title">语音合成（TTS）</div>
+        <SettingField
+          label="开启语音合成"
+          hint="默认关闭。开启后注册 tts_send 语音工具，模型可把文字合成为语音发送；提供方需在 config.yaml 的 llm.providers 中配置并兼容 /audio/speech。"
+          :source="source('tts.enabled')"
+          :locked-by="lockedBy('tts.enabled')"
+          :resettable="canReset('tts.enabled')"
+          :resetting="resettingKey === 'tts.enabled'"
+          @reset="resetKey('tts.enabled')"
+        >
+          <n-switch v-model:value="draft['tts.enabled']" :disabled="locked('tts.enabled')" />
+        </SettingField>
+        <SettingField
+          label="提供方"
+          hint="引用 llm.providers 中的服务名（需兼容 OpenAI /audio/speech 接口）；关闭语音合成时可留空。"
+          :source="source('tts.provider')"
+          :locked-by="lockedBy('tts.provider')"
+          :resettable="canReset('tts.provider')"
+          :resetting="resettingKey === 'tts.provider'"
+          @reset="resetKey('tts.provider')"
+        >
+          <n-select
+            v-model:value="draft['tts.provider']"
+            :options="providerOptions"
+            :disabled="locked('tts.provider')"
+            clearable
+            placeholder="选择提供方（不启用可留空）"
+          />
+        </SettingField>
+        <SettingField
+          label="模型"
+          hint="语音合成模型名，例如 tts-1、gpt-4o-mini-tts。"
+          :source="source('tts.model')"
+          :locked-by="lockedBy('tts.model')"
+          :resettable="canReset('tts.model')"
+          :resetting="resettingKey === 'tts.model'"
+          @reset="resetKey('tts.model')"
+        >
+          <n-input v-model:value="draft['tts.model']" placeholder="例如 tts-1" :disabled="locked('tts.model')" />
+        </SettingField>
+        <SettingField
+          label="音色"
+          hint="语音提供方的音色名，例如 alloy、nova、shimmer。"
+          :source="source('tts.voice')"
+          :locked-by="lockedBy('tts.voice')"
+          :resettable="canReset('tts.voice')"
+          :resetting="resettingKey === 'tts.voice'"
+          @reset="resetKey('tts.voice')"
+        >
+          <n-input v-model:value="draft['tts.voice']" placeholder="例如 alloy" :disabled="locked('tts.voice')" />
+        </SettingField>
+        <SettingField
+          label="音频格式"
+          hint="合成音频的输出格式与文件扩展名。"
+          :source="source('tts.format')"
+          :locked-by="lockedBy('tts.format')"
+          :resettable="canReset('tts.format')"
+          :resetting="resettingKey === 'tts.format'"
+          @reset="resetKey('tts.format')"
+        >
+          <n-select v-model:value="draft['tts.format']" :options="formatOptions" :disabled="locked('tts.format')" />
+        </SettingField>
+        <SettingField
+          label="语速"
+          hint="语速倍率，范围 0.25–4.0，默认 1.0。"
+          :source="source('tts.speed')"
+          :locked-by="lockedBy('tts.speed')"
+          :resettable="canReset('tts.speed')"
+          :resetting="resettingKey === 'tts.speed'"
+          @reset="resetKey('tts.speed')"
+        >
+          <n-input-number
+            v-model:value="draft['tts.speed']"
+            :min="0.25"
+            :max="4"
+            :step="0.05"
+            :show-button="false"
+            :disabled="locked('tts.speed')"
+          />
+        </SettingField>
+        <SettingField
+          label="最大字符数"
+          hint="单次合成文本的最大字符数（1–2000，默认 500）。"
+          :source="source('tts.max_chars')"
+          :locked-by="lockedBy('tts.max_chars')"
+          :resettable="canReset('tts.max_chars')"
+          :resetting="resettingKey === 'tts.max_chars'"
+          @reset="resetKey('tts.max_chars')"
+        >
+          <n-input-number
+            v-model:value="draft['tts.max_chars']"
+            :min="1"
+            :max="2000"
+            :show-button="false"
+            :disabled="locked('tts.max_chars')"
+          />
         </SettingField>
       </div>
 

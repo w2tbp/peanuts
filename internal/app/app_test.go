@@ -50,12 +50,23 @@ type fakeToolCall struct {
 	Args string
 }
 
+type ttsCall struct {
+	Model          string  `json:"model"`
+	Input          string  `json:"input"`
+	Voice          string  `json:"voice"`
+	ResponseFormat string  `json:"response_format"`
+	Speed          float64 `json:"speed"`
+}
+
 type fakeLLM struct {
-	srv      *httptest.Server
-	mu       sync.Mutex
-	calls    []llmCall
-	status   int
-	toolHook func(call llmCall) (fakeToolCall, bool)
+	srv       *httptest.Server
+	mu        sync.Mutex
+	calls     []llmCall
+	status    int
+	toolHook  func(call llmCall) (fakeToolCall, bool)
+	ttsCalls  []ttsCall
+	ttsStatus int
+	ttsAudio  []byte
 }
 
 func newFakeLLM(t *testing.T) *fakeLLM {
@@ -80,6 +91,41 @@ func (f *fakeLLM) callsCopy() []llmCall {
 	return append([]llmCall(nil), f.calls...)
 }
 
+func (f *fakeLLM) ttsCallsCopy() []ttsCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ttsCall(nil), f.ttsCalls...)
+}
+
+func (f *fakeLLM) serveTTS(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer test-key" {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":{"message":"unauthorized"}}`)
+		return
+	}
+	var call ttsCall
+	if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.ttsCalls = append(f.ttsCalls, call)
+	status := f.ttsStatus
+	audio := append([]byte(nil), f.ttsAudio...)
+	f.mu.Unlock()
+	if status != 0 {
+		w.WriteHeader(status)
+		fmt.Fprint(w, `{"error":{"message":"tts failed"}}`)
+		return
+	}
+	if len(audio) == 0 {
+		audio = []byte("ID3fake-tts-audio")
+	}
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(audio)
+}
+
 func lastUserText(msgs []llmMsg) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == "user" {
@@ -101,6 +147,10 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"data":[{"id":"fake-model"},{"id":"fake-model-2"}]}`)
+		return
+	}
+	if r.URL.Path == "/v1/audio/speech" {
+		f.serveTTS(w, r)
 		return
 	}
 	if r.URL.Path != "/v1/chat/completions" {

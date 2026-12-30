@@ -36,6 +36,7 @@ import (
 	"peanuts/internal/sticker"
 	"peanuts/internal/storage"
 	"peanuts/internal/tool"
+	"peanuts/internal/tts"
 	"peanuts/web"
 )
 
@@ -72,6 +73,7 @@ type App struct {
 	provider       *agent.OpenAI
 	visionProv     *agent.OpenAI
 	mediaMgr       *media.Manager
+	ttsSvc         *tts.Service
 	memoryMgr      *memory.Service
 	prompts        *interaction.Manager
 	tools          *tool.MemoryRegistry
@@ -244,6 +246,38 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		}
 	}
 
+	// TTS providers are built for every configured LLM provider so voice
+	// synthesis can be enabled from the admin console without a restart.
+	ttsProviders := make(map[string]tts.Provider, len(cfg.LLM.Providers))
+	for name, pc := range cfg.LLM.Providers {
+		if strings.TrimSpace(pc.BaseURL) == "" {
+			continue
+		}
+		ttsProviders[name] = tts.NewOpenAI(tts.OpenAIOptions{
+			Name:    name,
+			BaseURL: pc.BaseURL,
+			APIKey:  pc.APIKey,
+			Logger:  log,
+		})
+	}
+	a.ttsSvc = tts.NewService(tts.ServiceOptions{
+		Root:      filepath.Join(opts.DataDir, "media", "tts"),
+		Providers: ttsProviders,
+		Settings: func() tts.Settings {
+			tc := a.cfgMgr.Current().Config().TTS
+			return tts.Settings{
+				Enabled:  tc.Enabled,
+				Provider: tc.Provider,
+				Model:    tc.Model,
+				Voice:    tc.Voice,
+				Format:   tc.Format,
+				Speed:    tc.Speed,
+				MaxChars: tc.MaxChars,
+			}
+		},
+		Logger: log,
+	})
+
 	pc := cfg.Persona
 	a.personaFiles = personaPaths{
 		direct:        resolveDataPath(opts.DataDir, pc.DirectFile),
@@ -316,6 +350,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 			Describer: visionDescriber,
 		})
 	}
+	a.syncTTSTool()
 	extMgr, err := extension.NewManager(baseCtx, extension.Options{
 		Store:    db,
 		Logger:   log.With("component", "extension"),

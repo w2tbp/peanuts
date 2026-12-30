@@ -5,6 +5,7 @@ import LoginView from './views/LoginView.vue'
 import OverviewView from './views/OverviewView.vue'
 import LogsView from './views/LogsView.vue'
 import DebugView from './views/DebugView.vue'
+import BindView from './views/BindView.vue'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -15,6 +16,7 @@ const router = createRouter({
       component: ShellLayout,
       children: [
         { path: '', name: 'overview', component: OverviewView, meta: { title: '概览' } },
+        { path: 'bind', name: 'bind', component: BindView, meta: { title: '接入绑定' } },
         { path: 'logs', name: 'logs', component: LogsView, meta: { title: '实时日志' } },
         { path: 'debug', name: 'debug', component: DebugView, meta: { title: '调试对话' } },
       ],

@@ -43,6 +43,7 @@ function stateType(state: string): 'success' | 'warning' | 'error' | 'default' {
       return 'success'
     case 'connecting':
     case 'reconnecting':
+    case 'unbound':
       return 'warning'
     case 'disconnected':
       return 'error'
@@ -61,6 +62,10 @@ function stateLabel(state: string): string {
       return '重连中'
     case 'disconnected':
       return '已断开'
+    case 'unbound':
+      return '未绑定'
+    case 'disabled':
+      return '未启动'
     default:
       return state
   }
@@ -111,6 +116,7 @@ function stateLabel(state: string): string {
           <div v-for="ch in channels" :key="ch.id" class="channel-row">
             <span class="channel-id">{{ ch.id }}</span>
             <n-tag size="small" :type="stateType(ch.state)" :bordered="false">{{ stateLabel(ch.state) }}</n-tag>
+            <router-link v-if="ch.state === 'unbound'" to="/bind" class="bind-hint-link">去扫码绑定</router-link>
             <span class="channel-meta">
               <template v-if="ch.since">状态始于 {{ formatTime(ch.since) }}</template>
               <template v-if="ch.last_event_at"> · 最近事件 {{ formatTime(ch.last_event_at) }}</template>

@@ -1,9 +1,21 @@
 export interface ChannelStatus {
   id: string
+  bound: boolean
   state: string
   since?: string
   last_error?: string
   last_event_at?: string
+}
+
+export interface BindState {
+  channel_id?: string
+  phase: string
+  bound: boolean
+  url?: string
+  issued_at?: string
+  app_id?: string
+  reason?: string
+  locked_by?: string
 }
 
 export interface MemoryStats {

@@ -12,6 +12,7 @@ const theme = useThemeStore()
 
 const navs = [
   { name: 'overview', path: '/', label: '概览' },
+  { name: 'bind', path: '/bind', label: '接入绑定' },
   { name: 'logs', path: '/logs', label: '实时日志' },
   { name: 'debug', path: '/debug', label: '调试对话' },
 ]

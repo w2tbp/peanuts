@@ -1,0 +1,261 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"peanuts/internal/agent"
+	"peanuts/internal/channel"
+	"peanuts/internal/command"
+	"peanuts/internal/config"
+	"peanuts/internal/pipeline"
+	"peanuts/internal/server"
+	"peanuts/internal/session"
+)
+
+type channelRuntime struct {
+	id         string
+	cfg        config.ChannelConfig
+	adapter    channel.Adapter
+	dispatcher *channel.Dispatcher
+	chain      *pipeline.Chain
+}
+
+func (a *App) channelByID(id string) *channelRuntime {
+	for _, cr := range a.channels {
+		if cr.id == id {
+			return cr
+		}
+	}
+	return nil
+}
+
+// serveChannel runs one channel: the adapter's Start loop in its own
+// goroutine and the inbound event consumer in this one.
+func (a *App) serveChannel(ctx context.Context, cr *channelRuntime) {
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	a.log.Info("channel starting", "channel", cr.id)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err := cr.adapter.Start(cctx)
+		if cctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			err = errors.New("adapter stopped unexpectedly")
+		}
+		a.log.Error("channel adapter stopped", "channel", cr.id, "err", err)
+		a.fail(fmt.Errorf("channel %s: %w", cr.id, err))
+	}()
+
+	events := cr.adapter.Events()
+	for {
+		select {
+		case <-cctx.Done():
+			cancel()
+			wg.Wait()
+			a.log.Info("channel stopped", "channel", cr.id)
+			return
+		case ev, ok := <-events:
+			if !ok {
+				cancel()
+				wg.Wait()
+				if ctx.Err() == nil {
+					a.fail(fmt.Errorf("channel %s: event stream closed", cr.id))
+				}
+				return
+			}
+			a.handleEvent(cctx, cr, ev)
+		}
+	}
+}
+
+func (a *App) handleEvent(ctx context.Context, cr *channelRuntime, ev channel.Event) {
+	if ev.ReplyRef.Valid() {
+		cr.dispatcher.Remember(ev.Scope, ev.PeerID, *ev.ReplyRef)
+	}
+	msg := &pipeline.Message{Ev: ev, ReceivedAt: ev.ReceivedAt}
+	if msg.ReceivedAt.IsZero() {
+		msg.ReceivedAt = time.Now()
+	}
+	tr, err := cr.chain.Run(ctx, msg)
+	if err != nil {
+		a.log.Warn("pipeline error", "channel", cr.id, "event", ev.ID, "err", err)
+		return
+	}
+	if tr == nil {
+		return
+	}
+	a.dispatchTrigger(ctx, cr, tr)
+}
+
+func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipeline.Trigger) {
+	key, err := session.ParseKey(tr.SessionKey)
+	if err != nil {
+		a.log.Warn("invalid session key", "channel", cr.id, "key", tr.SessionKey, "err", err)
+		return
+	}
+	msg := tr.Message
+	ev := msg.Ev
+	ref := msg.ReplyRef.Clone()
+	if ref == nil {
+		ref = ev.ReplyRef.Clone()
+	}
+	msgID := ""
+	if ref != nil {
+		msgID = ref.MsgID
+	}
+
+	sess, err := a.sessions.GetOrCreate(ctx, key)
+	if err != nil {
+		a.log.Warn("create session failed", "channel", cr.id, "key", tr.SessionKey, "err", err)
+		return
+	}
+	sid := sess.ID
+	job := func(jobCtx context.Context) error {
+		cur, err := a.sessions.GetByID(jobCtx, sid)
+		if err != nil {
+			return err
+		}
+		res, err := a.runtime.Run(jobCtx, agent.RunRequest{
+			Session:    cur,
+			SenderID:   ev.SenderID,
+			SenderName: ev.SenderName,
+			Tier:       msg.SenderTier,
+			Text:       msg.TriggerText,
+			MsgID:      msgID,
+		}, nil)
+		if err != nil {
+			if jobCtx.Err() != nil || ctx.Err() != nil {
+				return nil
+			}
+			a.log.Warn("agent turn failed", "channel", cr.id, "session", sid, "err", err)
+			if rerr := a.sendText(ctx, cr, ev.Scope, ev.PeerID, ref, agent.FriendlyError(err)); rerr != nil {
+				a.log.Warn("send error reply failed", "channel", cr.id, "err", rerr)
+			}
+			return nil
+		}
+		if res.Stopped || strings.TrimSpace(res.Text) == "" || ctx.Err() != nil {
+			return nil
+		}
+		if rerr := a.sendText(ctx, cr, ev.Scope, ev.PeerID, ref, res.Text); rerr != nil {
+			a.log.Warn("send reply failed", "channel", cr.id, "session", sid, "err", rerr)
+		}
+		return nil
+	}
+
+	if err := a.sessions.Submit(sid, job); err != nil {
+		if errors.Is(err, session.ErrQueueFull) {
+			if ctx.Err() == nil {
+				if rerr := a.sendText(ctx, cr, ev.Scope, ev.PeerID, ref, "消息有点多，稍后再试。"); rerr != nil {
+					a.log.Warn("send busy reply failed", "channel", cr.id, "err", rerr)
+				}
+			}
+			return
+		}
+		a.log.Warn("submit session job failed", "channel", cr.id, "session", sid, "err", err)
+	}
+}
+
+// RecordGroupMessage implements pipeline.HistorySink: untriggered group
+// messages are persisted as role=context for later agent turns. Messages that
+// addressed the bot are skipped because the agent transcript already stores
+// them as role=user.
+func (a *App) RecordGroupMessage(ctx context.Context, m *pipeline.Message) error {
+	if m.Ev.AtBot || m.Ev.QuoteBot {
+		return nil
+	}
+	if strings.TrimSpace(m.Ev.Text) == "" {
+		return nil
+	}
+	key, err := session.ParseKey(m.SessionKey)
+	if err != nil {
+		return err
+	}
+	sess, err := a.sessions.GetOrCreate(ctx, key)
+	if err != nil {
+		return err
+	}
+	ref := m.ReplyRef
+	if ref == nil {
+		ref = m.Ev.ReplyRef
+	}
+	msgID := ""
+	if ref != nil {
+		msgID = ref.MsgID
+	}
+	_, err = a.db.AppendMessage(ctx, session.Message{
+		ChannelID:  m.Ev.ChannelID,
+		SessionID:  sess.ID,
+		Epoch:      sess.Epoch,
+		Role:       "context",
+		SenderID:   m.Ev.SenderID,
+		SenderName: m.Ev.SenderName,
+		Content:    m.Ev.Text,
+		MsgID:      msgID,
+	})
+	return err
+}
+
+// Deliver implements agent.Deliverer for tool-produced outbound messages.
+func (a *App) Deliver(ctx context.Context, channelID string, out channel.Outbound) error {
+	cr := a.channelByID(channelID)
+	if cr == nil {
+		return fmt.Errorf("app: unknown channel %q", channelID)
+	}
+	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	_, err := cr.dispatcher.Send(sctx, out)
+	return err
+}
+
+func (a *App) sendText(ctx context.Context, cr *channelRuntime, scope channel.Scope, peerID string, ref *channel.ReplyRef, text string) error {
+	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	_, err := cr.dispatcher.Send(sctx, channel.Outbound{
+		Scope:   scope,
+		PeerID:  peerID,
+		Kind:    channel.OutKindText,
+		Text:    text,
+		ReplyTo: ref.Clone(),
+	})
+	return err
+}
+
+func (a *App) commandReply(ctx context.Context, req command.Request, text string) error {
+	cr := a.channelByID(req.ChannelID)
+	if cr == nil {
+		return fmt.Errorf("app: unknown channel %q", req.ChannelID)
+	}
+	return a.sendText(ctx, cr, req.Scope, req.PeerID, req.ReplyRef, text)
+}
+
+func (a *App) health(channelID string) channel.Health {
+	if cr := a.channelByID(channelID); cr != nil {
+		return cr.adapter.Health()
+	}
+	return channel.Health{State: "disconnected"}
+}
+
+func (a *App) channelStatuses() []server.ChannelStatus {
+	out := make([]server.ChannelStatus, 0, len(a.channels))
+	for _, cr := range a.channels {
+		h := cr.adapter.Health()
+		out = append(out, server.ChannelStatus{
+			ID:          cr.id,
+			State:       h.State,
+			Since:       h.Since,
+			LastError:   h.LastError,
+			LastEventAt: h.LastEventAt,
+		})
+	}
+	return out
+}

@@ -1,0 +1,499 @@
+// Package app wires every subsystem together: config, storage, channels,
+// pipeline, session manager, agent runtime, commands and the admin server.
+// It is the only package allowed to know all concrete implementations.
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"peanuts/internal/agent"
+	"peanuts/internal/auth"
+	"peanuts/internal/channel"
+	"peanuts/internal/channel/qqofficial"
+	"peanuts/internal/command"
+	"peanuts/internal/config"
+	"peanuts/internal/kernel"
+	"peanuts/internal/persona"
+	"peanuts/internal/pipeline"
+	"peanuts/internal/server"
+	"peanuts/internal/session"
+	"peanuts/internal/storage"
+	"peanuts/internal/tool"
+	"peanuts/web"
+)
+
+type Options struct {
+	ConfigPath string // explicit config file; empty => <data>/config.yaml if present
+	DataDir    string // default "data"
+	Version    string
+	// AdapterFactory overrides channel adapter construction (used by tests).
+	AdapterFactory func(cfg config.ChannelConfig, log *slog.Logger) (channel.Adapter, error)
+}
+
+type App struct {
+	opts      Options
+	log       *slog.Logger
+	ring      *kernel.LogRing
+	db        *storage.DB
+	provider  *agent.OpenAI
+	sessions  *session.Manager
+	runtime   *agent.Runtime
+	commands  *command.Router
+	server    *server.Server
+	channels  []*channelRuntime
+	warnings  []string
+	startedAt time.Time
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	wg         sync.WaitGroup
+	fatalOnce  sync.Once
+	fatalMu    sync.Mutex
+	fatalErr   error
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+var (
+	_ agent.Deliverer      = (*App)(nil)
+	_ server.DebugChatter  = (*App)(nil)
+	_ pipeline.HistorySink = (*App)(nil)
+)
+
+func New(ctx context.Context, opts Options) (*App, error) {
+	if strings.TrimSpace(opts.DataDir) == "" {
+		opts.DataDir = "data"
+	}
+	if err := ensureDataDirs(opts.DataDir); err != nil {
+		return nil, err
+	}
+	fileBytes, missingWarn, err := readConfigFile(opts.DataDir, opts.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := storage.Open(filepath.Join(opts.DataDir, "peanuts.db"))
+	if err != nil {
+		return nil, fmt.Errorf("app: open storage: %w", err)
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = db.Close()
+		}
+	}()
+
+	settings, err := db.LoadSettings(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("app: load settings: %w", err)
+	}
+	cfgMgr, err := config.Load(fileBytes, config.Options{DB: settings})
+	if err != nil {
+		return nil, fmt.Errorf("app: load config: %w", err)
+	}
+	cfg := cfgMgr.Current().Config()
+
+	ring := kernel.NewLogRing(1000)
+	log, err := newLogger(cfg.Log, ring)
+	if err != nil {
+		return nil, err
+	}
+	log = log.With("component", "peanuts")
+	warnings := append([]string(nil), cfgMgr.Warnings()...)
+	if missingWarn != "" {
+		warnings = append([]string{missingWarn}, warnings...)
+	}
+	for _, w := range warnings {
+		log.Warn("config warning", "warning", w)
+	}
+
+	token, err := ensureAdminToken(opts.DataDir, log)
+	if err != nil {
+		return nil, err
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	a := &App{
+		opts:       opts,
+		log:        log,
+		ring:       ring,
+		db:         db,
+		warnings:   warnings,
+		startedAt:  time.Now(),
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+	}
+
+	// LLM provider (config validation guarantees the default provider exists).
+	var prov agent.Provider
+	if pc, ok := cfg.LLM.Providers[cfg.LLM.DefaultProvider]; ok && strings.TrimSpace(pc.BaseURL) != "" {
+		a.provider = agent.NewOpenAI(agent.OpenAIConfig{
+			Name:    cfg.LLM.DefaultProvider,
+			BaseURL: pc.BaseURL,
+			APIKey:  pc.APIKey,
+			Models:  pc.Models,
+			Logger:  log,
+		})
+		prov = a.provider
+	} else {
+		log.Warn("llm default provider not usable; agent runs will report not configured")
+	}
+
+	pc := cfg.Persona
+	personaLoader := persona.NewFileLoader(
+		resolveDataPath(opts.DataDir, pc.DirectFile),
+		resolveDataPath(opts.DataDir, pc.GroupFile),
+		resolveDataPath(opts.DataDir, pc.LessonsDir),
+		log,
+	)
+	tools := tool.NewRegistry()
+	tools.Register(tool.QQSend{})
+
+	a.sessions = session.NewManager(baseCtx, db, session.Options{
+		MaxQueue: cfg.Agent.MaxQueue,
+		Logger:   log,
+	})
+	a.runtime = agent.NewRuntime(agent.RuntimeOptions{
+		Provider:          prov,
+		DefaultModel:      cfg.LLM.DefaultModel,
+		Models:            providerModels(cfg),
+		Sessions:          db,
+		Tools:             tools,
+		Persona:           personaLoader,
+		Deliverer:         a,
+		Usage:             db,
+		HistoryLimit:      cfg.Agent.HistoryLimit,
+		MaxToolIterations: cfg.Agent.MaxToolIterations,
+		ProcessingTimeout: cfg.Agent.ProcessingTimeout.D(),
+		Logger:            log,
+	})
+
+	a.commands = command.NewRouter(command.Options{
+		Sessions: a.sessions,
+		Runtime:  a.runtime,
+		Models:   a.runtime,
+		Reply:    a.commandReply,
+		Health:   a.health,
+		Now:      time.Now,
+		Logger:   log,
+	})
+	command.RegisterBuiltins(a.commands)
+
+	if err := a.setupChannels(cfg); err != nil {
+		baseCancel()
+		return nil, err
+	}
+
+	a.server = server.New(server.Options{
+		Addr:      cfg.Server.Listen,
+		Token:     token,
+		Version:   opts.Version,
+		Ring:      ring,
+		Channels:  a.channelStatuses,
+		Warnings:  a.warnings,
+		Debug:     a,
+		Static:    web.Dist(),
+		Logger:    log,
+		StartedAt: a.startedAt,
+	})
+
+	success = true
+	return a, nil
+}
+
+func providerModels(cfg *config.Config) []string {
+	if pc, ok := cfg.LLM.Providers[cfg.LLM.DefaultProvider]; ok {
+		return pc.Models
+	}
+	return nil
+}
+
+// setupChannels builds per-channel adapters, dispatchers and pipeline chains.
+// The shared middlewares (dedup/history/command/wake/trigger) are constructed
+// once; access and tier are per channel.
+func (a *App) setupChannels(cfg *config.Config) error {
+	factory := a.opts.AdapterFactory
+	if factory == nil {
+		factory = defaultAdapter
+	}
+	dedup := pipeline.NewDedup(10*time.Minute, 0)
+	history := pipeline.NewHistory(pipeline.HistoryOptions{
+		Limit: cfg.Agent.HistoryLimit,
+		Sink:  a,
+		Log:   a.log,
+	})
+	cmdMW := pipeline.NewCommand(a.commands)
+	wake := pipeline.NewWake(pipeline.WakeOptions{})
+	trigger := pipeline.NewTrigger()
+
+	for _, cc := range cfg.Channels {
+		if !cc.Enabled {
+			a.log.Info("channel disabled, skipping", "channel", cc.ID)
+			continue
+		}
+		if cc.Kind != "qqofficial" {
+			a.log.Warn("unsupported channel kind, skipping", "channel", cc.ID, "kind", cc.Kind)
+			continue
+		}
+		if cc.AppID == "" || cc.AppSecret == "" {
+			a.log.Warn("channel missing app credentials, skipping", "channel", cc.ID)
+			continue
+		}
+		access, err := pipeline.NewAccess(pipeline.AccessConfig{
+			C2CMode:    cc.Access.C2CMode,
+			C2CAllow:   cc.Access.C2CAllow,
+			C2CDeny:    cc.Access.C2CDeny,
+			GroupMode:  cc.Access.GroupMode,
+			GroupAllow: cc.Access.GroupAllow,
+			GroupDeny:  cc.Access.GroupDeny,
+		})
+		if err != nil {
+			return fmt.Errorf("app: channel %s: %w", cc.ID, err)
+		}
+		clog := a.log.With("channel", cc.ID)
+		adapter, err := factory(cc, clog)
+		if err != nil {
+			return fmt.Errorf("app: channel %s adapter: %w", cc.ID, err)
+		}
+		dispatcher := channel.NewDispatcher(adapter, channel.DispatcherOptions{
+			ChunkLimit: cc.TextChunkLimit,
+			Logger:     clog,
+		})
+		chain := pipeline.NewChain(
+			dedup,
+			access,
+			pipeline.NewTier(pipeline.TierOptions{Owners: cc.Owners}),
+			cmdMW,
+			history,
+			wake,
+			trigger,
+		)
+		a.channels = append(a.channels, &channelRuntime{
+			id:         cc.ID,
+			cfg:        cc,
+			adapter:    adapter,
+			dispatcher: dispatcher,
+			chain:      chain,
+		})
+		a.log.Info("channel configured", "channel", cc.ID)
+	}
+	return nil
+}
+
+func defaultAdapter(cfg config.ChannelConfig, log *slog.Logger) (channel.Adapter, error) {
+	return qqofficial.NewAdapter(qqofficial.Options{
+		ChannelID: cfg.ID,
+		AppID:     cfg.AppID,
+		AppSecret: cfg.AppSecret,
+		Logger:    log,
+	}), nil
+}
+
+func ensureDataDirs(dataDir string) error {
+	subs := []string{
+		dataDir,
+		filepath.Join(dataDir, "persona", "lessons"),
+		filepath.Join(dataDir, "media"),
+		filepath.Join(dataDir, "stickers"),
+		filepath.Join(dataDir, "logs"),
+		filepath.Join(dataDir, "backups"),
+	}
+	for _, dir := range subs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("app: create data dir %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+func readConfigFile(dataDir, configPath string) (file []byte, missingWarn string, err error) {
+	if configPath != "" {
+		data, rerr := os.ReadFile(configPath)
+		if rerr != nil {
+			return nil, "", fmt.Errorf("app: read config %s: %w", configPath, rerr)
+		}
+		return data, "", nil
+	}
+	path := filepath.Join(dataDir, "config.yaml")
+	data, rerr := os.ReadFile(path)
+	if rerr == nil {
+		return data, "", nil
+	}
+	if errors.Is(rerr, os.ErrNotExist) {
+		return nil, fmt.Sprintf("config file %s not found; using defaults and environment only", path), nil
+	}
+	return nil, "", fmt.Errorf("app: read config %s: %w", path, rerr)
+}
+
+func resolveDataPath(dataDir, p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(dataDir, p)
+}
+
+func newLogger(cfg config.LogConfig, ring *kernel.LogRing) (*slog.Logger, error) {
+	var level slog.Level
+	switch cfg.Level {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		level = slog.LevelInfo
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	var base slog.Handler
+	switch cfg.Format {
+	case "json":
+		base = slog.NewJSONHandler(os.Stderr, opts)
+	default:
+		base = slog.NewTextHandler(os.Stderr, opts)
+	}
+	return slog.New(kernel.NewTee(base, kernel.NewRingHandler(ring, level))), nil
+}
+
+func ensureAdminToken(dataDir string, log *slog.Logger) (string, error) {
+	path := filepath.Join(dataDir, "admin.token")
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if tok := strings.TrimSpace(string(data)); tok != "" {
+			return tok, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("app: read admin token: %w", err)
+	}
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("app: generate admin token: %w", err)
+	}
+	tok := hex.EncodeToString(buf)
+	if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("app: write admin token: %w", err)
+	}
+	log.Info("generated admin token", "path", path)
+	return tok, nil
+}
+
+// Run starts all channels and the admin server and blocks until ctx is
+// cancelled or a component fails fatally.
+func (a *App) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(a.baseCtx)
+	defer cancel()
+	stopWatch := context.AfterFunc(ctx, cancel)
+	defer stopWatch()
+
+	for _, cr := range a.channels {
+		cr := cr
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.serveChannel(runCtx, cr)
+		}()
+	}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		if err := a.server.Run(runCtx); err != nil {
+			a.fail(fmt.Errorf("admin server: %w", err))
+		}
+	}()
+
+	<-runCtx.Done()
+	a.wg.Wait()
+	return a.Err()
+}
+
+// Close releases all resources. It is idempotent and safe to call after Run
+// returns.
+func (a *App) Close() error {
+	a.closeOnce.Do(func() {
+		a.baseCancel()
+		if a.sessions != nil {
+			a.sessions.Close()
+		}
+		a.wg.Wait()
+		if a.provider != nil {
+			a.provider.Wait()
+		}
+		if a.db != nil {
+			a.closeErr = a.db.Close()
+		}
+	})
+	return a.closeErr
+}
+
+func (a *App) fail(err error) {
+	a.fatalOnce.Do(func() {
+		a.fatalMu.Lock()
+		a.fatalErr = err
+		a.fatalMu.Unlock()
+		a.log.Error("fatal error, shutting down", "err", err)
+		a.baseCancel()
+	})
+}
+
+// Err returns the fatal error that stopped Run, if any.
+func (a *App) Err() error {
+	a.fatalMu.Lock()
+	defer a.fatalMu.Unlock()
+	return a.fatalErr
+}
+
+// DebugChat runs one agent turn for the web console without touching QQ.
+func (a *App) DebugChat(ctx context.Context, message string) (server.DebugResult, error) {
+	key := session.Key{ChannelID: "debug", Scope: channel.ScopeC2C, PeerID: "admin"}
+	sess, err := a.sessions.GetOrCreate(ctx, key)
+	if err != nil {
+		return server.DebugResult{}, errors.New(agent.FriendlyError(err))
+	}
+	var (
+		res    agent.RunResult
+		runErr error
+	)
+	submitErr := a.sessions.SubmitWait(ctx, sess.ID, func(jobCtx context.Context) error {
+		cur, err := a.sessions.GetByID(jobCtx, sess.ID)
+		if err != nil {
+			runErr = err
+			return nil
+		}
+		res, runErr = a.runtime.Run(jobCtx, agent.RunRequest{
+			Session:    cur,
+			SenderID:   "admin",
+			SenderName: "管理员",
+			Tier:       auth.TierOwner,
+			Text:       message,
+		}, nil)
+		return nil
+	})
+	if submitErr != nil {
+		return server.DebugResult{}, errors.New(agent.FriendlyError(submitErr))
+	}
+	if runErr != nil {
+		return server.DebugResult{}, errors.New(agent.FriendlyError(runErr))
+	}
+	return server.DebugResult{
+		Reply:    res.Text,
+		Model:    res.Model,
+		Provider: res.Provider,
+		Usage: server.DebugUsage{
+			InputTokens:  res.Usage.InputTokens,
+			OutputTokens: res.Usage.OutputTokens,
+			CachedTokens: res.Usage.CachedTokens,
+		},
+		Iterations: res.Iterations,
+	}, nil
+}

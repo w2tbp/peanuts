@@ -19,6 +19,7 @@ type Request struct {
 	SenderID   string
 	SenderName string
 	Tier       auth.Tier
+	ReplyRef   *channel.ReplyRef
 	ReceivedAt time.Time
 }
 

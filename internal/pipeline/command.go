@@ -23,6 +23,10 @@ func (c *Command) Handle(ctx context.Context, m *Message, next Next) error {
 	if c.exec == nil || !strings.HasPrefix(strings.TrimSpace(m.Ev.Text), "/") {
 		return next(ctx, m)
 	}
+	ref := m.ReplyRef
+	if ref == nil {
+		ref = m.Ev.ReplyRef
+	}
 	handled, err := c.exec.Execute(ctx, command.Request{
 		Text:       m.Ev.Text,
 		SessionKey: m.SessionKey,
@@ -32,6 +36,7 @@ func (c *Command) Handle(ctx context.Context, m *Message, next Next) error {
 		SenderID:   m.Ev.SenderID,
 		SenderName: m.Ev.SenderName,
 		Tier:       m.SenderTier,
+		ReplyRef:   ref.Clone(),
 		ReceivedAt: m.ReceivedAt,
 	})
 	if err != nil {

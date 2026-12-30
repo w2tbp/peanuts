@@ -36,8 +36,10 @@ channels:
   - id: qq-main
     kind: qqofficial
     enabled: true
-    app_id: ${QQ_BOT_APP_ID}
-    app_secret: ${QQ_BOT_APP_SECRET}
+    # 机器人凭据无需手动填写：启动后在管理台「扫码绑定」页用 QQ 扫码，凭据会写入
+    # SQLite settings 并热启动通道。也可显式填写下面两项（文件基线优先级最高，会锁定为只读）：
+    # app_id: "1234567890"
+    # app_secret: "your-app-secret"
     streaming: true
     text_chunk_limit: 4500
     access:

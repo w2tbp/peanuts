@@ -32,28 +32,28 @@ func (e *LockedError) Error() string {
 func (e *LockedError) Unwrap() error { return ErrNotDynamic }
 
 var dynamicExact = map[string]bool{
-	"llm.default_provider":            true,
-	"llm.default_model":               true,
-	"agent.max_tool_iterations":       true,
-	"agent.processing_timeout":        true,
-	"agent.max_queue":                 true,
-	"agent.history_limit":             true,
-	"agent.stream_throttle_ms":        true,
-	"agent.context.compress_at_ratio": true,
-	"agent.context.keep_recent":       true,
-	"rules.wake.enabled":              true,
-	"rules.wake.strong":               true,
-	"rules.wake.weak":                 true,
-	"rules.wake.excludes":             true,
-	"rules.quiet_window.idle_ms":      true,
+	"llm.default_provider":              true,
+	"llm.default_model":                 true,
+	"agent.max_tool_iterations":         true,
+	"agent.processing_timeout":          true,
+	"agent.max_queue":                   true,
+	"agent.history_limit":               true,
+	"agent.stream_throttle_ms":          true,
+	"agent.context.compress_at_ratio":   true,
+	"agent.context.keep_recent":         true,
+	"rules.wake.enabled":                true,
+	"rules.wake.strong":                 true,
+	"rules.wake.weak":                   true,
+	"rules.wake.excludes":               true,
+	"rules.quiet_window.idle_ms":        true,
 	"rules.quiet_window.empty_shell_ms": true,
 	"rules.quiet_window.max_wait_ms":    true,
 	"rules.quiet_window.max_fragments":  true,
-	"rules.sticker_level":             true,
+	"rules.sticker_level":               true,
 }
 
 var dynamicChannelRe = regexp.MustCompile(
-	`^channels\.\d+\.(streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny))$`,
+	`^channels\.\d+\.(app_id|app_secret|streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny))$`,
 )
 
 func isDynamicKey(key string) bool {
@@ -66,12 +66,21 @@ type Options struct {
 }
 
 type Snapshot struct {
-	cfg     Config
-	sources map[string]string // dotted path -> default | db | file | env
+	cfg      Config
+	sources  map[string]string // dotted path -> default | db | file | env
+	warnings []string          // validation warnings for this snapshot
 }
 
 // Config returns the effective config. Callers must treat it as read-only.
 func (s *Snapshot) Config() *Config { return &s.cfg }
+
+// Warnings returns the validation warnings of this snapshot.
+func (s *Snapshot) Warnings() []string {
+	if s == nil {
+		return nil
+	}
+	return append([]string(nil), s.warnings...)
+}
 
 // Source reports where the value of a dotted key came from.
 func (s *Snapshot) Source(key string) string {
@@ -90,7 +99,8 @@ type Manager struct {
 	fileSources map[string]string
 	db          map[string]json.RawMessage
 	snap        atomic.Pointer[Snapshot]
-	warnings    []string
+	rejects     []string // settings keys ignored at load time
+	warnings    []string // reject reasons + validation warnings at load time
 }
 
 // Load parses the baseline YAML, expands ${ENV}, validates it, and applies
@@ -162,18 +172,19 @@ func Load(file []byte, opts Options) (*Manager, error) {
 	}
 	for _, k := range sortedRawKeys(opts.DB) {
 		if msg := m.dbRejectReason(k); msg != "" {
+			m.rejects = append(m.rejects, msg)
 			m.warnings = append(m.warnings, msg)
 			continue
 		}
 		m.db[k] = append(json.RawMessage(nil), opts.DB[k]...)
 	}
 
-	snap, warn, err := m.resolve(m.db)
+	snap, err := m.resolve(m.db)
 	if err != nil {
 		return nil, err
 	}
 	m.snap.Store(snap)
-	m.warnings = append(m.warnings, warn...)
+	m.warnings = append(m.warnings, snap.Warnings()...)
 	return m, nil
 }
 
@@ -197,6 +208,15 @@ func (m *Manager) Warnings() []string {
 	return append([]string(nil), m.warnings...)
 }
 
+// RejectWarnings returns the settings keys ignored at load time (unknown
+// dynamic key or locked by file/env). They stay relevant for the lifetime of
+// the manager.
+func (m *Manager) RejectWarnings() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.rejects...)
+}
+
 // CanSet checks whether a dynamic key may be written via PATCH /settings.
 func (m *Manager) CanSet(key string) error {
 	if !isDynamicKey(key) {
@@ -212,17 +232,30 @@ func (m *Manager) CanSet(key string) error {
 // caller's responsibility (storage settings repo) and should happen before
 // calling this method.
 func (m *Manager) SetDynamic(key string, value json.RawMessage) error {
-	if err := m.CanSet(key); err != nil {
-		return err
+	return m.SetDynamicMany(map[string]json.RawMessage{key: value})
+}
+
+// SetDynamicMany applies several dynamic overrides atomically: either every
+// key is accepted and a single new snapshot is published, or none changes.
+func (m *Manager) SetDynamicMany(updates map[string]json.RawMessage) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	for k := range updates {
+		if err := m.CanSet(k); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := make(map[string]json.RawMessage, len(m.db)+1)
+	next := make(map[string]json.RawMessage, len(m.db)+len(updates))
 	for k, v := range m.db {
 		next[k] = v
 	}
-	next[key] = append(json.RawMessage(nil), value...)
-	snap, _, err := m.resolve(next)
+	for k, v := range updates {
+		next[k] = append(json.RawMessage(nil), v...)
+	}
+	snap, err := m.resolve(next)
 	if err != nil {
 		return err
 	}
@@ -231,9 +264,45 @@ func (m *Manager) SetDynamic(key string, value json.RawMessage) error {
 	return nil
 }
 
-func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, []string, error) {
+// UnsetDynamic removes SQLite overrides so the keys fall back to their
+// file/default baseline. Removing a key locked by file/env yields
+// *LockedError.
+func (m *Manager) UnsetDynamic(keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	for _, k := range keys {
+		if err := m.CanSet(k); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := make(map[string]json.RawMessage, len(m.db))
+	for k, v := range m.db {
+		next[k] = v
+	}
+	changed := false
+	for _, k := range keys {
+		if _, ok := next[k]; ok {
+			delete(next, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	snap, err := m.resolve(next)
+	if err != nil {
+		return err
+	}
+	m.db = next
+	m.snap.Store(snap)
+	return nil
+}
+
+func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, error) {
 	merged := cloneMap(m.base)
-	var warnings []string
 	applied := map[string]bool{}
 
 	for _, key := range sortedRawKeys(db) {
@@ -242,10 +311,10 @@ func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, []string, e
 		}
 		var val any
 		if err := yaml.Unmarshal(db[key], &val); err != nil {
-			return nil, nil, fmt.Errorf("settings key %s: %w", key, err)
+			return nil, fmt.Errorf("settings key %s: %w", key, err)
 		}
 		if err := setPath(merged, key, val); err != nil {
-			return nil, nil, fmt.Errorf("settings key %s: %w", key, err)
+			return nil, fmt.Errorf("settings key %s: %w", key, err)
 		}
 		applied[key] = true
 	}
@@ -254,17 +323,16 @@ func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, []string, e
 
 	out, err := yaml.Marshal(merged)
 	if err != nil {
-		return nil, nil, fmt.Errorf("config: marshal merged: %w", err)
+		return nil, fmt.Errorf("config: marshal merged: %w", err)
 	}
 	var cfg Config
 	if err := yaml.Unmarshal(out, &cfg); err != nil {
-		return nil, nil, fmt.Errorf("config: decode merged: %w", err)
+		return nil, fmt.Errorf("config: decode merged: %w", err)
 	}
-	warn, err := validate(&cfg)
+	warnings, err := validate(&cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	warnings = append(warnings, warn...)
 
 	sources := make(map[string]string, len(m.fileSources)+len(applied))
 	for k, v := range m.fileSources {
@@ -273,7 +341,7 @@ func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, []string, e
 	for k := range applied {
 		sources[k] = "db"
 	}
-	return &Snapshot{cfg: cfg, sources: sources}, warnings, nil
+	return &Snapshot{cfg: cfg, sources: sources, warnings: warnings}, nil
 }
 
 // normalizeChannels fills per-channel defaults that cannot come from the
@@ -395,7 +463,7 @@ func validate(c *Config) (warnings []string, err error) {
 			return nil, fmt.Errorf("%s.kind %q is unsupported (only qqofficial)", prefix, ch.Kind)
 		}
 		if ch.Enabled && (ch.AppID == "" || ch.AppSecret == "") {
-			return nil, fmt.Errorf("%s: enabled qqofficial channel requires app_id and app_secret", prefix)
+			warnings = append(warnings, fmt.Sprintf("channels[%d] (%s): 尚未绑定机器人凭据，请在管理台扫码绑定", i, ch.ID))
 		}
 		if !validAccessMode(ch.Access.C2CMode) {
 			return nil, fmt.Errorf("%s.access.c2c_mode %q is invalid", prefix, ch.Access.C2CMode)

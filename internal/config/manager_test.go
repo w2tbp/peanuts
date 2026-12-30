@@ -212,7 +212,6 @@ func TestValidationErrors(t *testing.T) {
 		{"missing provider", "llm:\n  default_provider: x\n  default_model: m\n", "not defined"},
 		{"bad log level", strings.Replace(baseYAML, "llm:", "log:\n  level: loud\nllm:", 1), "log.level"},
 		{"dup channel", baseYAML + "  - id: qq-main\n    kind: qqofficial\n    enabled: false\n", "duplicated"},
-		{"enabled without secret", "llm:\n  default_provider: p\n  default_model: m\n  providers:\n    p:\n      type: openai-compatible\n      base_url: http://x\n      api_key: k\nchannels:\n  - id: c\n    kind: qqofficial\n", "app_id and app_secret"},
 		{"bad quiet window", baseYAML + "\nrules:\n  quiet_window:\n    idle_ms: 1000\n    max_wait_ms: 0\n", "max_wait_ms"},
 		{"bad embedder", baseYAML + "\nmemory:\n  embedder:\n    type: openai-compatible\n", "embedder"},
 		{"bad compression", baseYAML + "\nagent:\n  context:\n    compress_at_ratio: 1.5\n", "compress_at_ratio"},
@@ -267,16 +266,140 @@ channels:
 	}
 }
 
+func TestBindableChannelCredentials(t *testing.T) {
+	y := `
+llm:
+  default_provider: p
+  default_model: m
+  providers:
+    p:
+      type: openai-compatible
+      base_url: http://x
+      api_key: k
+channels:
+  - id: qq-main
+    kind: qqofficial
+`
+	m, err := Load([]byte(y), Options{Env: envMap(nil)})
+	if err != nil {
+		t.Fatalf("Load unbound channel: %v", err)
+	}
+	snap := m.Current()
+	if snap.Config().Channels[0].AppID != "" {
+		t.Fatalf("app_id should be empty before bind")
+	}
+	var found bool
+	for _, w := range snap.Warnings() {
+		if strings.Contains(w, "扫码绑定") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected unbound warning, got %v", snap.Warnings())
+	}
+
+	// Bind credentials atomically through dynamic settings.
+	err = m.SetDynamicMany(map[string]json.RawMessage{
+		"channels.0.app_id":     json.RawMessage(`"1001"`),
+		"channels.0.app_secret": json.RawMessage(`"sec"`),
+	})
+	if err != nil {
+		t.Fatalf("SetDynamicMany: %v", err)
+	}
+	snap = m.Current()
+	ch := snap.Config().Channels[0]
+	if ch.AppID != "1001" || ch.AppSecret != "sec" {
+		t.Fatalf("channel after bind = %+v", ch)
+	}
+	if snap.Source("channels.0.app_id") != "db" || snap.Source("channels.0.app_secret") != "db" {
+		t.Errorf("sources = %q / %q", snap.Source("channels.0.app_id"), snap.Source("channels.0.app_secret"))
+	}
+	for _, w := range snap.Warnings() {
+		if strings.Contains(w, "扫码绑定") {
+			t.Errorf("unbound warning should disappear after bind: %v", snap.Warnings())
+		}
+	}
+
+	// Unset both keys restores the unbound state.
+	if err := m.UnsetDynamic("channels.0.app_id", "channels.0.app_secret"); err != nil {
+		t.Fatalf("UnsetDynamic: %v", err)
+	}
+	snap = m.Current()
+	if snap.Config().Channels[0].AppID != "" || snap.Config().Channels[0].AppSecret != "" {
+		t.Fatalf("channel still bound after unset: %+v", snap.Config().Channels[0])
+	}
+	if snap.Source("channels.0.app_id") != "default" {
+		t.Errorf("source after unset = %q", snap.Source("channels.0.app_id"))
+	}
+}
+
+func TestCredentialsLockedByFileOrEnv(t *testing.T) {
+	m, err := Load([]byte(baseYAML), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	err = m.SetDynamic("channels.0.app_id", json.RawMessage(`"2002"`))
+	var le *LockedError
+	if !errors.As(err, &le) || le.By != "file" || le.Key != "channels.0.app_id" {
+		t.Fatalf("want LockedError by file, got %v", err)
+	}
+	if err := m.UnsetDynamic("channels.0.app_secret"); !errors.As(err, &le) || le.By != "file" {
+		t.Fatalf("unset locked credential should fail with LockedError, got %v", err)
+	}
+
+	envYAML := `
+llm:
+  default_provider: p
+  default_model: m
+  providers:
+    p:
+      type: openai-compatible
+      base_url: http://x
+      api_key: k
+channels:
+  - id: qq-main
+    kind: qqofficial
+    app_id: ${QQ_ID}
+    app_secret: ${QQ_SECRET}
+`
+	me, err := Load([]byte(envYAML), Options{Env: envMap(map[string]string{"QQ_ID": "1", "QQ_SECRET": "2"})})
+	if err != nil {
+		t.Fatalf("Load env creds: %v", err)
+	}
+	err = me.SetDynamic("channels.0.app_secret", json.RawMessage(`"x"`))
+	if !errors.As(err, &le) || le.By != "env" {
+		t.Fatalf("want LockedError by env, got %v", err)
+	}
+}
+
+func TestSetDynamicManyIsAtomic(t *testing.T) {
+	m, err := Load([]byte(baseYAML), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	before := m.Current()
+	// One key is locked, so neither update may apply.
+	err = m.SetDynamicMany(map[string]json.RawMessage{
+		"rules.sticker_level": json.RawMessage(`"active"`),
+		"llm.default_model":   json.RawMessage(`"other"`),
+	})
+	if err == nil {
+		t.Fatal("expected locked error")
+	}
+	if m.Current() != before {
+		t.Fatalf("snapshot changed after rejected SetDynamicMany")
+	}
+	if m.Current().Config().Rules.StickerLevel != "normal" {
+		t.Errorf("sticker_level = %q", m.Current().Config().Rules.StickerLevel)
+	}
+}
+
 func TestExampleConfigLoads(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "configs", "config.example.yaml"))
 	if err != nil {
 		t.Fatalf("read example config: %v", err)
 	}
-	env := envMap(map[string]string{
-		"DEEPSEEK_API_KEY":  "sk-test",
-		"QQ_BOT_APP_ID":     "1001",
-		"QQ_BOT_APP_SECRET": "secret",
-	})
+	env := envMap(map[string]string{"DEEPSEEK_API_KEY": "sk-test"})
 	m, err := Load(data, Options{Env: env})
 	if err != nil {
 		t.Fatalf("Load example: %v", err)
@@ -285,8 +408,20 @@ func TestExampleConfigLoads(t *testing.T) {
 	if cfg.Server.Listen != "127.0.0.1:8787" || cfg.LLM.DefaultProvider != "deepseek" || cfg.LLM.DefaultModel != "deepseek-chat" {
 		t.Fatalf("unexpected core config: %+v", cfg.Server)
 	}
-	if len(cfg.Channels) != 1 || cfg.Channels[0].ID != "qq-main" || cfg.Channels[0].AppID != "1001" {
+	if len(cfg.Channels) != 1 || cfg.Channels[0].ID != "qq-main" || cfg.Channels[0].AppID != "" || cfg.Channels[0].AppSecret != "" {
 		t.Fatalf("channels = %+v", cfg.Channels)
+	}
+	if got := m.Current().Source("channels.0.app_id"); got != "default" {
+		t.Errorf("app_id source = %q, want default (bindable)", got)
+	}
+	foundUnbound := false
+	for _, w := range m.Warnings() {
+		if strings.Contains(w, "扫码绑定") {
+			foundUnbound = true
+		}
+	}
+	if !foundUnbound {
+		t.Errorf("expected unbound warning, got %v", m.Warnings())
 	}
 	if cfg.Rules.StickerLevel != "normal" || cfg.Stickers.Dir != "data/stickers" {
 		t.Fatalf("sticker config: level=%q dir=%q", cfg.Rules.StickerLevel, cfg.Stickers.Dir)

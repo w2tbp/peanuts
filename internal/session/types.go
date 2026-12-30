@@ -67,6 +67,7 @@ type Message struct {
 // The implementation lives in internal/storage.
 type Store interface {
 	GetOrCreateSession(ctx context.Context, channelID string, scope channel.Scope, peerID string) (Session, error)
+	FindSession(ctx context.Context, channelID string, scope channel.Scope, peerID string) (Session, error)
 	GetSession(ctx context.Context, id string) (Session, error)
 	UpdateSessionModel(ctx context.Context, id, model string) error
 	UpdateSessionPreset(ctx context.Context, id, preset string) error

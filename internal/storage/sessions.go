@@ -69,6 +69,19 @@ func (db *DB) GetOrCreateSession(ctx context.Context, channelID string, scope ch
 	}, nil
 }
 
+func (db *DB) FindSession(ctx context.Context, channelID string, scope channel.Scope, peerID string) (session.Session, error) {
+	s, err := scanSession(db.sql.QueryRowContext(ctx,
+		`SELECT `+sessionCols+` FROM sessions WHERE channel_id = ? AND scope = ? AND peer_id = ?`,
+		channelID, string(scope), peerID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return session.Session{}, session.ErrNotFound
+	}
+	if err != nil {
+		return session.Session{}, fmt.Errorf("storage: find session: %w", err)
+	}
+	return s, nil
+}
+
 func (db *DB) GetSession(ctx context.Context, id string) (session.Session, error) {
 	s, err := scanSession(db.sql.QueryRowContext(ctx,
 		`SELECT `+sessionCols+` FROM sessions WHERE id = ?`, id))

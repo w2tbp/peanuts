@@ -1,0 +1,625 @@
+package agent_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"peanuts/internal/agent"
+	"peanuts/internal/auth"
+	"peanuts/internal/channel"
+	"peanuts/internal/persona"
+	"peanuts/internal/session"
+	"peanuts/internal/storage"
+	"peanuts/internal/tool"
+	"peanuts/internal/usage"
+)
+
+type chatFunc func(ctx context.Context, req agent.Request) (<-chan agent.Chunk, error)
+
+type fakeProvider struct {
+	name   string
+	mu     sync.Mutex
+	reqs   []agent.Request
+	script []chatFunc
+}
+
+func (p *fakeProvider) Name() string { return p.name }
+
+func (p *fakeProvider) ListModels(ctx context.Context) ([]agent.ModelInfo, error) { return nil, nil }
+
+func (p *fakeProvider) Chat(ctx context.Context, req agent.Request) (<-chan agent.Chunk, error) {
+	p.mu.Lock()
+	i := len(p.reqs)
+	p.reqs = append(p.reqs, req)
+	p.mu.Unlock()
+	if i >= len(p.script) {
+		return nil, errors.New("no scripted step")
+	}
+	return p.script[i](ctx, req)
+}
+
+func (p *fakeProvider) requests() []agent.Request {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]agent.Request(nil), p.reqs...)
+}
+
+func reply(chunks ...agent.Chunk) chatFunc {
+	return func(ctx context.Context, req agent.Request) (<-chan agent.Chunk, error) {
+		ch := make(chan agent.Chunk, len(chunks))
+		for _, c := range chunks {
+			ch <- c
+		}
+		close(ch)
+		return ch, nil
+	}
+}
+
+func failChat(err error) chatFunc {
+	return func(ctx context.Context, req agent.Request) (<-chan agent.Chunk, error) {
+		return nil, err
+	}
+}
+
+// hang blocks the stream until the request context is canceled, mimicking a
+// provider interrupted by /stop or shutdown.
+func hang() chatFunc {
+	return func(ctx context.Context, req agent.Request) (<-chan agent.Chunk, error) {
+		ch := make(chan agent.Chunk)
+		go func() {
+			defer close(ch)
+			<-ctx.Done()
+		}()
+		return ch, nil
+	}
+}
+
+type sinkRec struct {
+	mu        sync.Mutex
+	text      strings.Builder
+	reasoning strings.Builder
+}
+
+func (s *sinkRec) Text(d string) {
+	s.mu.Lock()
+	s.text.WriteString(d)
+	s.mu.Unlock()
+}
+
+func (s *sinkRec) Reasoning(d string) {
+	s.mu.Lock()
+	s.reasoning.WriteString(d)
+	s.mu.Unlock()
+}
+
+type fakePersona struct {
+	prompt persona.Prompt
+	err    error
+}
+
+func (f fakePersona) Load(ctx context.Context, scope channel.Scope) (persona.Prompt, error) {
+	return f.prompt, f.err
+}
+
+type fakeUsage struct {
+	mu      sync.Mutex
+	records []usage.Record
+}
+
+func (f *fakeUsage) RecordUsage(ctx context.Context, r usage.Record) error {
+	f.mu.Lock()
+	f.records = append(f.records, r)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeUsage) all() []usage.Record {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]usage.Record(nil), f.records...)
+}
+
+type fakeDeliverer struct {
+	mu   sync.Mutex
+	sent []channel.Outbound
+}
+
+func (f *fakeDeliverer) Deliver(ctx context.Context, out channel.Outbound) error {
+	f.mu.Lock()
+	f.sent = append(f.sent, out)
+	f.mu.Unlock()
+	return nil
+}
+
+type fakeTool struct {
+	name    string
+	minTier auth.Tier
+	scopes  []string
+	res     tool.Result
+	mu      sync.Mutex
+	calls   []tool.Call
+}
+
+func (f *fakeTool) Name() string            { return f.name }
+func (f *fakeTool) Description() string     { return "desc " + f.name }
+func (f *fakeTool) Schema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (f *fakeTool) MinTier() auth.Tier      { return f.minTier }
+func (f *fakeTool) Scopes() []string        { return f.scopes }
+func (f *fakeTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, call)
+	f.mu.Unlock()
+	return f.res, nil
+}
+
+func (f *fakeTool) callList() []tool.Call {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]tool.Call(nil), f.calls...)
+}
+
+func openDB(t *testing.T) *storage.DB {
+	t.Helper()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+func TestRuntimeTextTurnPersistsAndRecordsUsage(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, err := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	p := &fakeProvider{name: "fake", script: []chatFunc{reply(
+		agent.Chunk{DeltaText: "你好"},
+		agent.Chunk{DeltaText: "，世界"},
+		agent.Chunk{Reasoning: "先想想"},
+		agent.Chunk{Done: true, Finish: "stop", Usage: &agent.Usage{InputTokens: 10, OutputTokens: 4, CachedTokens: 2}},
+	)}}
+	reg := tool.NewRegistry()
+	reg.Register(&fakeTool{name: "lookup", minTier: auth.TierMember, scopes: []string{"both"}, res: tool.Result{Text: "结果"}})
+	u := &fakeUsage{}
+	sink := &sinkRec{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "deepseek-chat", Models: []string{"deepseek-chat", "deepseek-reasoner"},
+		Sessions: db, Tools: reg, Persona: fakePersona{prompt: persona.Prompt{System: "你是测试人格"}},
+		Usage: u, HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+
+	res, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "u1", SenderName: "小明", Tier: auth.TierMember, Text: "你好", Stream: true,
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Text != "你好，世界" || res.Model != "deepseek-chat" || res.Provider != "fake" || res.Iterations != 1 || res.Stopped {
+		t.Fatalf("result = %+v", res)
+	}
+	if res.Usage != (agent.Usage{InputTokens: 10, OutputTokens: 4, CachedTokens: 2}) {
+		t.Fatalf("usage = %+v", res.Usage)
+	}
+	if sink.text.String() != "你好，世界" || sink.reasoning.String() != "先想想" {
+		t.Fatalf("sink text=%q reasoning=%q", sink.text.String(), sink.reasoning.String())
+	}
+
+	reqs := p.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("chat calls = %d", len(reqs))
+	}
+	req := reqs[0]
+	if req.Model != "deepseek-chat" || !req.Stream {
+		t.Fatalf("req model/stream = %q/%v", req.Model, req.Stream)
+	}
+	if len(req.Tools) != 1 || req.Tools[0].Name != "lookup" {
+		t.Fatalf("req tools = %+v", req.Tools)
+	}
+	if len(req.Messages) != 2 || req.Messages[0].Role != "system" || req.Messages[1].Content != "你好" {
+		t.Fatalf("req messages = %+v", req.Messages)
+	}
+	sys := req.Messages[0].Content
+	for _, want := range []string{"你是测试人格", "范围：私聊", "小明（身份：成员）"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt missing %q: %q", want, sys)
+		}
+	}
+
+	msgs, err := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10)
+	if err != nil {
+		t.Fatalf("recent: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Role != "user" || msgs[0].Content != "你好" || msgs[0].SenderName != "小明" ||
+		msgs[1].Role != "assistant" || msgs[1].Content != "你好，世界" {
+		t.Fatalf("transcript = %+v", msgs)
+	}
+
+	recs := u.all()
+	if len(recs) != 1 {
+		t.Fatalf("usage records = %d", len(recs))
+	}
+	rec := recs[0]
+	if rec.SessionID != sess.ID || rec.ChannelID != "qq-main" || rec.Provider != "fake" || rec.Model != "deepseek-chat" ||
+		rec.InputTokens != 10 || rec.OutputTokens != 4 || rec.CachedTokens != 2 || rec.IsError {
+		t.Fatalf("usage record = %+v", rec)
+	}
+	if rt.DefaultModel() != "deepseek-chat" || len(rt.Models()) != 2 {
+		t.Fatalf("catalog = %q %v", rt.DefaultModel(), rt.Models())
+	}
+}
+
+func TestRuntimeStreamDisabledSkipsSink(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	p := &fakeProvider{name: "fake", script: []chatFunc{reply(
+		agent.Chunk{DeltaText: "你好"},
+		agent.Chunk{Done: true, Finish: "stop"},
+	)}}
+	sink := &sinkRec{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{Provider: p, DefaultModel: "m", Sessions: db, Logger: discard()})
+	res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "hi"}, sink)
+	if err != nil || res.Text != "你好" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if sink.text.Len() != 0 {
+		t.Fatalf("sink got %q with Stream=false", sink.text.String())
+	}
+}
+
+func TestRuntimeToolLoopAndDeliver(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeGroup, "g1")
+	reg := tool.NewRegistry()
+	reg.Register(tool.QQSend{})
+	weather := &fakeTool{name: "weather", minTier: auth.TierMember, scopes: []string{"group"}, res: tool.Result{Text: "晴 25度"}}
+	reg.Register(weather)
+
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(
+			agent.Chunk{DeltaText: "稍等"},
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "call_send", Name: "qq_send", Arguments: `{"content":`}},
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, Arguments: `"马上来"}`}},
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 1, ID: "call_w", Name: "weather", Arguments: `{"city":"上海"}`}},
+			agent.Chunk{Done: true, Finish: "tool_calls", Usage: &agent.Usage{InputTokens: 5, OutputTokens: 2}},
+		),
+		reply(
+			agent.Chunk{DeltaText: "上海今天晴，25度。"},
+			agent.Chunk{Done: true, Finish: "stop", Usage: &agent.Usage{InputTokens: 20, OutputTokens: 8}},
+		),
+	}}
+	deliv := &fakeDeliverer{}
+	u := &fakeUsage{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Deliverer: deliv, Usage: u,
+		HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+
+	res, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "u1", SenderName: "张三", Tier: auth.TierMember, Text: "上海天气？",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Text != "上海今天晴，25度。" || res.Iterations != 2 {
+		t.Fatalf("result = %+v", res)
+	}
+	if res.Usage != (agent.Usage{InputTokens: 25, OutputTokens: 10}) {
+		t.Fatalf("total usage = %+v", res.Usage)
+	}
+
+	if len(deliv.sent) != 1 {
+		t.Fatalf("delivered = %+v", deliv.sent)
+	}
+	out := deliv.sent[0]
+	if out.Text != "马上来" || out.Scope != channel.ScopeGroup || out.PeerID != "g1" || out.Kind != channel.OutKindText {
+		t.Fatalf("outbound = %+v", out)
+	}
+
+	calls := weather.callList()
+	if len(calls) != 1 || string(calls[0].Args) != `{"city":"上海"}` || calls[0].Tier != auth.TierMember ||
+		calls[0].Scope != channel.ScopeGroup || calls[0].PeerID != "g1" || calls[0].SessionID != sess.ID || calls[0].SenderID != "u1" {
+		t.Fatalf("weather calls = %+v", calls)
+	}
+
+	reqs := p.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("chat calls = %d", len(reqs))
+	}
+	if len(reqs[1].Tools) != 2 || reqs[1].Tools[0].Name != "qq_send" || reqs[1].Tools[1].Name != "weather" {
+		t.Fatalf("second req tools = %+v", reqs[1].Tools)
+	}
+	var asst *agent.Message
+	toolResults := map[string]string{}
+	for i := range reqs[1].Messages {
+		m := &reqs[1].Messages[i]
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			asst = m
+		}
+		if m.Role == "tool" {
+			toolResults[m.ToolCallID] = m.Content
+		}
+	}
+	if asst == nil || len(asst.ToolCalls) != 2 || asst.ToolCalls[0].ID != "call_send" || asst.ToolCalls[0].Arguments != `{"content":"马上来"}` ||
+		asst.ToolCalls[1].Name != "weather" {
+		t.Fatalf("assistant tool call message = %+v", asst)
+	}
+	if toolResults["call_send"] != "已发送" || toolResults["call_w"] != "晴 25度" {
+		t.Fatalf("tool results = %+v", toolResults)
+	}
+
+	msgs, _ := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10)
+	if len(msgs) != 2 || msgs[0].Role != "user" || msgs[1].Role != "assistant" || msgs[1].Content != "上海今天晴，25度。" {
+		t.Fatalf("transcript = %+v", msgs)
+	}
+}
+
+func TestRuntimeStrangerHasNoTools(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	reg := tool.NewRegistry()
+	reg.Register(&fakeTool{name: "secret", minTier: auth.TierMember, scopes: []string{"both"}, res: tool.Result{Text: "x"}})
+	p := &fakeProvider{name: "fake", script: []chatFunc{reply(
+		agent.Chunk{DeltaText: "你好呀"},
+		agent.Chunk{Done: true, Finish: "stop"},
+	)}}
+	rt := agent.NewRuntime(agent.RuntimeOptions{Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Logger: discard()})
+	res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierStranger, Text: "hi"}, nil)
+	if err != nil || res.Text != "你好呀" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if reqs := p.requests(); len(reqs[0].Tools) != 0 {
+		t.Fatalf("stranger offered tools: %+v", reqs[0].Tools)
+	}
+}
+
+func TestRuntimeStopCancelsInFlight(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	p := &fakeProvider{name: "fake", script: []chatFunc{hang()}}
+	u := &fakeUsage{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Usage: u, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+
+	type outcome struct {
+		res agent.RunResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "长任务", Stream: true}, nil)
+		done <- outcome{res, err}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !rt.Busy(sess.ID) {
+		if time.Now().After(deadline) {
+			t.Fatal("run never became busy")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !rt.Stop(sess.ID) {
+		t.Fatal("Stop returned false for an active run")
+	}
+	var out outcome
+	select {
+	case out = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after Stop")
+	}
+	if out.err != nil || !out.res.Stopped || out.res.Text != "" {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if rt.Busy(sess.ID) || rt.Stop(sess.ID) {
+		t.Fatal("runtime still busy after stop")
+	}
+	recs := u.all()
+	if len(recs) != 1 || recs[0].IsError {
+		t.Fatalf("usage records = %+v", recs)
+	}
+	msgs, _ := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10)
+	if len(msgs) != 1 || msgs[0].Role != "user" {
+		t.Fatalf("transcript = %+v", msgs)
+	}
+}
+
+func TestRuntimeProviderErrorAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+
+	t.Run("provider error", func(t *testing.T) {
+		p := &fakeProvider{name: "fake", script: []chatFunc{failChat(errors.New("dial tcp refused"))}}
+		u := &fakeUsage{}
+		rt := agent.NewRuntime(agent.RuntimeOptions{Provider: p, DefaultModel: "m", Sessions: db, Usage: u, Logger: discard()})
+		res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "hi"}, nil)
+		if !errors.Is(err, agent.ErrProvider) {
+			t.Fatalf("err = %v, want ErrProvider", err)
+		}
+		if res.Text != "" || res.Stopped {
+			t.Fatalf("res = %+v", res)
+		}
+		if got := agent.FriendlyError(err); got != "模型服务暂时不可用，稍后再试。" {
+			t.Fatalf("friendly = %q", got)
+		}
+		recs := u.all()
+		if len(recs) != 1 || !recs[0].IsError {
+			t.Fatalf("usage records = %+v", recs)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		p := &fakeProvider{name: "fake", script: []chatFunc{hang()}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{
+			Provider: p, DefaultModel: "m", Sessions: db, ProcessingTimeout: 30 * time.Millisecond, Logger: discard(),
+		})
+		_, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "hi"}, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want DeadlineExceeded", err)
+		}
+		if !strings.Contains(agent.FriendlyError(err), "超时") {
+			t.Fatalf("friendly = %q", agent.FriendlyError(err))
+		}
+	})
+
+	t.Run("not configured", func(t *testing.T) {
+		rt := agent.NewRuntime(agent.RuntimeOptions{Sessions: db, Logger: discard()})
+		_, err := rt.Run(ctx, agent.RunRequest{Session: sess, Tier: auth.TierMember, Text: "hi"}, nil)
+		if !errors.Is(err, agent.ErrNotConfigured) {
+			t.Fatalf("err = %v, want ErrNotConfigured", err)
+		}
+		if !strings.Contains(agent.FriendlyError(err), "未配置") {
+			t.Fatalf("friendly = %q", agent.FriendlyError(err))
+		}
+	})
+
+	t.Run("friendly mapping", func(t *testing.T) {
+		if got := agent.FriendlyError(context.Canceled); got != "已停止生成。" {
+			t.Fatalf("canceled friendly = %q", got)
+		}
+		if got := agent.FriendlyError(errors.New("boom")); got != "出了点小问题，请稍后再试。" {
+			t.Fatalf("generic friendly = %q", got)
+		}
+		if agent.FriendlyError(nil) != "" {
+			t.Fatal("nil friendly should be empty")
+		}
+	})
+}
+
+func TestRuntimeHistoryEpochAndSummary(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeGroup, "g1")
+	sess.Epoch = 1
+	appendMsg := func(epoch int, role, senderID, senderName, content string) {
+		t.Helper()
+		if _, err := db.AppendMessage(ctx, session.Message{
+			ChannelID: "qq-main", SessionID: sess.ID, Epoch: epoch, Role: role,
+			SenderID: senderID, SenderName: senderName, Content: content,
+		}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	appendMsg(0, "user", "u0", "旧人", "旧问题")
+	appendMsg(0, "assistant", "assistant", "peanuts", "旧回答")
+	appendMsg(1, "user", "u1", "小明", "上一句")
+	appendMsg(1, "context", "u2", "阿强", "大家聊啥")
+	appendMsg(1, "assistant", "assistant", "peanuts", "上句回答")
+	appendMsg(1, "summary", "system", "", "摘要内容")
+
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+	}}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, HistoryLimit: 10, Logger: discard(),
+	})
+	if _, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "u9", SenderName: "小红", Tier: auth.TierMember, Text: "现在问",
+	}, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	msgs := p.requests()[0].Messages
+	if len(msgs) != 6 {
+		t.Fatalf("messages len = %d: %+v", len(msgs), msgs)
+	}
+	wantContents := []struct {
+		role string
+		text string
+	}{
+		{"system", ""},
+		{"user", "小明：上一句"},
+		{"user", "[群聊背景] 阿强：大家聊啥"},
+		{"assistant", "上句回答"},
+		{"user", "[早前对话摘要]\n摘要内容"},
+		{"user", "现在问"},
+	}
+	for i, want := range wantContents {
+		if msgs[i].Role != want.role {
+			t.Errorf("msg[%d] role = %q, want %q", i, msgs[i].Role, want.role)
+		}
+		if want.text != "" && msgs[i].Content != want.text {
+			t.Errorf("msg[%d] content = %q, want %q", i, msgs[i].Content, want.text)
+		}
+	}
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "旧问题") || strings.Contains(m.Content, "旧回答") {
+			t.Fatalf("old epoch leaked into context: %+v", m)
+		}
+	}
+
+	// HistoryLimit caps the number of loaded transcript messages.
+	p2 := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+	}}
+	rt2 := agent.NewRuntime(agent.RuntimeOptions{Provider: p2, DefaultModel: "m", Sessions: db, HistoryLimit: 2, Logger: discard()})
+	if _, err := rt2.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u9", Tier: auth.TierMember, Text: "再问"}, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// system + last 2 history entries + current user
+	if got := len(p2.requests()[0].Messages); got != 4 {
+		t.Fatalf("limited messages len = %d", got)
+	}
+}
+
+func TestRuntimeModelOverrideAndToolIterationLimit(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+
+	t.Run("session model override", func(t *testing.T) {
+		s := sess
+		s.Model = "deepseek-reasoner"
+		p := &fakeProvider{name: "fake", script: []chatFunc{reply(agent.Chunk{DeltaText: "ok"}, agent.Chunk{Done: true})}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{Provider: p, DefaultModel: "deepseek-chat", Sessions: db, Logger: discard()})
+		if _, err := rt.Run(ctx, agent.RunRequest{Session: s, SenderID: "u1", Tier: auth.TierMember, Text: "hi"}, nil); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if p.requests()[0].Model != "deepseek-reasoner" {
+			t.Fatalf("model = %q", p.requests()[0].Model)
+		}
+	})
+
+	t.Run("max tool iterations", func(t *testing.T) {
+		reg := tool.NewRegistry()
+		echo := &fakeTool{name: "echo", minTier: auth.TierMember, scopes: []string{"both"}, res: tool.Result{Text: "ok"}}
+		reg.Register(echo)
+		p := &fakeProvider{name: "fake", script: []chatFunc{
+			reply(
+				agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "c1", Name: "echo", Arguments: `{}`}},
+				agent.Chunk{Done: true, Finish: "tool_calls"},
+			),
+			reply(
+				agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "c2", Name: "echo", Arguments: `{}`}},
+				agent.Chunk{Done: true, Finish: "tool_calls"},
+			),
+		}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{
+			Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, MaxToolIterations: 1, Logger: discard(),
+		})
+		res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "loop"}, nil)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Text != "（工具调用次数已达上限，未能完成请求）" || res.Iterations != 2 {
+			t.Fatalf("res = %+v", res)
+		}
+		if calls := echo.callList(); len(calls) != 1 {
+			t.Fatalf("echo calls = %d, want 1", len(calls))
+		}
+	})
+}

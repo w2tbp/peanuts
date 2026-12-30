@@ -118,9 +118,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		log.Warn("config warning", "warning", w)
 	}
 
-	token, err := ensureAdminToken(opts.DataDir, log)
-	if err != nil {
-		return nil, err
+	token := strings.TrimSpace(cfg.Server.AdminToken)
+	if token == "" {
+		token, err = ensureAdminToken(opts.DataDir, log)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())

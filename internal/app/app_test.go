@@ -689,6 +689,34 @@ func TestProbes(t *testing.T) {
 	}
 }
 
+func TestAdminTokenFromConfig(t *testing.T) {
+	env := newTestEnv(t, func(u string) string {
+		return strings.Replace(baseConfigYAML(u),
+			"server:\n  listen: 127.0.0.1:0",
+			"server:\n  listen: 127.0.0.1:0\n  admin_token: file-token", 1)
+	})
+	defer env.app.Close()
+	h := env.app.server.Handler()
+	do := func(token string) int {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := do("file-token"); code != http.StatusOK {
+		t.Fatalf("configured admin token status = %d", code)
+	}
+	if code := do("wrong"); code != http.StatusUnauthorized {
+		t.Fatalf("wrong admin token status = %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(env.dir, "admin.token")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("admin.token should not be generated when configured: %v", err)
+	}
+}
+
 func TestConfigErrorsAndWarnings(t *testing.T) {
 	t.Run("explicit config missing", func(t *testing.T) {
 		_, err := New(context.Background(), Options{

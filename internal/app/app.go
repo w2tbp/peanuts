@@ -453,6 +453,47 @@ func (a *App) Err() error {
 	return a.fatalErr
 }
 
+// Warnings returns the configuration warnings surfaced at startup.
+func (a *App) Warnings() []string {
+	return append([]string(nil), a.warnings...)
+}
+
+// ProbeLLM checks the default LLM provider is reachable and returns the
+// number of models reported by GET /models.
+func (a *App) ProbeLLM(ctx context.Context) (int, error) {
+	if a.provider == nil {
+		return 0, errors.New("llm provider is not configured")
+	}
+	return a.provider.Probe(ctx)
+}
+
+// ChannelProbe is the outcome of probing one configured channel.
+type ChannelProbe struct {
+	ID      string
+	Skipped bool
+	Err     error
+}
+
+// ProbeChannels checks connectivity for each enabled channel whose adapter
+// supports probing (Probe(context.Context) error).
+func (a *App) ProbeChannels(ctx context.Context) []ChannelProbe {
+	out := make([]ChannelProbe, 0, len(a.channels))
+	for _, cr := range a.channels {
+		p := ChannelProbe{ID: cr.id}
+		prober, ok := cr.adapter.(interface{ Probe(context.Context) error })
+		if !ok {
+			p.Skipped = true
+			out = append(out, p)
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		p.Err = prober.Probe(cctx)
+		cancel()
+		out = append(out, p)
+	}
+	return out
+}
+
 // DebugChat runs one agent turn for the web console without touching QQ.
 func (a *App) DebugChat(ctx context.Context, message string) (server.DebugResult, error) {
 	key := session.Key{ChannelID: "debug", Scope: channel.ScopeC2C, PeerID: "admin"}

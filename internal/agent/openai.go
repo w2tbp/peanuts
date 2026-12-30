@@ -102,6 +102,20 @@ func (p *OpenAI) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		}
 		return out, nil
 	}
+	return p.fetchModels(ctx)
+}
+
+// Probe checks the upstream API is reachable and accepts the credentials by
+// listing models, even when local model names are configured.
+func (p *OpenAI) Probe(ctx context.Context) (int, error) {
+	models, err := p.fetchModels(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(models), nil
+}
+
+func (p *OpenAI) fetchModels(ctx context.Context) ([]ModelInfo, error) {
 	if p.baseURL == "" {
 		return nil, errors.New("openai: base_url is not configured")
 	}

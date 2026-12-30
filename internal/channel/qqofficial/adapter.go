@@ -104,6 +104,17 @@ func (a *Adapter) Start(ctx context.Context) error {
 	return err
 }
 
+// Probe verifies the bot credentials and API reachability without opening a
+// gateway connection: it fetches an app access token, then requests the
+// gateway URL so the token is checked against the OpenAPI endpoint.
+func (a *Adapter) Probe(ctx context.Context) error {
+	if _, err := a.client.tokens.Token(ctx); err != nil {
+		return err
+	}
+	_, err := a.client.GatewayURL(ctx)
+	return err
+}
+
 func (a *Adapter) setState(state string, err error) {
 	a.healthMu.Lock()
 	defer a.healthMu.Unlock()

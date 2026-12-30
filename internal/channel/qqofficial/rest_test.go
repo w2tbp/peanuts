@@ -779,3 +779,77 @@ func TestNormalizeDispatch(t *testing.T) {
 		}
 	})
 }
+
+func TestAdapterProbe(t *testing.T) {
+	var tokenCalls atomic.Int32
+	tokenSrv := httptest.NewServer(tokenHandler(&tokenCalls))
+	defer tokenSrv.Close()
+
+	var gotAuth, gotAppID string
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/gateway/bot" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		gotAppID = r.Header.Get("X-Union-Appid")
+		fmt.Fprint(w, `{"url":"wss://api.sgroup.qq.com/websocket"}`)
+	}))
+	defer apiSrv.Close()
+
+	a := NewAdapter(Options{
+		ChannelID:  "qq-test",
+		AppID:      "app1",
+		AppSecret:  "secret",
+		BaseURL:    apiSrv.URL,
+		TokenURL:   tokenSrv.URL,
+		HTTPClient: apiSrv.Client(),
+		Logger:     discardLogger(),
+	})
+	if err := a.Probe(context.Background()); err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if gotAuth != "QQBot tok-1" || gotAppID != "app1" {
+		t.Fatalf("gateway headers = %q / %q", gotAuth, gotAppID)
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("token calls = %d", tokenCalls.Load())
+	}
+
+	// Bad credentials fail at the token endpoint.
+	badToken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"code":"bad"}`, http.StatusBadRequest)
+	}))
+	defer badToken.Close()
+	bad := NewAdapter(Options{
+		ChannelID:  "qq-test",
+		AppID:      "app1",
+		AppSecret:  "wrong",
+		BaseURL:    apiSrv.URL,
+		TokenURL:   badToken.URL,
+		HTTPClient: badToken.Client(),
+		Logger:     discardLogger(),
+	})
+	if err := bad.Probe(context.Background()); err == nil || !strings.Contains(err.Error(), "token") {
+		t.Fatalf("bad credential Probe err = %v", err)
+	}
+
+	// A rejected OpenAPI call fails the probe too.
+	badAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"code":11241,"message":"invalid appid"}`)
+	}))
+	defer badAPI.Close()
+	badEndpoint := NewAdapter(Options{
+		ChannelID:  "qq-test",
+		AppID:      "app1",
+		AppSecret:  "secret",
+		BaseURL:    badAPI.URL,
+		TokenURL:   tokenSrv.URL,
+		HTTPClient: badAPI.Client(),
+		Logger:     discardLogger(),
+	})
+	if err := badEndpoint.Probe(context.Background()); err == nil || !strings.Contains(err.Error(), "invalid appid") {
+		t.Fatalf("bad endpoint Probe err = %v", err)
+	}
+}

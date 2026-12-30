@@ -80,6 +80,19 @@ func lastUserText(msgs []llmMsg) string {
 }
 
 func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/models" {
+		f.mu.Lock()
+		status := f.status
+		f.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			fmt.Fprint(w, `{"error":{"message":"bad model"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"fake-model"},{"id":"fake-model-2"}]}`)
+		return
+	}
 	if r.URL.Path != "/v1/chat/completions" {
 		http.NotFound(w, r)
 		return
@@ -121,6 +134,7 @@ type fakeAdapter struct {
 	started   chan struct{}
 	startOnce sync.Once
 	startErr  error
+	probeErr  error
 
 	mu    sync.Mutex
 	sends []channel.Outbound
@@ -166,6 +180,12 @@ func (f *fakeAdapter) Capabilities() channel.Capabilities {
 
 func (f *fakeAdapter) Health() channel.Health {
 	return channel.Health{State: "connected"}
+}
+
+func (f *fakeAdapter) Probe(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.probeErr
 }
 
 func (f *fakeAdapter) sendsCopy() []channel.Outbound {
@@ -632,6 +652,41 @@ func TestRunLifecycleAndFatalChannel(t *testing.T) {
 			t.Fatalf("Run err = %v", err)
 		}
 	})
+}
+
+func TestProbes(t *testing.T) {
+	env := newTestEnv(t, func(u string) string {
+		return strings.Replace(baseConfigYAML(u), `owners: ["owner-1"]`, "owners: []", 1)
+	})
+	defer env.app.Close()
+	ctx := context.Background()
+
+	n, err := env.app.ProbeLLM(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("ProbeLLM = %d, %v", n, err)
+	}
+	env.llm.setStatus(http.StatusBadRequest)
+	if _, err := env.app.ProbeLLM(ctx); err == nil {
+		t.Fatal("ProbeLLM should fail on upstream HTTP error")
+	}
+	env.llm.setStatus(0)
+
+	probes := env.app.ProbeChannels(ctx)
+	if len(probes) != 1 || probes[0].ID != "qq-main" || probes[0].Skipped || probes[0].Err != nil {
+		t.Fatalf("probes = %+v", probes)
+	}
+	env.adapter.mu.Lock()
+	env.adapter.probeErr = errors.New("bad creds")
+	env.adapter.mu.Unlock()
+	probes = env.app.ProbeChannels(ctx)
+	if len(probes) != 1 || probes[0].Err == nil || !strings.Contains(probes[0].Err.Error(), "bad creds") {
+		t.Fatalf("probes with error = %+v", probes)
+	}
+
+	warnings := env.app.Warnings()
+	if len(warnings) == 0 || !strings.Contains(warnings[0], "owners is empty") {
+		t.Fatalf("warnings = %v", warnings)
+	}
 }
 
 func TestConfigErrorsAndWarnings(t *testing.T) {

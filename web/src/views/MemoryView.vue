@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { NButton, NInput, NSelect, NSpin, NTag, useMessage } from 'naive-ui'
 import { ApiError, apiFetch } from '../api'
-import type { MemoryChunkView, MemoryPeerStat, MemoryStatsResponse } from '../types'
+import type { MemoryChunkView, MemoryConsolidateResponse, MemoryPeerStat, MemoryStatsResponse } from '../types'
 import { errorText, scopeLabel } from '../utils/config'
 import { formatTime } from '../utils/format'
 
@@ -25,6 +25,7 @@ const searched = ref(false)
 const searching = ref(false)
 const searchError = ref('')
 const acting = ref('')
+const consolidating = ref(false)
 
 function peerKey(p: MemoryPeerStat): string {
   return `${p.channel_id}|${p.scope}|${p.peer_id}`
@@ -78,6 +79,26 @@ function resetSearch() {
   searchError.value = ''
 }
 
+async function consolidate() {
+  if (consolidating.value || !stats.value?.enabled) return
+  consolidating.value = true
+  statsError.value = ''
+  try {
+    const res = await apiFetch<MemoryConsolidateResponse>('/api/v1/memory/consolidate', {
+      method: 'POST',
+      body: JSON.stringify({ day: '' }),
+    })
+    message.success(`已巩固 ${res.day}：${res.peers} 个对端，${res.diaries} 篇日记，${res.edges} 条关系`)
+    await loadStats()
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return
+    statsError.value = errorText(e)
+    message.error(statsError.value)
+  } finally {
+    consolidating.value = false
+  }
+}
+
 async function actPeer(p: MemoryPeerStat, mode: 'break' | 'archive' | 'delete') {
   if (acting.value) return
   const confirmMsg =
@@ -85,7 +106,7 @@ async function actPeer(p: MemoryPeerStat, mode: 'break' | 'archive' | 'delete') 
       ? `将断链 ${p.peer_id} 的记忆：断链后不再被提起，数据仍保留、可恢复。确定继续？`
       : mode === 'archive'
         ? `将归档 ${p.peer_id} 的记忆：归档后不再参与召回，但数据仍保留。确定继续？`
-        : `将彻底删除 ${p.peer_id} 的 ${p.chunks} 条切片及相关笔记，此操作不可恢复。确定继续？`
+        : `将彻底删除 ${p.peer_id} 的 ${p.chunks} 条切片及相关笔记、日记与关系，此操作不可恢复。确定继续？`
   if (!window.confirm(confirmMsg)) return
   acting.value = `${peerKey(p)}:${mode}`
   statsError.value = ''
@@ -137,6 +158,8 @@ async function actPeer(p: MemoryPeerStat, mode: 'break' | 'archive' | 'delete') 
           <div class="stat-sub">
             活跃 {{ stats.active }} · 归档 {{ stats.archived }}
             <template v-if="stats.facts"> · 笔记 {{ stats.facts }}（活跃 {{ stats.facts_active }}）</template>
+            <template v-if="stats.diaries"> · 日记 {{ stats.diaries }}（活跃 {{ stats.diaries_active }}）</template>
+            <template v-if="stats.edges"> · 关系 {{ stats.edges }}（活跃 {{ stats.edges_active }}）</template>
           </div>
         </div>
         <div class="card">
@@ -159,6 +182,16 @@ async function actPeer(p: MemoryPeerStat, mode: 'break' | 'archive' | 'delete') 
         <div class="card-title flex-head">
           <span>记忆分布（按对端）</span>
           <span class="toolbar-spacer" />
+          <n-button
+            size="tiny"
+            type="primary"
+            ghost
+            :loading="consolidating"
+            :disabled="!stats.enabled || !!acting"
+            @click="consolidate"
+          >
+            巩固昨日记忆
+          </n-button>
           <n-button size="tiny" quaternary :loading="statsLoading" @click="loadStats">刷新统计</n-button>
         </div>
         <div v-if="!stats.peers?.length" class="muted">暂无记忆数据。</div>

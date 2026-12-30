@@ -256,19 +256,25 @@ func FormatResult(r Result) string {
 		return "无法确定当前会话归属，不能召回记忆。"
 	case r.NoTerms:
 		return "查询词太短或没有可用的关键词，请换用更具体的关键词再试。"
-	case len(r.Hits) == 0 && len(r.Facts) == 0:
+	case len(r.Hits) == 0 && len(r.Facts) == 0 && len(r.Diaries) == 0 && len(r.Edges) == 0:
 		if r.Degraded {
 			return "没有找到相关的记忆片段（语义检索暂不可用，本次仅按关键词匹配）。"
 		}
 		return "没有找到相关的记忆片段。不要编造之前说过的话。"
 	}
-	header := "以下是从过往对话中召回的片段与笔记（按相关度排序）："
+	header := "以下是从过往对话中召回的片段、笔记、日记与关系（按相关度排序）："
 	if r.Degraded {
-		header = "以下是按关键词召回到的记忆片段与笔记（语义检索暂不可用）："
+		header = "以下是按关键词召回到的记忆片段、笔记、日记与关系（语义检索暂不可用）："
 	}
-	blocks := make([]string, 0, len(r.Facts)+len(r.Hits))
+	blocks := make([]string, 0, len(r.Facts)+len(r.Diaries)+len(r.Edges)+len(r.Hits))
 	for _, f := range r.Facts {
 		blocks = append(blocks, formatFact(f))
+	}
+	for _, d := range r.Diaries {
+		blocks = append(blocks, formatDiary(d))
+	}
+	for _, e := range r.Edges {
+		blocks = append(blocks, formatEdge(e))
 	}
 	for _, h := range r.Hits {
 		blocks = append(blocks, formatHit(h))
@@ -303,6 +309,30 @@ func formatFact(f Fact) string {
 	}
 	text := clipRunes(strings.TrimSpace(f.Statement), MaxFragmentRunes)
 	return "[" + when + "]（笔记）\n" + text
+}
+
+func formatDiary(d Diary) string {
+	when := strings.TrimSpace(d.Day)
+	if when == "" && !d.UpdatedAt.IsZero() {
+		when = d.UpdatedAt.Local().Format("2006-01-02")
+	}
+	if when == "" {
+		when = "时间未知"
+	}
+	text := clipRunes(strings.TrimSpace(d.Content), MaxFragmentRunes)
+	return "[" + when + "]（日记）\n" + text
+}
+
+func formatEdge(e Edge) string {
+	when := "时间未知"
+	if !e.UpdatedAt.IsZero() {
+		when = e.UpdatedAt.Local().Format("2006-01-02")
+	}
+	return "[" + when + "]（关系）\n" + edgeText(e)
+}
+
+func edgeText(e Edge) string {
+	return strings.TrimSpace(e.Src) + " —" + strings.TrimSpace(e.Rel) + "→ " + strings.TrimSpace(e.Dst)
 }
 
 // FormatFacts renders fact search results for the memory_search tool.
@@ -381,10 +411,10 @@ func sourceLabel(sources []string) string {
 // PromptBlock renders recalled snippets as a <memory> block for the system
 // prompt. It returns "" when there is nothing to inject.
 func PromptBlock(r Result) string {
-	if r.Disabled || r.NoPeer || (len(r.Hits) == 0 && len(r.Facts) == 0) {
+	if r.Disabled || r.NoPeer || (len(r.Hits) == 0 && len(r.Facts) == 0 && len(r.Diaries) == 0 && len(r.Edges) == 0) {
 		return ""
 	}
-	lines := make([]string, 0, len(r.Facts)+len(r.Hits))
+	lines := make([]string, 0, len(r.Facts)+len(r.Diaries)+len(r.Edges)+len(r.Hits))
 	used := 0
 	addLine := func(when, label, raw string) bool {
 		text := strings.TrimSpace(raw)
@@ -416,6 +446,31 @@ func PromptBlock(r Result) string {
 		}
 	}
 	if used < MaxPromptRunes {
+		for _, d := range r.Diaries {
+			when := strings.TrimSpace(d.Day)
+			if when == "" && !d.UpdatedAt.IsZero() {
+				when = d.UpdatedAt.Local().Format("2006-01-02")
+			}
+			if when == "" {
+				when = "时间未知"
+			}
+			if !addLine(when, "（日记）", d.Content) {
+				break
+			}
+		}
+	}
+	if used < MaxPromptRunes {
+		for _, e := range r.Edges {
+			when := "时间未知"
+			if !e.UpdatedAt.IsZero() {
+				when = e.UpdatedAt.Local().Format("2006-01-02")
+			}
+			if !addLine(when, "（关系）", edgeText(e)) {
+				break
+			}
+		}
+	}
+	if used < MaxPromptRunes {
 		for _, h := range r.Hits {
 			when := "时间未知"
 			if !h.CreatedAt.IsZero() {
@@ -431,7 +486,7 @@ func PromptBlock(r Result) string {
 	}
 	var b strings.Builder
 	b.WriteString("<memory>\n")
-	b.WriteString("以下是从过往对话中召回的片段与笔记（带时间，仅供参考；不确定时不要当作事实）：\n")
+	b.WriteString("以下是从过往对话中召回的片段、笔记、日记与关系（带时间，仅供参考；不确定时不要当作事实）：\n")
 	for _, l := range lines {
 		b.WriteString(l)
 		b.WriteByte('\n')

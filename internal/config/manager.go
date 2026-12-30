@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"gopkg.in/yaml.v3"
+
+	"peanuts/internal/cron"
 )
 
 var (
@@ -52,6 +54,8 @@ var dynamicExact = map[string]bool{
 	"rules.quiet_window.max_fragments":  true,
 	"rules.sticker_level":               true,
 	"memory.enabled":                    true,
+	"memory.consolidate.enabled":        true,
+	"memory.consolidate.schedule":       true,
 	"media.enabled":                     true,
 }
 
@@ -609,6 +613,13 @@ func validate(c *Config) (warnings []string, err error) {
 	}
 	if c.Memory.Retrieval.RRFK < 1 {
 		return nil, fmt.Errorf("config: memory.retrieval.rrf_k must be >= 1")
+	}
+	if sched := strings.TrimSpace(c.Memory.Consolidate.Schedule); sched == "" {
+		if c.Memory.Consolidate.Enabled {
+			return nil, fmt.Errorf("config: memory.consolidate.schedule is required when consolidate is enabled")
+		}
+	} else if _, err := cron.Parse(sched); err != nil {
+		return nil, fmt.Errorf("config: memory.consolidate.schedule: %w", err)
 	}
 
 	if c.Tools.SendFile.MaxFiles < 1 {

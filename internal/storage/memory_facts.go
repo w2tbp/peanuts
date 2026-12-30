@@ -164,12 +164,18 @@ func (db *DB) ForgetPeer(ctx context.Context, channelID string, scope channel.Sc
 	case memory.ForgetBreak:
 		if out.Chunks, err = run(`UPDATE mem_chunks SET status = 'forgotten', updated_at = ? WHERE `+where, updateArgs()...); err == nil {
 			if out.Facts, err = run(`UPDATE mem_facts SET status = 'forgotten', updated_at = ? WHERE `+where, updateArgs()...); err == nil {
-				out.Edges, err = run(`DELETE FROM mem_edges WHERE `+where, args...)
+				if out.Diaries, err = run(`UPDATE mem_diary SET status = 'forgotten', updated_at = ? WHERE `+where, updateArgs()...); err == nil {
+					out.Edges, err = run(`DELETE FROM mem_edges WHERE `+where, args...)
+				}
 			}
 		}
 	case memory.ForgetArchive:
 		if out.Chunks, err = run(`UPDATE mem_chunks SET status = 'archived', updated_at = ? WHERE `+where, updateArgs()...); err == nil {
-			out.Facts, err = run(`UPDATE mem_facts SET status = 'archived', updated_at = ? WHERE `+where, updateArgs()...)
+			if out.Facts, err = run(`UPDATE mem_facts SET status = 'archived', updated_at = ? WHERE `+where, updateArgs()...); err == nil {
+				if out.Diaries, err = run(`UPDATE mem_diary SET status = 'archived', updated_at = ? WHERE `+where, updateArgs()...); err == nil {
+					out.Edges, err = run(`UPDATE mem_edges SET status = 'archived', updated_at = ? WHERE `+where, updateArgs()...)
+				}
+			}
 		}
 	case memory.ForgetDelete:
 		if err = preserveChunkCursorTx(ctx, tx, where, args); err == nil {

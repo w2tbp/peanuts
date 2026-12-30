@@ -26,6 +26,7 @@ type fakeAdmin struct {
 	personaPathW string
 	memoryQuery  server.MemorySearchQuery
 	peerDelete   [4]string
+	consolidate  string
 	tools        []server.ToolView
 	uploadReq    server.StickerUpload
 	tagsUpdate   server.StickerTagsUpdate
@@ -137,6 +138,14 @@ func (f *fakeAdmin) DeleteMemoryPeer(_ context.Context, peerID, mode, channelID,
 	return 2, nil
 }
 
+func (f *fakeAdmin) ConsolidateMemory(_ context.Context, day string) (server.MemoryConsolidateView, error) {
+	f.consolidate = day
+	if day == "" {
+		day = "2026-06-01"
+	}
+	return server.MemoryConsolidateView{Day: day, Peers: 2, Diaries: 1, Edges: 3}, nil
+}
+
 func (f *fakeAdmin) Tools() []server.ToolView { return f.tools }
 
 func (f *fakeAdmin) Stickers(context.Context) (server.StickerView, error) {
@@ -237,6 +246,7 @@ func TestAdminRoutesRequireAuthAndReturn501WhenUnavailable(t *testing.T) {
 		{http.MethodDelete, "/api/v1/persona/file?path=lessons/x.md"},
 		{http.MethodGet, "/api/v1/memory/search?q=x"},
 		{http.MethodGet, "/api/v1/memory/stats"},
+		{http.MethodPost, "/api/v1/memory/consolidate"},
 		{http.MethodDelete, "/api/v1/memory/peer/u1"},
 		{http.MethodGet, "/api/v1/tools"},
 		{http.MethodGet, "/api/v1/stickers"},
@@ -468,6 +478,18 @@ func TestAdminSessionsPersonaMemoryTools(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"facts":3`) || !strings.Contains(rec.Body.String(), `"facts_active":2`) {
 		t.Errorf("memory stats missing fact counts: %s", rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/memory/consolidate", testToken, map[string]string{"day": "2026-06-02"})
+	if rec.Code != http.StatusOK || admin.consolidate != "2026-06-02" || !strings.Contains(rec.Body.String(), `"diaries":1`) || !strings.Contains(rec.Body.String(), `"edges":3`) {
+		t.Errorf("memory consolidate = %d %s day=%q", rec.Code, rec.Body.String(), admin.consolidate)
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/memory/consolidate", testToken, map[string]string{})
+	if rec.Code != http.StatusOK || admin.consolidate != "" {
+		t.Errorf("memory consolidate default day = %d day=%q", rec.Code, admin.consolidate)
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/memory/consolidate", testToken, map[string]string{"day": "2026/06/02"})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("memory consolidate bad day = %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doJSON(t, h, http.MethodDelete, "/api/v1/memory/peer/u1?scope=group&channel=qq-main", testToken, nil)
 	if rec.Code != http.StatusOK || admin.peerDelete != [4]string{"u1", "archive", "qq-main", "group"} {

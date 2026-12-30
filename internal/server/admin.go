@@ -285,10 +285,22 @@ type MemoryStatsView struct {
 	PendingVectors int64              `json:"pending_vectors"`
 	Facts          int64              `json:"facts"`
 	FactsActive    int64              `json:"facts_active"`
+	Diaries        int64              `json:"diaries"`
+	DiariesActive  int64              `json:"diaries_active"`
+	Edges          int64              `json:"edges"`
+	EdgesActive    int64              `json:"edges_active"`
 	LatestAt       *time.Time         `json:"latest_at,omitempty"`
 	Embedder       MemoryEmbedderView `json:"embedder"`
 	Retrieval      map[string]int     `json:"retrieval"`
 	Peers          []MemoryPeerStat   `json:"peers"`
+}
+
+// MemoryConsolidateView is returned by POST /memory/consolidate.
+type MemoryConsolidateView struct {
+	Day     string `json:"day"`
+	Peers   int    `json:"peers"`
+	Diaries int    `json:"diaries"`
+	Edges   int    `json:"edges"`
 }
 
 // MemoryAdmin searches, inspects and prunes memory chunks.
@@ -296,6 +308,7 @@ type MemoryAdmin interface {
 	MemorySearch(ctx context.Context, q MemorySearchQuery) ([]MemoryChunkView, error)
 	MemoryStats(ctx context.Context) (MemoryStatsView, error)
 	DeleteMemoryPeer(ctx context.Context, peerID, mode, channelID, scope string) (int64, error)
+	ConsolidateMemory(ctx context.Context, day string) (MemoryConsolidateView, error)
 }
 
 // ToolView describes one registered tool.
@@ -795,6 +808,38 @@ func (s *Server) handleMemoryStats(w http.ResponseWriter, r *http.Request) {
 		stats.Retrieval = map[string]int{}
 	}
 	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleMemoryConsolidate(w http.ResponseWriter, r *http.Request) {
+	if s.opts.MemoryAdmin == nil {
+		s.adminUnavailable(w)
+		return
+	}
+	var req struct {
+		Day string `json:"day"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid JSON body"})
+			return
+		}
+	}
+	day := strings.TrimSpace(req.Day)
+	if day == "" {
+		day = strings.TrimSpace(r.URL.Query().Get("day"))
+	}
+	if day != "" {
+		if parsed, err := time.Parse("2006-01-02", day); err != nil || parsed.Format("2006-01-02") != day {
+			writeJSON(w, http.StatusBadRequest, errorBody{Error: "day must be YYYY-MM-DD"})
+			return
+		}
+	}
+	res, err := s.opts.MemoryAdmin.ConsolidateMemory(r.Context(), day)
+	if err != nil {
+		s.writeAdminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleMemoryPeerDelete(w http.ResponseWriter, r *http.Request) {

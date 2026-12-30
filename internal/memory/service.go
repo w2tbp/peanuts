@@ -27,6 +27,7 @@ type Options struct {
 	Sessions SessionStore
 	Facts    FactStore
 	Forget   ForgetStore
+	Layers   LayerStore
 	Embedder Embedder
 	TopK     int
 	RRFK     int
@@ -44,6 +45,7 @@ type Service struct {
 	sessions SessionStore
 	facts    FactStore
 	forget   ForgetStore
+	layers   LayerStore
 	embedder Embedder
 	topK     int
 	rrfK     int
@@ -53,8 +55,9 @@ type Service struct {
 	now      func() time.Time
 	jobs     chan string
 
-	backfillMu sync.Mutex
-	vecDown    atomic.Bool
+	backfillMu    sync.Mutex
+	consolidateMu sync.Mutex
+	vecDown       atomic.Bool
 }
 
 func NewService(opts Options) *Service {
@@ -81,6 +84,7 @@ func NewService(opts Options) *Service {
 		sessions: opts.Sessions,
 		facts:    opts.Facts,
 		forget:   opts.Forget,
+		layers:   opts.Layers,
 		embedder: opts.Embedder,
 		topK:     opts.TopK,
 		rrfK:     opts.RRFK,
@@ -208,6 +212,30 @@ func (s *Service) Recall(ctx context.Context, q Query) (Result, error) {
 			s.log.Warn("memory fact search failed", "err", ferr)
 		} else {
 			res.Facts = facts
+		}
+	}
+	if s.layers != nil {
+		diaries, derr := s.layers.SearchDiaries(ctx, DiaryQuery{
+			ChannelID: q.ChannelID, Scope: q.Scope, PeerID: q.PeerID, Terms: terms, Limit: topK,
+		})
+		if derr != nil {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			s.log.Warn("memory diary search failed", "err", derr)
+		} else {
+			res.Diaries = diaries
+		}
+		edges, eerr := s.layers.SearchEdges(ctx, EdgeQuery{
+			ChannelID: q.ChannelID, Scope: q.Scope, PeerID: q.PeerID, Terms: terms, Limit: topK,
+		})
+		if eerr != nil {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			s.log.Warn("memory graph search failed", "err", eerr)
+		} else {
+			res.Edges = edges
 		}
 	}
 

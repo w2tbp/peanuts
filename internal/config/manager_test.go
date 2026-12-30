@@ -249,6 +249,8 @@ func TestValidationErrors(t *testing.T) {
 		{"dup channel", baseYAML + "  - id: qq-main\n    kind: qqofficial\n    enabled: false\n", "duplicated"},
 		{"bad quiet window", baseYAML + "\nrules:\n  quiet_window:\n    idle_ms: 1000\n    max_wait_ms: 0\n", "max_wait_ms"},
 		{"bad embedder", baseYAML + "\nmemory:\n  embedder:\n    type: openai-compatible\n", "embedder"},
+		{"bad consolidate schedule", baseYAML + "\nmemory:\n  consolidate:\n    schedule: \"bogus\"\n", "memory.consolidate.schedule"},
+		{"missing consolidate schedule", baseYAML + "\nmemory:\n  consolidate:\n    enabled: true\n    schedule: \"\"\n", "memory.consolidate.schedule"},
 		{"bad compression", baseYAML + "\nagent:\n  context:\n    compress_at_ratio: 1.5\n", "compress_at_ratio"},
 		{"zero ask timeout", baseYAML + "\ntools:\n  ask_question:\n    timeout: 0s\n", "ask_question.timeout"},
 		{"zero approval ttl", baseYAML + "\ntools:\n  approval:\n    ttl: 0s\n", "approval.ttl"},

@@ -236,10 +236,21 @@ export interface MemoryStatsResponse {
   pending_vectors: number
   facts: number
   facts_active: number
+  diaries: number
+  diaries_active: number
+  edges: number
+  edges_active: number
   latest_at?: string
   embedder: MemoryEmbedderView
   retrieval: Record<string, number>
   peers: MemoryPeerStat[]
+}
+
+export interface MemoryConsolidateResponse {
+  day: string
+  peers: number
+  diaries: number
+  edges: number
 }
 
 export interface ToolView {

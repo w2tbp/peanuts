@@ -650,3 +650,111 @@ func TestAdminMemoryForgetModesWithFacts(t *testing.T) {
 		t.Errorf("invalid mode message = %q", ae.Message)
 	}
 }
+
+func TestAdminMemoryConsolidateAndDiaryEdgeRecall(t *testing.T) {
+	env := newTestEnv(t, nil)
+	defer env.app.Close()
+	a := env.app
+	ctx := t.Context()
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	yStart := today.AddDate(0, 0, -1)
+	yDay := yStart.Format("2006-01-02")
+	at := yStart.Add(10 * time.Hour)
+
+	if _, err := a.db.InsertChunk(ctx, memory.Chunk{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "u1", SessionID: "s1",
+		SeqStart: 1, SeqEnd: 2, Text: "聊到周末想买草莓蛋糕",
+		Status: memory.StatusActive, CreatedAt: at,
+	}); err != nil {
+		t.Fatalf("InsertChunk: %v", err)
+	}
+	if _, err := a.db.InsertFact(ctx, memory.Fact{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "u1",
+		Statement: "用户喜欢草莓蛋糕", Subject: "用户", Predicate: "喜欢", Object: "草莓蛋糕",
+		Importance: 0.8, Status: memory.StatusActive, CreatedAt: at, UpdatedAt: at,
+	}); err != nil {
+		t.Fatalf("InsertFact u1: %v", err)
+	}
+	if _, err := a.db.InsertFact(ctx, memory.Fact{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "u2",
+		Statement: "u2 也喜欢草莓", Subject: "u2", Predicate: "喜欢", Object: "草莓",
+		Importance: 0.5, Status: memory.StatusActive, CreatedAt: at, UpdatedAt: at,
+	}); err != nil {
+		t.Fatalf("InsertFact u2: %v", err)
+	}
+
+	res, err := a.ConsolidateMemory(ctx, "")
+	if err != nil {
+		t.Fatalf("ConsolidateMemory: %v", err)
+	}
+	if res.Day != yDay || res.Peers != 2 || res.Diaries != 2 || res.Edges != 2 {
+		t.Fatalf("consolidate = %+v, want day %s peers 2 diaries 2 edges 2", res, yDay)
+	}
+	res2, err := a.ConsolidateMemory(ctx, yDay)
+	if err != nil || res2 != res {
+		t.Fatalf("replay = %+v, %v; want %+v", res2, err, res)
+	}
+	stats, err := a.MemoryStats(ctx)
+	if err != nil {
+		t.Fatalf("MemoryStats: %v", err)
+	}
+	if stats.Diaries != 2 || stats.DiariesActive != 2 || stats.Edges != 2 || stats.EdgesActive != 2 {
+		t.Errorf("stats = diaries %d/%d edges %d/%d", stats.Diaries, stats.DiariesActive, stats.Edges, stats.EdgesActive)
+	}
+
+	recalled, err := a.memoryMgr.Recall(ctx, memory.Query{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "u1", Text: "草莓",
+	})
+	if err != nil {
+		t.Fatalf("Recall: %v", err)
+	}
+	if len(recalled.Diaries) != 1 || len(recalled.Edges) != 1 || recalled.Diaries[0].PeerID != "u1" || recalled.Edges[0].PeerID != "u1" {
+		t.Fatalf("recalled layers = diaries %+v edges %+v", recalled.Diaries, recalled.Edges)
+	}
+	out := memory.FormatResult(recalled)
+	for _, want := range []string{"（日记）", "（关系）", "用户 —喜欢→ 草莓蛋糕"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("FormatResult missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "u2 也喜欢草莓") {
+		t.Errorf("u2 diary leaked into u1 recall:\n%s", out)
+	}
+
+	_, err = a.ConsolidateMemory(ctx, "2026/06/01")
+	ae := requireAdminError(t, err, http.StatusBadRequest, "", "")
+	if ae.Message != "day must be YYYY-MM-DD" {
+		t.Errorf("invalid day message = %q", ae.Message)
+	}
+
+	// break forgets the diary and removes edges together with chunks/facts.
+	n, err := a.DeleteMemoryPeer(ctx, "u1", "break", "qq-main", "c2c")
+	if err != nil || n != 3 {
+		t.Fatalf("break u1 = %d, %v; want 3", n, err)
+	}
+	stats, _ = a.MemoryStats(ctx)
+	if stats.Diaries != 2 || stats.DiariesActive != 1 || stats.Edges != 1 || stats.EdgesActive != 1 {
+		t.Errorf("stats after break = diaries %d/%d edges %d/%d", stats.Diaries, stats.DiariesActive, stats.Edges, stats.EdgesActive)
+	}
+	recalled, err = a.memoryMgr.Recall(ctx, memory.Query{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "u1", Text: "草莓",
+	})
+	if err != nil {
+		t.Fatalf("Recall after break: %v", err)
+	}
+	if len(recalled.Diaries) != 0 || len(recalled.Edges) != 0 {
+		t.Errorf("broken peer still recalls layers: %+v / %+v", recalled.Diaries, recalled.Edges)
+	}
+
+	if err := a.cfgMgr.ApplyDynamic(map[string]json.RawMessage{
+		"memory.enabled": json.RawMessage(`false`),
+	}, nil); err != nil {
+		t.Fatalf("disable memory: %v", err)
+	}
+	_, err = a.ConsolidateMemory(ctx, "")
+	ae = requireAdminError(t, err, http.StatusBadRequest, "", "")
+	if ae.Message != "memory is disabled" {
+		t.Errorf("disabled message = %q", ae.Message)
+	}
+}

@@ -269,6 +269,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Sessions: db,
 		Facts:    db,
 		Forget:   db,
+		Layers:   db,
 		Embedder: embedder,
 		TopK:     cfg.Memory.Retrieval.TopK,
 		RRFK:     cfg.Memory.Retrieval.RRFK,
@@ -748,10 +749,17 @@ func (a *App) Run(ctx context.Context) error {
 		a.mediaMgr.CleanupLoop(runCtx, time.Hour)
 	}()
 	if a.memoryMgr != nil {
-		a.wg.Add(1)
+		a.wg.Add(2)
 		go func() {
 			defer a.wg.Done()
 			a.memoryMgr.Run(runCtx, 10*time.Minute)
+		}()
+		go func() {
+			defer a.wg.Done()
+			a.memoryMgr.RunConsolidation(runCtx, time.Minute, func() (bool, string) {
+				mc := a.cfgMgr.Current().Config().Memory.Consolidate
+				return mc.Enabled, mc.Schedule
+			})
 		}()
 	}
 

@@ -110,6 +110,8 @@ func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
 		"channels.0.streaming",
 		"channels.0.text_chunk_limit",
 		"memory.enabled",
+		"memory.consolidate.enabled",
+		"memory.consolidate.schedule",
 		"media.enabled",
 	}
 	has := make(map[string]bool, len(keys))
@@ -138,5 +140,48 @@ func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
 	srcs["llm.default_model"] = "mutated"
 	if snap.Source("llm.default_model") != "file" {
 		t.Error("Sources must return a copy")
+	}
+}
+
+func TestDynamicConsolidateSettings(t *testing.T) {
+	m, err := Load([]byte(baseYAML), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := m.CheckDynamic(map[string]json.RawMessage{
+		"memory.consolidate.schedule": json.RawMessage(`"bad"`),
+	}, nil); err == nil {
+		t.Fatal("invalid consolidate schedule should be rejected")
+	}
+
+	set := map[string]json.RawMessage{
+		"memory.consolidate.enabled":  json.RawMessage(`false`),
+		"memory.consolidate.schedule": json.RawMessage(`""`),
+	}
+	if err := m.ApplyDynamic(set, nil); err != nil {
+		t.Fatalf("ApplyDynamic disable: %v", err)
+	}
+	mc := m.Current().Config().Memory.Consolidate
+	if mc.Enabled || mc.Schedule != "" {
+		t.Fatalf("after disable: %+v", mc)
+	}
+
+	if err := m.ApplyDynamic(map[string]json.RawMessage{
+		"memory.consolidate.enabled":  json.RawMessage(`true`),
+		"memory.consolidate.schedule": json.RawMessage(`"15 3 * * *"`),
+	}, nil); err != nil {
+		t.Fatalf("ApplyDynamic enable: %v", err)
+	}
+	mc = m.Current().Config().Memory.Consolidate
+	if !mc.Enabled || mc.Schedule != "15 3 * * *" {
+		t.Fatalf("after enable: %+v", mc)
+	}
+
+	if err := m.ApplyDynamic(nil, []string{"memory.consolidate.enabled", "memory.consolidate.schedule"}); err != nil {
+		t.Fatalf("ApplyDynamic unset: %v", err)
+	}
+	mc = m.Current().Config().Memory.Consolidate
+	if !mc.Enabled || mc.Schedule != "0 4 * * *" {
+		t.Fatalf("after unset: %+v", mc)
 	}
 }

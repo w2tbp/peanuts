@@ -811,6 +811,10 @@ func (a *App) MemoryStats(ctx context.Context) (server.MemoryStatsView, error) {
 		PendingVectors: st.PendingVectors,
 		Facts:          st.Facts,
 		FactsActive:    st.FactsActive,
+		Diaries:        st.Diaries,
+		DiariesActive:  st.DiariesActive,
+		Edges:          st.Edges,
+		EdgesActive:    st.EdgesActive,
 		Embedder:       server.MemoryEmbedderView{Type: ec.Type, Model: ec.Model, Dims: ec.Dims},
 		Retrieval: map[string]int{
 			"top_k": cfg.Memory.Retrieval.TopK,
@@ -869,6 +873,30 @@ func (a *App) DeleteMemoryPeer(ctx context.Context, peerID, mode, channelID, sco
 		return 0, err
 	}
 	return res.Total(), nil
+}
+
+// ConsolidateMemory implements server.MemoryAdmin. An empty day consolidates
+// yesterday in the service's local time.
+func (a *App) ConsolidateMemory(ctx context.Context, day string) (server.MemoryConsolidateView, error) {
+	if a.memoryMgr == nil {
+		return server.MemoryConsolidateView{}, memory.ErrUnavailable
+	}
+	res, err := a.memoryMgr.Consolidate(ctx, strings.TrimSpace(day))
+	if err != nil {
+		if errors.Is(err, memory.ErrInvalid) {
+			return server.MemoryConsolidateView{}, server.NewBadRequest("day must be YYYY-MM-DD")
+		}
+		if errors.Is(err, memory.ErrDisabled) {
+			return server.MemoryConsolidateView{}, server.NewBadRequest("memory is disabled")
+		}
+		return server.MemoryConsolidateView{}, err
+	}
+	return server.MemoryConsolidateView{
+		Day:     res.Day,
+		Peers:   res.Peers,
+		Diaries: res.Diaries,
+		Edges:   res.Edges,
+	}, nil
 }
 
 // ForgetPeer implements command.Forgetter.

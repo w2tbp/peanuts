@@ -38,6 +38,14 @@ const (
 	MaxReturnRunes   = 3000
 	MaxPromptRunes   = 2000
 
+	MaxDiaryRunes        = 600
+	MaxDiaryExcerptRunes = 120
+	MaxDiaryFacts        = 8
+	MaxDiaryChunks       = 4
+	MaxEdgesPerPeer      = 100
+	DefaultDiaryDecay    = 0.95
+	MinDiaryDecay        = 0.05
+
 	SourceKeyword = "keyword"
 	SourceVector  = "vector"
 
@@ -207,11 +215,93 @@ type Hit struct {
 type Result struct {
 	Hits     []Hit
 	Facts    []Fact
+	Diaries  []Diary
+	Edges    []Edge
 	Mode     string
 	Degraded bool
 	Disabled bool
 	NoTerms  bool
 	NoPeer   bool
+}
+
+// Diary is a per-day consolidated summary for one peer.
+type Diary struct {
+	ID        int64
+	ChannelID string
+	Scope     channel.Scope
+	PeerID    string
+	Day       string
+	Content   string
+	Mood      string
+	Decay     float64
+	Status    string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// DiaryQuery is a keyword search bound to one peer; attribution is mandatory
+// and all terms must match (AND semantics) the diary content.
+type DiaryQuery struct {
+	ChannelID string
+	Scope     channel.Scope
+	PeerID    string
+	Terms     []string
+	Limit     int
+}
+
+// Edge is one knowledge-graph relation extracted from a fact.
+type Edge struct {
+	ID           int64
+	ChannelID    string
+	Scope        channel.Scope
+	PeerID       string
+	Src          string
+	Rel          string
+	Dst          string
+	Weight       float64
+	SourceFactID int64
+	Status       string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// EdgeQuery is a keyword search bound to one peer; all terms must match
+// across src/rel/dst and only active edges are returned.
+type EdgeQuery struct {
+	ChannelID string
+	Scope     channel.Scope
+	PeerID    string
+	Terms     []string
+	Limit     int
+}
+
+// PeerRef identifies one peer's memory namespace.
+type PeerRef struct {
+	ChannelID string
+	Scope     channel.Scope
+	PeerID    string
+}
+
+// LayerStore is the persistence contract for diaries, graph edges and the
+// consolidation inputs. Implementations must enforce exact peer attribution
+// and never return archived/forgotten rows from search methods.
+type LayerStore interface {
+	ConsolidatePeers(ctx context.Context, from, to time.Time, limit int) ([]PeerRef, error)
+	ChunksBetween(ctx context.Context, peer PeerRef, from, to time.Time, limit int) ([]Chunk, error)
+	FactsTouchedBetween(ctx context.Context, peer PeerRef, from, to time.Time, limit int) ([]Fact, error)
+	ActiveFacts(ctx context.Context, peer PeerRef, limit int) ([]Fact, error)
+	UpsertDiary(ctx context.Context, d Diary) (int64, error)
+	SearchDiaries(ctx context.Context, q DiaryQuery) ([]Diary, error)
+	ReplaceEdges(ctx context.Context, peer PeerRef, edges []Edge) (int, error)
+	SearchEdges(ctx context.Context, q EdgeQuery) ([]Edge, error)
+}
+
+// ConsolidateResult summarizes one consolidation run for a single day.
+type ConsolidateResult struct {
+	Day     string
+	Peers   int
+	Diaries int
+	Edges   int
 }
 
 // Embedder turns text into vectors. Embedder.Model and Dims identify the

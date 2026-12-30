@@ -165,12 +165,12 @@ func TestForgetPeerThreeModes(t *testing.T) {
 		return n
 	}
 
-	// break: chunks/facts forgotten, edges removed, diary kept; other peer untouched.
+	// break: chunks/facts/diaries forgotten, edges removed; other peer untouched.
 	res, err := db.ForgetPeer(ctx, "qq-main", channel.ScopeC2C, "p1", memory.ForgetBreak)
 	if err != nil {
 		t.Fatalf("ForgetBreak: %v", err)
 	}
-	if res.Chunks != 1 || res.Facts != 1 || res.Diaries != 0 || res.Edges != 2 || res.Total() != 2 {
+	if res.Chunks != 1 || res.Facts != 1 || res.Diaries != 1 || res.Edges != 2 || res.Total() != 3 {
 		t.Fatalf("break result = %+v", res)
 	}
 	if n := count("mem_chunks", "peer_id = ? AND status = 'forgotten'", "p1"); n != 1 {
@@ -182,7 +182,7 @@ func TestForgetPeerThreeModes(t *testing.T) {
 	if n := count("mem_edges", "peer_id = ?", "p1"); n != 0 {
 		t.Errorf("p1 edges after break = %d", n)
 	}
-	if n := count("mem_diary", "peer_id = ?", "p1"); n != 1 {
+	if n := count("mem_diary", "peer_id = ? AND status = 'forgotten'", "p1"); n != 1 {
 		t.Errorf("p1 diary after break = %d", n)
 	}
 	if n := count("mem_chunks", "peer_id = ? AND status = 'active'", "p2"); n != 1 {
@@ -193,13 +193,18 @@ func TestForgetPeerThreeModes(t *testing.T) {
 	}); err != nil || len(hits) != 0 {
 		t.Errorf("break should hide facts: %+v, %v", hits, err)
 	}
+	if diaries, err := db.SearchDiaries(ctx, memory.DiaryQuery{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "p1", Terms: []string{"日记"}, Limit: 10,
+	}); err != nil || len(diaries) != 0 {
+		t.Errorf("break should hide diaries: %+v, %v", diaries, err)
+	}
 
-	// archive: status archived, diary and edges kept.
+	// archive: status archived, edges and diaries kept but hidden.
 	res, err = db.ForgetPeer(ctx, "qq-main", channel.ScopeC2C, "p2", memory.ForgetArchive)
 	if err != nil {
 		t.Fatalf("ForgetArchive: %v", err)
 	}
-	if res.Chunks != 1 || res.Facts != 1 || res.Diaries != 0 || res.Edges != 0 || res.Total() != 2 {
+	if res.Chunks != 1 || res.Facts != 1 || res.Diaries != 1 || res.Edges != 2 || res.Total() != 3 {
 		t.Fatalf("archive result = %+v", res)
 	}
 	if n := count("mem_chunks", "peer_id = ? AND status = 'archived'", "p2"); n != 1 {
@@ -208,11 +213,21 @@ func TestForgetPeerThreeModes(t *testing.T) {
 	if n := count("mem_facts", "peer_id = ? AND status = 'archived'", "p2"); n != 1 {
 		t.Errorf("archived facts = %d", n)
 	}
-	if n := count("mem_edges", "peer_id = ?", "p2"); n != 2 {
+	if n := count("mem_edges", "peer_id = ? AND status = 'archived'", "p2"); n != 2 {
 		t.Errorf("p2 edges after archive = %d", n)
 	}
-	if n := count("mem_diary", "peer_id = ?", "p2"); n != 1 {
+	if n := count("mem_diary", "peer_id = ? AND status = 'archived'", "p2"); n != 1 {
 		t.Errorf("p2 diary after archive = %d", n)
+	}
+	if edges, err := db.SearchEdges(ctx, memory.EdgeQuery{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "p2", Terms: []string{"草莓"}, Limit: 10,
+	}); err != nil || len(edges) != 0 {
+		t.Errorf("archive should hide edges: %+v, %v", edges, err)
+	}
+	if diaries, err := db.SearchDiaries(ctx, memory.DiaryQuery{
+		ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "p2", Terms: []string{"日记"}, Limit: 10,
+	}); err != nil || len(diaries) != 0 {
+		t.Errorf("archive should hide diaries: %+v, %v", diaries, err)
 	}
 
 	// delete: all rows for the peer removed.

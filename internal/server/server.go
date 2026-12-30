@@ -169,6 +169,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/persona/file", s.withAuth(s.handlePersonaDelete))
 	mux.HandleFunc("GET /api/v1/memory/search", s.withAuth(s.handleMemorySearch))
 	mux.HandleFunc("GET /api/v1/memory/stats", s.withAuth(s.handleMemoryStats))
+	mux.HandleFunc("POST /api/v1/memory/consolidate", s.withAuth(s.handleMemoryConsolidate))
 	mux.HandleFunc("DELETE /api/v1/memory/peer/{id}", s.withAuth(s.handleMemoryPeerDelete))
 	mux.HandleFunc("GET /api/v1/tools", s.withAuth(s.handleToolsList))
 	mux.HandleFunc("GET /api/v1/stickers", s.withAuth(s.handleStickersList))

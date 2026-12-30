@@ -423,6 +423,10 @@ type MemoryStats struct {
 	PendingVectors  int64
 	Facts           int64
 	FactsActive     int64
+	Diaries         int64
+	DiariesActive   int64
+	Edges           int64
+	EdgesActive     int64
 	LatestCreatedAt time.Time
 	Peers           []PeerMemoryStats
 }
@@ -453,6 +457,16 @@ func (db *DB) MemoryStats(ctx context.Context, model string, dims int) (MemorySt
 		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) FROM mem_facts`).
 		Scan(&out.Facts, &out.FactsActive); err != nil {
 		return MemoryStats{}, fmt.Errorf("storage: fact stats: %w", err)
+	}
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) FROM mem_diary`).
+		Scan(&out.Diaries, &out.DiariesActive); err != nil {
+		return MemoryStats{}, fmt.Errorf("storage: diary stats: %w", err)
+	}
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) FROM mem_edges`).
+		Scan(&out.Edges, &out.EdgesActive); err != nil {
+		return MemoryStats{}, fmt.Errorf("storage: edge stats: %w", err)
 	}
 	rows, err := db.sql.QueryContext(ctx,
 		`SELECT channel_id, scope, peer_id, COUNT(*),

@@ -18,6 +18,8 @@ const KEYS = [
   'agent.context.keep_recent',
   'agent.context.window_tokens',
   'memory.enabled',
+  'memory.consolidate.enabled',
+  'memory.consolidate.schedule',
   'media.enabled',
 ] as const
 
@@ -56,6 +58,8 @@ function draftFrom(v: ConfigView): Record<string, any> {
     'agent.context.keep_recent': asNumber(getPath(c, 'agent.context.keep_recent')),
     'agent.context.window_tokens': asNumber(getPath(c, 'agent.context.window_tokens')),
     'memory.enabled': asBool(getPath(c, 'memory.enabled')),
+    'memory.consolidate.enabled': asBool(getPath(c, 'memory.consolidate.enabled')),
+    'memory.consolidate.schedule': asString(getPath(c, 'memory.consolidate.schedule')),
     'media.enabled': asBool(getPath(c, 'media.enabled')),
   }
 }
@@ -69,7 +73,9 @@ function applyView(next: ConfigView) {
 
 function currentValue(key: SettingKey): unknown {
   const v = draft.value[key]
-  return key === 'agent.processing_timeout' ? String(v ?? '').trim() : v
+  return key === 'agent.processing_timeout' || key === 'memory.consolidate.schedule'
+    ? String(v ?? '').trim()
+    : v
 }
 
 const dirty = computed(() => KEYS.some((key) => !sameValue(currentValue(key), orig.value[key])))
@@ -395,6 +401,32 @@ async function resetKey(key: string) {
           @reset="resetKey('memory.enabled')"
         >
           <n-switch v-model:value="draft['memory.enabled']" :disabled="locked('memory.enabled')" />
+        </SettingField>
+        <SettingField
+          label="夜间记忆巩固"
+          hint="每天按计划把当日对话与笔记整理成日记和关系图谱，开启后立即补跑昨日。"
+          :source="source('memory.consolidate.enabled')"
+          :locked-by="lockedBy('memory.consolidate.enabled')"
+          :resettable="canReset('memory.consolidate.enabled')"
+          :resetting="resettingKey === 'memory.consolidate.enabled'"
+          @reset="resetKey('memory.consolidate.enabled')"
+        >
+          <n-switch v-model:value="draft['memory.consolidate.enabled']" :disabled="locked('memory.consolidate.enabled')" />
+        </SettingField>
+        <SettingField
+          label="巩固计划（cron）"
+          hint="5 段 cron 表达式（分 时 日 月 周），例如 0 4 * * * 表示每天凌晨 4 点；开启巩固时必填。"
+          :source="source('memory.consolidate.schedule')"
+          :locked-by="lockedBy('memory.consolidate.schedule')"
+          :resettable="canReset('memory.consolidate.schedule')"
+          :resetting="resettingKey === 'memory.consolidate.schedule'"
+          @reset="resetKey('memory.consolidate.schedule')"
+        >
+          <n-input
+            v-model:value="draft['memory.consolidate.schedule']"
+            placeholder="例如 0 4 * * *"
+            :disabled="locked('memory.consolidate.schedule')"
+          />
         </SettingField>
         <SettingField
           label="媒体解析"

@@ -29,6 +29,7 @@ import (
 	"peanuts/internal/memory"
 	"peanuts/internal/persona"
 	"peanuts/internal/pipeline"
+	"peanuts/internal/schedule"
 	"peanuts/internal/server"
 	"peanuts/internal/session"
 	"peanuts/internal/sticker"
@@ -80,6 +81,8 @@ type App struct {
 	sessions       *session.Manager
 	runtime        *agent.Runtime
 	commands       *command.Router
+	scheduler      *schedule.Scheduler
+	proactive      *schedule.Proactive
 	server         *server.Server
 	mw             sharedMiddlewares
 	missingWarn    string
@@ -114,6 +117,8 @@ var (
 	_ server.Binder        = (*App)(nil)
 	_ pipeline.HistorySink = (*App)(nil)
 	_ interaction.Sender   = (*App)(nil)
+	_ schedule.Speaker     = (*App)(nil)
+	_ command.GroupState   = (*App)(nil)
 )
 
 func New(ctx context.Context, opts Options) (*App, error) {
@@ -364,6 +369,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Presets:  presetCatalog{a: a},
 		Usage:    a.db,
 		Forget:   a,
+		Groups:   a,
 		Reply:    a.commandReply,
 		Health:   a.health,
 		OnNewSession: func(key session.Key) {
@@ -375,6 +381,23 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Logger: log,
 	})
 	command.RegisterBuiltins(a.commands)
+
+	a.proactive = schedule.NewProactive(schedule.ProactiveOptions{
+		Store:    a.db,
+		Speaker:  a,
+		Settings: a.proactiveSettings,
+		Logger:   log,
+	})
+	a.scheduler = schedule.NewScheduler(schedule.SchedulerOptions{
+		Store: a.db,
+		Runners: map[string]schedule.Runner{
+			schedule.KindProactive:   a.proactive.Run,
+			schedule.KindConsolidate: a.runConsolidateJob,
+			schedule.KindCleanup:     a.runCleanupJob,
+			schedule.KindDigest:      a.runDigestJob,
+		},
+		Logger: log,
+	})
 
 	if err := a.setupChannels(cfg); err != nil {
 		baseCancel()
@@ -399,6 +422,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		StickerAdmin: a,
 		MediaAdmin:   a,
 		UsageAdmin:   a,
+		JobAdmin:     a,
 		Static:       web.Dist(),
 		Logger:       log,
 		StartedAt:    a.startedAt,
@@ -457,18 +481,10 @@ func (a *App) setupChannels(cfg *config.Config) error {
 	trigger := pipeline.NewTrigger()
 	fragmentMerge := pipeline.NewFragmentMerge()
 	quiet := pipeline.NewQuietWindow(pipeline.QuietWindowOptions{
-		Config: func() pipeline.QuietWindowConfig {
-			qw := a.cfgMgr.Current().Config().Rules.QuietWindow
-			return pipeline.QuietWindowConfig{
-				IdleMS:       qw.IdleMS,
-				EmptyShellMS: qw.EmptyShellMS,
-				MaxWaitMS:    qw.MaxWaitMS,
-				MaxFragments: qw.MaxFragments,
-			}
-		},
-		Tail:    pipeline.NewChain(fragmentMerge, trigger),
-		Release: a.releaseTrigger,
-		Logger:  a.log,
+		ConfigForKey: a.quietConfigFor,
+		Tail:         pipeline.NewChain(fragmentMerge, trigger),
+		Release:      a.releaseTrigger,
+		Logger:       a.log,
 	})
 	history := pipeline.NewHistory(pipeline.HistoryOptions{
 		Limit: cfg.Agent.HistoryLimit,
@@ -489,6 +505,7 @@ func (a *App) setupChannels(cfg *config.Config) error {
 		command: pipeline.NewCommand(a.commands),
 		wake: pipeline.NewWake(pipeline.WakeOptions{
 			Active:      quiet.Active,
+			Silent:      a.groupSilent,
 			Untriggered: history.RecordUntriggered,
 			Words: func() pipeline.WakeWordTables {
 				wc := a.cfgMgr.Current().Config().Rules.Wake
@@ -743,6 +760,11 @@ func (a *App) Run(ctx context.Context) error {
 		if err := a.server.Run(runCtx); err != nil {
 			a.fail(fmt.Errorf("admin server: %w", err))
 		}
+	}()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.scheduler.Run(runCtx)
 	}()
 	go func() {
 		defer a.wg.Done()

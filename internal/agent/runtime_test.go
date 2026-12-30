@@ -1363,3 +1363,122 @@ func TestRuntimeMemoryErrorAndEmptyOmitted(t *testing.T) {
 		t.Errorf("group recall query = %+v", qs)
 	}
 }
+
+func TestRuntimeProactiveUsesOnlyQQSendAndSkipsPersistence(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	reg := tool.NewRegistry()
+	reg.Register(tool.QQSend{})
+	weather := &fakeTool{name: "weather", minTier: auth.TierMember, scopes: []string{"both"}, res: tool.Result{Text: "晴 25度"}}
+	reg.Register(weather)
+
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "call_send", Name: "qq_send", Arguments: `{"content":"在吗？想你了"}`}},
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 1, ID: "call_w", Name: "weather", Arguments: `{"city":"上海"}`}},
+			agent.Chunk{Done: true, Finish: "tool_calls", Usage: &agent.Usage{InputTokens: 5, OutputTokens: 2}},
+		),
+		reply(
+			agent.Chunk{DeltaText: "我不想发送这句"},
+			agent.Chunk{Done: true, Finish: "stop", Usage: &agent.Usage{InputTokens: 20, OutputTokens: 8}},
+		),
+	}}
+	deliv := &fakeDeliverer{}
+	u := &fakeUsage{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Deliverer: deliv, Usage: u,
+		Persona:      fakePersona{prompt: persona.Prompt{System: "你是测试人格"}},
+		HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+
+	hint := "机会类型：随性（70 分）\n判定原因：随性冒出\n当前时间：2026-01-01 12:00"
+	res, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "system", SenderName: "peanuts", Tier: auth.TierOwner,
+		Text: "请根据当前机会决定是否主动说点什么。", Proactive: true, ProactiveHint: hint,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Delivered) != 1 || res.Delivered[0] != "在吗？想你了" {
+		t.Fatalf("delivered = %+v", res.Delivered)
+	}
+	if res.Text != "我不想发送这句" {
+		t.Fatalf("raw text = %q", res.Text)
+	}
+	if len(deliv.sent) != 1 {
+		t.Fatalf("outbound = %+v", deliv.sent)
+	}
+	out := deliv.sent[0]
+	if deliv.channelID != "qq-main" || out.Scope != channel.ScopeC2C || out.PeerID != "u1" || out.Text != "在吗？想你了" {
+		t.Fatalf("outbound = %+v channel=%q", out, deliv.channelID)
+	}
+	if len(weather.callList()) != 0 {
+		t.Fatalf("non qq_send tool executed: %+v", weather.callList())
+	}
+
+	reqs := p.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("chat calls = %d", len(reqs))
+	}
+	if len(reqs[0].Tools) != 1 || reqs[0].Tools[0].Name != "qq_send" {
+		t.Fatalf("proactive tool specs = %+v", reqs[0].Tools)
+	}
+	if len(reqs[1].Tools) != 1 || reqs[1].Tools[0].Name != "qq_send" {
+		t.Fatalf("second request tool specs = %+v", reqs[1].Tools)
+	}
+	sys := reqs[0].Messages[0]
+	if sys.Role != "system" || !strings.Contains(sys.Content, "你是测试人格") ||
+		!strings.Contains(sys.Content, "[主动搭话]") || !strings.Contains(sys.Content, hint) ||
+		!strings.Contains(sys.Content, "当前只有 qq_send 可用") {
+		t.Fatalf("system prompt missing proactive block: %q", sys.Content)
+	}
+	last := reqs[0].Messages[len(reqs[0].Messages)-1]
+	if last.Role != "user" || last.Content != "请根据当前机会决定是否主动说点什么。" {
+		t.Fatalf("synthetic user message = %+v", last)
+	}
+	results := map[string]string{}
+	for _, m := range reqs[1].Messages {
+		if m.Role == "tool" {
+			results[m.ToolCallID] = m.Content
+		}
+	}
+	if results["call_send"] != "已发送" || !strings.Contains(results["call_w"], "not available in proactive mode") {
+		t.Fatalf("tool results = %+v", results)
+	}
+
+	msgs, err := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10)
+	if err != nil || len(msgs) != 0 {
+		t.Fatalf("proactive turn persisted transcript rows: %+v err=%v", msgs, err)
+	}
+}
+
+func TestRuntimeProactiveSilenceSkipsDelivery(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	reg := tool.NewRegistry()
+	reg.Register(tool.QQSend{})
+	p := &fakeProvider{name: "fake", script: []chatFunc{reply(
+		agent.Chunk{DeltaText: "今天不想说话"},
+		agent.Chunk{Done: true, Finish: "stop"},
+	)}}
+	deliv := &fakeDeliverer{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Deliverer: deliv,
+		HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+	res, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "system", SenderName: "peanuts", Tier: auth.TierOwner,
+		Text: "请根据当前机会决定是否主动说点什么。", Proactive: true, ProactiveHint: "机会类型：想你（70 分）",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Delivered) != 0 || len(deliv.sent) != 0 {
+		t.Fatalf("proactive silence delivered: %+v / %+v", res.Delivered, deliv.sent)
+	}
+	if msgs, _ := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10); len(msgs) != 0 {
+		t.Fatalf("transcript rows = %+v", msgs)
+	}
+}

@@ -22,6 +22,10 @@ type WakeOptions struct {
 	AppID func(channelID string) string
 	// OnHit reports an implicit wake-word hit (debug logging).
 	OnHit func(channelID string, hit WakeHit, ev channel.Event)
+	// Silent reports whether a group is muted via /silent. Muted groups drop
+	// all messages as untriggered while slash commands still run earlier in
+	// the pipeline.
+	Silent func(channelID string, peerID string) bool
 	// Untriggered is called for a group message dropped by wake so history can
 	// persist it as role=context (only untriggered chat reaches persistence).
 	Untriggered func(ctx context.Context, m *Message)
@@ -57,6 +61,13 @@ func (w *Wake) Handle(ctx context.Context, m *Message, next Next) error {
 		m.TriggerText = text
 		return next(ctx, m)
 	case channel.ScopeGroup:
+		if w.opts.Silent != nil && w.opts.Silent(m.Ev.ChannelID, m.Ev.PeerID) {
+			m.Drop = true
+			if w.opts.Untriggered != nil {
+				w.opts.Untriggered(ctx, m)
+			}
+			return nil
+		}
 		if w.explicit(m) || (w.opts.Active != nil && w.opts.Active(m.SessionKey, m.Ev.SenderID)) || w.wakeWordHit(m) {
 			m.TriggerText = text
 			return next(ctx, m)

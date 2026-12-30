@@ -147,12 +147,49 @@ func (f *fakeForgetter) ForgetPeer(_ context.Context, channelID string, scope ch
 	return f.res, f.err
 }
 
+type silentCall struct {
+	channelID string
+	scope     channel.Scope
+	peerID    string
+	until     time.Time
+}
+
+type rhythmCall struct {
+	channelID string
+	scope     channel.Scope
+	peerID    string
+	rhythm    string
+}
+
+type fakeGroupState struct {
+	silentCalls []silentCall
+	rhythmCalls []rhythmCall
+	err         error
+}
+
+func (f *fakeGroupState) SetSilentUntil(_ context.Context, channelID string, scope channel.Scope, peerID string, until time.Time) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.silentCalls = append(f.silentCalls, silentCall{channelID: channelID, scope: scope, peerID: peerID, until: until})
+	return nil
+}
+
+func (f *fakeGroupState) SetRhythm(_ context.Context, channelID string, scope channel.Scope, peerID, rhythm string) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.rhythmCalls = append(f.rhythmCalls, rhythmCall{channelID: channelID, scope: scope, peerID: peerID, rhythm: rhythm})
+	return nil
+}
+
 type fixture struct {
 	router    *command.Router
 	sess      *fakeSessions
 	rt        *fakeRuntime
 	usage     *fakeUsageStats
 	forget    *fakeForgetter
+	groups    *fakeGroupState
 	replies   []string
 	replyReqs []command.Request
 	replyErr  error
@@ -166,6 +203,7 @@ func newFixture(t *testing.T) *fixture {
 		rt:     &fakeRuntime{contextUsed: 1600, contextLimit: 64000},
 		usage:  &fakeUsageStats{totals: usage.Totals{InputTokens: 100, OutputTokens: 20, CachedTokens: 5, Turns: 2}},
 		forget: &fakeForgetter{res: command.ForgetResult{Chunks: 2, Facts: 1}},
+		groups: &fakeGroupState{},
 		now:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	}
 	f.router = command.NewRouter(command.Options{
@@ -178,6 +216,7 @@ func newFixture(t *testing.T) *fixture {
 		}},
 		Usage:  f.usage,
 		Forget: f.forget,
+		Groups: f.groups,
 		Reply: func(ctx context.Context, req command.Request, text string) error {
 			f.replies = append(f.replies, text)
 			f.replyReqs = append(f.replyReqs, req)
@@ -584,5 +623,144 @@ func TestReplyErrorDoesNotFailCommand(t *testing.T) {
 	handled, err := f.router.Execute(context.Background(), f.req("/ping", auth.TierMember))
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+}
+
+func TestSilentCommand(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// Members are rejected by MinTier.
+	if _, err := f.router.Execute(ctx, f.req("/silent 30", auth.TierMember)); err != nil {
+		t.Fatalf("member silent err = %v", err)
+	}
+	if !strings.Contains(f.lastReply(), "权限不足") || len(f.groups.silentCalls) != 0 {
+		t.Fatalf("member reply=%q calls=%v", f.lastReply(), f.groups.silentCalls)
+	}
+
+	// Admin in a group sets the mute until now+N minutes.
+	if _, err := f.router.Execute(ctx, f.req("/silent 30", auth.TierAdmin)); err != nil {
+		t.Fatalf("admin silent err = %v", err)
+	}
+	reply := f.lastReply()
+	wantUntil := f.now.Add(30 * time.Minute)
+	if !strings.Contains(reply, "已开启群静音 30 分钟") || !strings.Contains(reply, wantUntil.Format("2006-01-02 15:04")) {
+		t.Fatalf("silent reply = %q", reply)
+	}
+	if len(f.groups.silentCalls) != 1 {
+		t.Fatalf("silent calls = %+v", f.groups.silentCalls)
+	}
+	if got := f.groups.silentCalls[0]; got.channelID != "qq-main" || got.scope != channel.ScopeGroup || got.peerID != "g1" || !got.until.Equal(wantUntil) {
+		t.Fatalf("silent call = %+v", got)
+	}
+
+	// No args and 0 both lift the mute.
+	if _, err := f.router.Execute(ctx, f.req("/silent", auth.TierOwner)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.lastReply(), "已解除群静音") || len(f.groups.silentCalls) != 2 || !f.groups.silentCalls[1].until.IsZero() {
+		t.Fatalf("lift reply=%q calls=%+v", f.lastReply(), f.groups.silentCalls)
+	}
+	if _, err := f.router.Execute(ctx, f.req("/silent 0", auth.TierOwner)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.lastReply(), "已解除群静音") || len(f.groups.silentCalls) != 3 || !f.groups.silentCalls[2].until.IsZero() {
+		t.Fatalf("zero lift reply=%q calls=%+v", f.lastReply(), f.groups.silentCalls)
+	}
+
+	// Invalid or oversized durations never reach GroupState.
+	calls := len(f.groups.silentCalls)
+	for _, text := range []string{"/silent abc", "/silent -5", "/silent 1.5"} {
+		f.router.Execute(ctx, f.req(text, auth.TierOwner))
+		if !strings.Contains(f.lastReply(), "用法") {
+			t.Errorf("%q reply = %q", text, f.lastReply())
+		}
+	}
+	f.router.Execute(ctx, f.req("/silent 10081", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "最多 7 天") || !strings.Contains(f.lastReply(), "10080") {
+		t.Errorf("oversize reply = %q", f.lastReply())
+	}
+	if len(f.groups.silentCalls) != calls {
+		t.Errorf("invalid durations reached GroupState: %+v", f.groups.silentCalls)
+	}
+	// 7 days exactly is accepted.
+	if _, err := f.router.Execute(ctx, f.req("/silent 10080", auth.TierOwner)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.lastReply(), "已开启群静音 10080 分钟") {
+		t.Errorf("max silent reply = %q", f.lastReply())
+	}
+
+	// C2C is rejected before touching GroupState.
+	calls = len(f.groups.silentCalls)
+	f.router.Execute(ctx, f.c2cReq("/silent 5", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "仅在群聊中可用") || len(f.groups.silentCalls) != calls {
+		t.Fatalf("c2c reply=%q calls=%d", f.lastReply(), len(f.groups.silentCalls))
+	}
+
+	// A storage failure surfaces as a command failure reply.
+	f.groups.err = errors.New("db down")
+	if _, err := f.router.Execute(ctx, f.req("/silent 5", auth.TierOwner)); err != nil {
+		t.Fatalf("storage error should be reported via reply, err=%v", err)
+	}
+	if !strings.Contains(f.lastReply(), "命令 /silent 执行失败：db down") {
+		t.Fatalf("storage failure reply = %q", f.lastReply())
+	}
+}
+
+func TestRhythmCommands(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// Members cannot change the rhythm.
+	f.router.Execute(ctx, f.req("/quiet", auth.TierMember))
+	if !strings.Contains(f.lastReply(), "权限不足") || len(f.groups.rhythmCalls) != 0 {
+		t.Fatalf("member reply=%q calls=%+v", f.lastReply(), f.groups.rhythmCalls)
+	}
+
+	for _, tc := range []struct {
+		text   string
+		rhythm string
+		want   string
+	}{
+		{"/quiet", "quiet", "安静"},
+		{"/normal", "normal", "正常"},
+		{"/chatty", "chatty", "活跃"},
+	} {
+		if _, err := f.router.Execute(ctx, f.req(tc.text, auth.TierAdmin)); err != nil {
+			t.Fatalf("%s err = %v", tc.text, err)
+		}
+		if !strings.Contains(f.lastReply(), tc.want) {
+			t.Errorf("%s reply = %q", tc.text, f.lastReply())
+		}
+		got := f.groups.rhythmCalls[len(f.groups.rhythmCalls)-1]
+		if got.channelID != "qq-main" || got.scope != channel.ScopeGroup || got.peerID != "g1" || got.rhythm != tc.rhythm {
+			t.Errorf("%s call = %+v", tc.text, got)
+		}
+	}
+
+	// C2C rejected.
+	calls := len(f.groups.rhythmCalls)
+	f.router.Execute(ctx, f.c2cReq("/quiet", auth.TierOwner))
+	if !strings.Contains(f.lastReply(), "仅在群聊中可用") || len(f.groups.rhythmCalls) != calls {
+		t.Fatalf("c2c reply=%q calls=%d", f.lastReply(), len(f.groups.rhythmCalls))
+	}
+
+	// Missing GroupState replies gracefully.
+	var replies []string
+	router := command.NewRouter(command.Options{
+		Reply: func(ctx context.Context, req command.Request, text string) error {
+			replies = append(replies, text)
+			return nil
+		},
+		Now:    func() time.Time { return f.now },
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	command.RegisterBuiltins(router)
+	for _, text := range []string{"/silent 5", "/quiet"} {
+		router.Execute(ctx, f.req(text, auth.TierOwner))
+	}
+	if len(replies) != 2 || !strings.Contains(replies[0], "群状态服务不可用") || !strings.Contains(replies[1], "群状态服务不可用") {
+		t.Fatalf("nil groups replies = %v", replies)
 	}
 }

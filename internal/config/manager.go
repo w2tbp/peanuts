@@ -57,6 +57,13 @@ var dynamicExact = map[string]bool{
 	"memory.consolidate.enabled":        true,
 	"memory.consolidate.schedule":       true,
 	"media.enabled":                     true,
+	"schedule.enabled":                  true,
+	"schedule.threshold":                true,
+	"schedule.cooldown_minutes":         true,
+	"schedule.hourly_cap":               true,
+	"schedule.quiet_start":              true,
+	"schedule.quiet_end":                true,
+	"schedule.goodnight_minutes":        true,
 }
 
 var dynamicChannelRe = regexp.MustCompile(
@@ -620,6 +627,23 @@ func validate(c *Config) (warnings []string, err error) {
 		}
 	} else if _, err := cron.Parse(sched); err != nil {
 		return nil, fmt.Errorf("config: memory.consolidate.schedule: %w", err)
+	}
+
+	sc := c.Schedule
+	if sc.Threshold < 1 || sc.Threshold > 100 {
+		return nil, fmt.Errorf("config: schedule.threshold must be in [1, 100]")
+	}
+	if sc.CooldownMinutes < 0 {
+		return nil, fmt.Errorf("config: schedule.cooldown_minutes must be >= 0")
+	}
+	if sc.HourlyCap < 0 {
+		return nil, fmt.Errorf("config: schedule.hourly_cap must be >= 0")
+	}
+	if sc.QuietStart < 0 || sc.QuietStart > 23 || sc.QuietEnd < 0 || sc.QuietEnd > 23 {
+		return nil, fmt.Errorf("config: schedule.quiet_start and quiet_end must be in [0, 23]")
+	}
+	if sc.GoodnightMinutes < 0 {
+		return nil, fmt.Errorf("config: schedule.goodnight_minutes must be >= 0")
 	}
 
 	if c.Tools.SendFile.MaxFiles < 1 {

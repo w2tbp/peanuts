@@ -19,6 +19,7 @@ const navs = [
   { name: 'stickers', path: '/stickers', label: '梗图/媒体' },
   { name: 'sessions', path: '/sessions', label: '会话' },
   { name: 'tools', path: '/tools', label: '工具' },
+  { name: 'schedule', path: '/schedule', label: '排期' },
   { name: 'settings', path: '/settings', label: '设置' },
   { name: 'logs', path: '/logs', label: '实时日志' },
   { name: 'debug', path: '/debug', label: '调试对话' },

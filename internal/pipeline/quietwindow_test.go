@@ -492,3 +492,67 @@ func TestQuietWindowC2CFragmentsMerge(t *testing.T) {
 }
 
 func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+
+func TestQuietWindowConfigForKey(t *testing.T) {
+	sched := &fakeScheduler{}
+	var mu sync.Mutex
+	var released []*Trigger
+	tail := NewChain(NewFragmentMerge(), NewTrigger())
+	q := NewQuietWindow(QuietWindowOptions{
+		ConfigForKey: func(key string) QuietWindowConfig {
+			switch key {
+			case "qq-main:group:g-slow":
+				return QuietWindowConfig{IdleMS: 16000, MaxWaitMS: 60000, MaxFragments: 4}
+			case "qq-main:group:g-fast":
+				return QuietWindowConfig{IdleMS: 4000, MaxWaitMS: 20000, MaxFragments: 4}
+			}
+			return QuietWindowConfig{}
+		},
+		Tail: tail,
+		Release: func(_ context.Context, tr *Trigger) {
+			mu.Lock()
+			released = append(released, tr)
+			mu.Unlock()
+		},
+		Logger:    testLogger(),
+		afterFunc: sched.afterFunc,
+	})
+	chain := NewChain(q, NewFragmentMerge(), NewTrigger())
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(released)
+	}
+
+	// Slow group: held until its 16s idle window, not the 8s default.
+	m := &Message{Ev: groupEvent("cf1", "g-slow", "u1", "慢一点", true), ReceivedAt: baseTime}
+	if tr, err := chain.Run(context.Background(), m); err != nil || tr != nil {
+		t.Fatalf("slow run tr=%v err=%v", tr, err)
+	}
+	sched.advance(8 * time.Second)
+	if count() != 0 {
+		t.Fatalf("released after default idle window: %d", count())
+	}
+	sched.advance(8 * time.Second)
+	if count() != 1 || released[0].Message.Ev.PeerID != "g-slow" || released[0].Message.TriggerText != "慢一点" {
+		t.Fatalf("slow released = %d %+v", count(), released)
+	}
+
+	// Fast group: released after 4s.
+	m2 := &Message{Ev: groupEvent("cf2", "g-fast", "u1", "快一点", true), ReceivedAt: baseTime}
+	if tr, err := chain.Run(context.Background(), m2); err != nil || tr != nil {
+		t.Fatalf("fast run tr=%v err=%v", tr, err)
+	}
+	sched.advance(4 * time.Second)
+	if count() != 2 || released[1].Message.Ev.PeerID != "g-fast" {
+		t.Fatalf("fast released = %d", count())
+	}
+
+	// Unknown session key falls back to disabled (passes straight through).
+	m3 := &Message{Ev: groupEvent("cf3", "g-off", "u1", "直通", true), ReceivedAt: baseTime}
+	tr, err := chain.Run(context.Background(), m3)
+	if err != nil || tr == nil || tr.Message.Ev.PeerID != "g-off" {
+		t.Fatalf("disabled run tr=%v err=%v", tr, err)
+	}
+	q.Close()
+}

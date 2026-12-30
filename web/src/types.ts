@@ -347,3 +347,48 @@ export interface UsageView {
   totals: UsageTotalsView
   series: UsageDayView[]
 }
+
+export interface JobTargetView {
+  channel_id: string
+  scope: string
+  peer_id: string
+}
+
+export interface JobSpecView {
+  trigger: string
+  cron?: string
+  every?: string
+  at?: string
+  target?: JobTargetView
+  occasion?: string
+  note?: string
+}
+
+export interface JobView {
+  id: string
+  kind: string
+  spec: JobSpecView
+  enabled: boolean
+  last_run_at?: string
+  next_run_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface JobInput {
+  kind: string
+  spec: JobSpecView
+  enabled?: boolean
+}
+
+export interface JobRunView {
+  job_id: string
+  kind: string
+  summary: string
+  error?: string
+  ran_at: string
+}
+
+export interface JobsResponse {
+  jobs: JobView[]
+}

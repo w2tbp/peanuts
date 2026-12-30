@@ -21,6 +21,13 @@ const KEYS = [
   'memory.consolidate.enabled',
   'memory.consolidate.schedule',
   'media.enabled',
+  'schedule.enabled',
+  'schedule.threshold',
+  'schedule.cooldown_minutes',
+  'schedule.hourly_cap',
+  'schedule.quiet_start',
+  'schedule.quiet_end',
+  'schedule.goodnight_minutes',
 ] as const
 
 type SettingKey = (typeof KEYS)[number]
@@ -33,6 +40,12 @@ const NUMERIC_KEYS: readonly SettingKey[] = [
   'agent.context.compress_at_ratio',
   'agent.context.keep_recent',
   'agent.context.window_tokens',
+  'schedule.threshold',
+  'schedule.cooldown_minutes',
+  'schedule.hourly_cap',
+  'schedule.quiet_start',
+  'schedule.quiet_end',
+  'schedule.goodnight_minutes',
 ]
 
 const message = useMessage()
@@ -61,6 +74,13 @@ function draftFrom(v: ConfigView): Record<string, any> {
     'memory.consolidate.enabled': asBool(getPath(c, 'memory.consolidate.enabled')),
     'memory.consolidate.schedule': asString(getPath(c, 'memory.consolidate.schedule')),
     'media.enabled': asBool(getPath(c, 'media.enabled')),
+    'schedule.enabled': asBool(getPath(c, 'schedule.enabled')),
+    'schedule.threshold': asNumber(getPath(c, 'schedule.threshold')),
+    'schedule.cooldown_minutes': asNumber(getPath(c, 'schedule.cooldown_minutes')),
+    'schedule.hourly_cap': asNumber(getPath(c, 'schedule.hourly_cap')),
+    'schedule.quiet_start': asNumber(getPath(c, 'schedule.quiet_start')),
+    'schedule.quiet_end': asNumber(getPath(c, 'schedule.quiet_end')),
+    'schedule.goodnight_minutes': asNumber(getPath(c, 'schedule.goodnight_minutes')),
   }
 }
 
@@ -438,6 +458,120 @@ async function resetKey(key: string) {
           @reset="resetKey('media.enabled')"
         >
           <n-switch v-model:value="draft['media.enabled']" :disabled="locked('media.enabled')" />
+        </SettingField>
+      </div>
+
+      <div class="card">
+        <div class="card-title">主动搭话（排期）</div>
+        <SettingField
+          label="开启主动搭话"
+          hint="开启后，排期里的主动搭话任务才会真正询问模型是否开口；仍需通过冷却、静默时段等约束。"
+          :source="source('schedule.enabled')"
+          :locked-by="lockedBy('schedule.enabled')"
+          :resettable="canReset('schedule.enabled')"
+          :resetting="resettingKey === 'schedule.enabled'"
+          @reset="resetKey('schedule.enabled')"
+        >
+          <n-switch v-model:value="draft['schedule.enabled']" :disabled="locked('schedule.enabled')" />
+        </SettingField>
+        <SettingField
+          label="触发阈值"
+          hint="机会评分达到该阈值（1–100）才会询问模型是否开口；约定默认 85 分。"
+          :source="source('schedule.threshold')"
+          :locked-by="lockedBy('schedule.threshold')"
+          :resettable="canReset('schedule.threshold')"
+          :resetting="resettingKey === 'schedule.threshold'"
+          @reset="resetKey('schedule.threshold')"
+        >
+          <n-input-number
+            v-model:value="draft['schedule.threshold']"
+            :min="1"
+            :max="100"
+            :show-button="false"
+            :disabled="locked('schedule.threshold')"
+          />
+        </SettingField>
+        <SettingField
+          label="冷却时间（分钟）"
+          hint="两次主动搭话之间的最小间隔（≥ 0，0 表示不限制）。"
+          :source="source('schedule.cooldown_minutes')"
+          :locked-by="lockedBy('schedule.cooldown_minutes')"
+          :resettable="canReset('schedule.cooldown_minutes')"
+          :resetting="resettingKey === 'schedule.cooldown_minutes'"
+          @reset="resetKey('schedule.cooldown_minutes')"
+        >
+          <n-input-number
+            v-model:value="draft['schedule.cooldown_minutes']"
+            :min="0"
+            :show-button="false"
+            :disabled="locked('schedule.cooldown_minutes')"
+          />
+        </SettingField>
+        <SettingField
+          label="每小时上限"
+          hint="同一会话每小时最多主动开口次数（≥ 0，0 表示不限制）。"
+          :source="source('schedule.hourly_cap')"
+          :locked-by="lockedBy('schedule.hourly_cap')"
+          :resettable="canReset('schedule.hourly_cap')"
+          :resetting="resettingKey === 'schedule.hourly_cap'"
+          @reset="resetKey('schedule.hourly_cap')"
+        >
+          <n-input-number
+            v-model:value="draft['schedule.hourly_cap']"
+            :min="0"
+            :show-button="false"
+            :disabled="locked('schedule.hourly_cap')"
+          />
+        </SettingField>
+        <SettingField
+          label="静默开始（小时）"
+          hint="静默时段起始小时（0–23）；与结束小时相同表示关闭静默时段（默认 1 到 8 点）。"
+          :source="source('schedule.quiet_start')"
+          :locked-by="lockedBy('schedule.quiet_start')"
+          :resettable="canReset('schedule.quiet_start')"
+          :resetting="resettingKey === 'schedule.quiet_start'"
+          @reset="resetKey('schedule.quiet_start')"
+        >
+          <n-input-number
+            v-model:value="draft['schedule.quiet_start']"
+            :min="0"
+            :max="23"
+            :show-button="false"
+            :disabled="locked('schedule.quiet_start')"
+          />
+        </SettingField>
+        <SettingField
+          label="静默结束（小时）"
+          hint="静默时段结束小时（0–23）；跨零点时表示从开始小时到次日结束小时。"
+          :source="source('schedule.quiet_end')"
+          :locked-by="lockedBy('schedule.quiet_end')"
+          :resettable="canReset('schedule.quiet_end')"
+          :resetting="resettingKey === 'schedule.quiet_end'"
+          @reset="resetKey('schedule.quiet_end')"
+        >
+          <n-input-number
+            v-model:value="draft['schedule.quiet_end']"
+            :min="0"
+            :max="23"
+            :show-button="false"
+            :disabled="locked('schedule.quiet_end')"
+          />
+        </SettingField>
+        <SettingField
+          label="晚安保护（分钟）"
+          hint="说完晚安后的保护时长（≥ 0），期间不再主动搭话。"
+          :source="source('schedule.goodnight_minutes')"
+          :locked-by="lockedBy('schedule.goodnight_minutes')"
+          :resettable="canReset('schedule.goodnight_minutes')"
+          :resetting="resettingKey === 'schedule.goodnight_minutes'"
+          @reset="resetKey('schedule.goodnight_minutes')"
+        >
+          <n-input-number
+            v-model:value="draft['schedule.goodnight_minutes']"
+            :min="0"
+            :show-button="false"
+            :disabled="locked('schedule.goodnight_minutes')"
+          />
         </SettingField>
       </div>
 

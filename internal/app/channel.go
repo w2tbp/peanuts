@@ -207,6 +207,7 @@ func (a *App) handleEvent(ctx context.Context, cr *channelRuntime, ev channel.Ev
 				return
 			}
 			if a.prompts.HandleText(ev) {
+				a.markUserActive(ctx, ev.ChannelID, ev.Scope, ev.PeerID, ev.ReceivedAt)
 				return
 			}
 		}
@@ -234,6 +235,7 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 	}
 	msg := tr.Message
 	ev := msg.Ev
+	a.markUserActive(ctx, ev.ChannelID, ev.Scope, ev.PeerID, msg.ReceivedAt)
 	ref := msg.ReplyRef.Clone()
 	if ref == nil {
 		ref = ev.ReplyRef.Clone()
@@ -319,6 +321,7 @@ func (a *App) RecordGroupMessage(ctx context.Context, m *pipeline.Message) error
 	if strings.TrimSpace(m.Ev.Text) == "" {
 		return nil
 	}
+	a.markUserActive(ctx, m.Ev.ChannelID, m.Ev.Scope, m.Ev.PeerID, m.ReceivedAt)
 	key, err := session.ParseKey(m.SessionKey)
 	if err != nil {
 		return err
@@ -389,6 +392,9 @@ func (a *App) Deliver(ctx context.Context, channelID string, out channel.Outboun
 	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	_, err := cr.dispatcher.Send(sctx, out)
+	if err == nil {
+		a.markBotActive(ctx, channelID, out.Scope, out.PeerID, out.Text)
+	}
 	return err
 }
 
@@ -402,10 +408,14 @@ func (a *App) sendText(ctx context.Context, cr *channelRuntime, scope channel.Sc
 		Text:    text,
 		ReplyTo: ref.Clone(),
 	})
+	if err == nil {
+		a.markBotActive(ctx, cr.id, scope, peerID, text)
+	}
 	return err
 }
 
 func (a *App) commandReply(ctx context.Context, req command.Request, text string) error {
+	a.markUserActive(ctx, req.ChannelID, req.Scope, req.PeerID, req.ReceivedAt)
 	cr := a.channelByID(req.ChannelID)
 	if cr == nil {
 		return fmt.Errorf("app: unknown channel %q", req.ChannelID)

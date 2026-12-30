@@ -24,6 +24,9 @@ type QuietWindowOptions struct {
 	// Config returns the current settings; it is read per message so admin
 	// changes take effect without restart.
 	Config func() QuietWindowConfig
+	// ConfigForKey, when set, overrides Config per session key (e.g. to apply
+	// a group's /quiet /chatty rhythm gear).
+	ConfigForKey func(sessionKey string) QuietWindowConfig
 	// Tail is the downstream chain run when a batch flushes (fragmentmerge →
 	// trigger).
 	Tail *Chain
@@ -85,11 +88,19 @@ func (q *QuietWindow) Active(sessionKey, senderID string) bool {
 	return ok
 }
 
-func (q *QuietWindow) currentConfig() (QuietWindowConfig, bool) {
-	if q == nil || q.opts.Config == nil {
+func (q *QuietWindow) currentConfig(sessionKey string) (QuietWindowConfig, bool) {
+	if q == nil {
 		return QuietWindowConfig{}, false
 	}
-	cfg := q.opts.Config()
+	var cfg QuietWindowConfig
+	switch {
+	case q.opts.ConfigForKey != nil:
+		cfg = q.opts.ConfigForKey(sessionKey)
+	case q.opts.Config != nil:
+		cfg = q.opts.Config()
+	default:
+		return QuietWindowConfig{}, false
+	}
 	// Without a hard cap an endless stream of fragments would never be
 	// released; config validation rejects that combination, so treat it as
 	// disabled instead of holding messages forever.
@@ -103,7 +114,7 @@ func (q *QuietWindow) currentConfig() (QuietWindowConfig, bool) {
 }
 
 func (q *QuietWindow) Handle(ctx context.Context, m *Message, next Next) error {
-	cfg, enabled := q.currentConfig()
+	cfg, enabled := q.currentConfig(m.SessionKey)
 	if !enabled {
 		return next(ctx, m)
 	}

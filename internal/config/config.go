@@ -169,7 +169,13 @@ type ApprovalConfig struct {
 }
 
 type ScheduleConfig struct {
-	Enabled bool `yaml:"enabled"`
+	Enabled          bool `yaml:"enabled"`
+	Threshold        int  `yaml:"threshold"`
+	CooldownMinutes  int  `yaml:"cooldown_minutes"`
+	HourlyCap        int  `yaml:"hourly_cap"`
+	QuietStart       int  `yaml:"quiet_start"`
+	QuietEnd         int  `yaml:"quiet_end"`
+	GoodnightMinutes int  `yaml:"goodnight_minutes"`
 }
 
 type PresetConfig struct {
@@ -221,7 +227,15 @@ func Defaults() Config {
 			AskQuestion: AskQuestionConfig{Timeout: Duration(5 * time.Minute)},
 			Approval:    ApprovalConfig{TTL: Duration(5 * time.Minute)},
 		},
-		Schedule: ScheduleConfig{Enabled: false},
-		Presets:  map[string]PresetConfig{},
+		Schedule: ScheduleConfig{
+			Enabled:          false,
+			Threshold:        60,
+			CooldownMinutes:  180,
+			HourlyCap:        1,
+			QuietStart:       1,
+			QuietEnd:         8,
+			GoodnightMinutes: 90,
+		},
+		Presets: map[string]PresetConfig{},
 	}
 }

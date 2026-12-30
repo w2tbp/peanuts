@@ -76,6 +76,13 @@ type Forgetter interface {
 	ForgetPeer(ctx context.Context, channelID string, scope channel.Scope, peerID, mode string) (ForgetResult, error)
 }
 
+// GroupState controls per-group muting (/silent) and rhythm gear
+// (/quiet /normal /chatty).
+type GroupState interface {
+	SetSilentUntil(ctx context.Context, channelID string, scope channel.Scope, peerID string, until time.Time) error
+	SetRhythm(ctx context.Context, channelID string, scope channel.Scope, peerID, rhythm string) error
+}
+
 // Options wires the router's collaborators.
 type Options struct {
 	Sessions Sessions
@@ -84,6 +91,7 @@ type Options struct {
 	Presets  PresetCatalog
 	Usage    usage.StatsStore
 	Forget   Forgetter
+	Groups   GroupState
 	// Reply delivers a command reply (typically via channel.Dispatcher using
 	// req.ReplyRef as the passive anchor).
 	Reply  func(ctx context.Context, req Request, text string) error

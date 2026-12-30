@@ -816,3 +816,52 @@ func TestDedupSeenExported(t *testing.T) {
 		t.Fatalf("unexpected handle error: %v", err)
 	}
 }
+
+func TestWakeSilentDropsGroupMessages(t *testing.T) {
+	silent := map[string]bool{"g1": true}
+	var untriggered []*Message
+	w := NewWake(WakeOptions{
+		Silent: func(channelID, peerID string) bool {
+			return channelID == "qq-main" && silent[peerID]
+		},
+		Untriggered: func(ctx context.Context, m *Message) {
+			untriggered = append(untriggered, m)
+		},
+	})
+	called := false
+	next := func(ctx context.Context, m *Message) error { called = true; return nil }
+
+	// Explicit @ in a muted group is dropped as untriggered before wake.
+	m := &Message{Ev: groupEvent("s1", "g1", "u1", "@bot 在吗", true)}
+	if err := w.Handle(context.Background(), m, next); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Drop || called || m.TriggerText != "" {
+		t.Fatalf("muted group: drop=%v called=%v trigger=%q", m.Drop, called, m.TriggerText)
+	}
+	if len(untriggered) != 1 || untriggered[0] != m {
+		t.Fatalf("untriggered = %+v", untriggered)
+	}
+
+	// Turn the mute off: the same message now triggers.
+	silent["g1"] = false
+	called = false
+	m2 := &Message{Ev: groupEvent("s2", "g1", "u1", "@bot 在吗", true)}
+	if err := w.Handle(context.Background(), m2, next); err != nil {
+		t.Fatal(err)
+	}
+	if m2.Drop || !called || m2.TriggerText != "@bot 在吗" {
+		t.Fatalf("unmuted group: drop=%v called=%v trigger=%q", m2.Drop, called, m2.TriggerText)
+	}
+
+	// C2C is never affected by the group mute.
+	silent["u1"] = true
+	called = false
+	m3 := &Message{Ev: c2cEvent("s3", "u1", "晚安")}
+	if err := w.Handle(context.Background(), m3, next); err != nil {
+		t.Fatal(err)
+	}
+	if m3.Drop || !called {
+		t.Fatalf("c2c should pass: drop=%v called=%v", m3.Drop, called)
+	}
+}

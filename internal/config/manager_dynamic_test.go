@@ -113,6 +113,13 @@ func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
 		"memory.consolidate.enabled",
 		"memory.consolidate.schedule",
 		"media.enabled",
+		"schedule.enabled",
+		"schedule.threshold",
+		"schedule.cooldown_minutes",
+		"schedule.hourly_cap",
+		"schedule.quiet_start",
+		"schedule.quiet_end",
+		"schedule.goodnight_minutes",
 	}
 	has := make(map[string]bool, len(keys))
 	for _, k := range keys {
@@ -140,6 +147,44 @@ func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
 	srcs["llm.default_model"] = "mutated"
 	if snap.Source("llm.default_model") != "file" {
 		t.Error("Sources must return a copy")
+	}
+}
+
+func TestDynamicScheduleSettings(t *testing.T) {
+	m, err := Load([]byte(baseYAML), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	sc := m.Current().Config().Schedule
+	if sc.Enabled || sc.Threshold != 60 || sc.CooldownMinutes != 180 || sc.HourlyCap != 1 || sc.QuietStart != 1 || sc.QuietEnd != 8 || sc.GoodnightMinutes != 90 {
+		t.Fatalf("schedule defaults = %+v", sc)
+	}
+	if err := m.CheckDynamic(map[string]json.RawMessage{"schedule.threshold": json.RawMessage(`101`)}, nil); err == nil {
+		t.Fatal("threshold 101 should be rejected")
+	}
+	if err := m.CheckDynamic(map[string]json.RawMessage{"schedule.quiet_end": json.RawMessage(`24`)}, nil); err == nil {
+		t.Fatal("quiet_end 24 should be rejected")
+	}
+	if err := m.ApplyDynamic(map[string]json.RawMessage{
+		"schedule.enabled":           json.RawMessage(`true`),
+		"schedule.threshold":         json.RawMessage(`75`),
+		"schedule.cooldown_minutes":  json.RawMessage(`30`),
+		"schedule.hourly_cap":        json.RawMessage(`3`),
+		"schedule.quiet_start":       json.RawMessage(`23`),
+		"schedule.quiet_end":         json.RawMessage(`7`),
+		"schedule.goodnight_minutes": json.RawMessage(`0`),
+	}, nil); err != nil {
+		t.Fatalf("ApplyDynamic schedule: %v", err)
+	}
+	sc = m.Current().Config().Schedule
+	if !sc.Enabled || sc.Threshold != 75 || sc.CooldownMinutes != 30 || sc.HourlyCap != 3 || sc.QuietStart != 23 || sc.QuietEnd != 7 || sc.GoodnightMinutes != 0 {
+		t.Fatalf("schedule after apply = %+v", sc)
+	}
+	if err := m.UnsetDynamic("schedule.threshold"); err != nil {
+		t.Fatalf("UnsetDynamic: %v", err)
+	}
+	if m.Current().Config().Schedule.Threshold != 60 {
+		t.Fatalf("threshold after unset = %d", m.Current().Config().Schedule.Threshold)
 	}
 }
 

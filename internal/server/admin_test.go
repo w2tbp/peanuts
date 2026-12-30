@@ -34,6 +34,11 @@ type fakeAdmin struct {
 	mediaRemoved []int64
 	mediaClean   server.MediaCleanupView
 	usageDays    int
+	jobID        string
+	jobInput     server.JobInput
+	jobDelete    string
+	jobRun       server.JobRunView
+	jobErr       error
 }
 
 func (f *fakeAdmin) Config() server.ConfigView {
@@ -212,6 +217,56 @@ func (f *fakeAdmin) UsageTrend(_ context.Context, days int) (server.UsageView, e
 	}, nil
 }
 
+func (f *fakeAdmin) ListJobs(context.Context) ([]server.JobView, error) {
+	return []server.JobView{{
+		ID:      "job-1",
+		Kind:    "cleanup",
+		Spec:    server.JobSpecView{Trigger: "cron", Cron: "0 4 * * *"},
+		Enabled: true,
+	}}, nil
+}
+
+func (f *fakeAdmin) CreateJob(_ context.Context, in server.JobInput) (server.JobView, error) {
+	f.jobInput = in
+	if f.jobErr != nil {
+		return server.JobView{}, f.jobErr
+	}
+	v := server.JobView{ID: "job-new", Kind: in.Kind, Enabled: in.Enabled == nil || *in.Enabled}
+	if in.Spec != nil {
+		v.Spec = *in.Spec
+	}
+	return v, nil
+}
+
+func (f *fakeAdmin) UpdateJob(_ context.Context, id string, in server.JobInput) (server.JobView, error) {
+	f.jobID = id
+	f.jobInput = in
+	if f.jobErr != nil {
+		return server.JobView{}, f.jobErr
+	}
+	v := server.JobView{ID: id, Kind: "cleanup", Spec: server.JobSpecView{Trigger: "interval", Every: "1h"}, Enabled: false}
+	if in.Enabled != nil {
+		v.Enabled = *in.Enabled
+	}
+	return v, nil
+}
+
+func (f *fakeAdmin) DeleteJob(_ context.Context, id string) error {
+	f.jobDelete = id
+	return f.jobErr
+}
+
+func (f *fakeAdmin) RunJob(_ context.Context, id string) (server.JobRunView, error) {
+	f.jobID = id
+	if f.jobErr != nil {
+		return server.JobRunView{}, f.jobErr
+	}
+	if f.jobRun.JobID == "" {
+		return server.JobRunView{JobID: id, Kind: "cleanup", Summary: "done"}, nil
+	}
+	return f.jobRun, nil
+}
+
 func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 	t.Helper()
 	return newTestServer(t, func(o *server.Options) {
@@ -224,6 +279,7 @@ func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 		o.StickerAdmin = admin
 		o.MediaAdmin = admin
 		o.UsageAdmin = admin
+		o.JobAdmin = admin
 	}).Handler()
 }
 
@@ -258,6 +314,11 @@ func TestAdminRoutesRequireAuthAndReturn501WhenUnavailable(t *testing.T) {
 		{http.MethodPost, "/api/v1/media/cleanup"},
 		{http.MethodDelete, "/api/v1/media/1"},
 		{http.MethodGet, "/api/v1/usage"},
+		{http.MethodGet, "/api/v1/jobs"},
+		{http.MethodPost, "/api/v1/jobs"},
+		{http.MethodPatch, "/api/v1/jobs/job-1"},
+		{http.MethodDelete, "/api/v1/jobs/job-1"},
+		{http.MethodPost, "/api/v1/jobs/job-1/run"},
 	}
 	for _, rt := range routes {
 		rec := doJSON(t, h, rt.method, rt.path, "", nil)
@@ -695,5 +756,72 @@ func TestAdminUsage(t *testing.T) {
 		if tc.want == http.StatusOK && admin.usageDays != map[string]int{"7": 7, "90": 90}[tc.days] {
 			t.Errorf("handler passed days=%d for %s", admin.usageDays, tc.days)
 		}
+	}
+}
+
+func TestAdminJobs(t *testing.T) {
+	admin := &fakeAdmin{}
+	h := adminServer(t, admin)
+
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/jobs", testToken, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"id":"job-1"`) || !strings.Contains(rec.Body.String(), `"jobs":[`) {
+		t.Fatalf("list jobs = %d %s", rec.Code, rec.Body.String())
+	}
+
+	body := `{"kind":"proactive","spec":{"trigger":"interval","every":"1h","target":{"channel_id":"qq-main","scope":"c2c","peer_id":"u1"},"occasion":"miss"}}`
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs", testToken, body)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"id":"job-new"`) || !strings.Contains(rec.Body.String(), `"enabled":true`) {
+		t.Fatalf("create job = %d %s", rec.Code, rec.Body.String())
+	}
+	if admin.jobInput.Kind != "proactive" || admin.jobInput.Spec == nil || admin.jobInput.Spec.Target == nil || admin.jobInput.Spec.Target.PeerID != "u1" {
+		t.Errorf("create input = %+v", admin.jobInput)
+	}
+
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs", testToken, `{"kind":"proactive"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("create without spec = %d", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs", testToken, `{"kind":"proactive","spec":{"trigger":"interval","every":"1h"},"bogus":1}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("create unknown field = %d", rec.Code)
+	}
+	admin.jobErr = server.NewBadRequest("bad spec")
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs", testToken, body)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "bad spec") {
+		t.Errorf("create error = %d %s", rec.Code, rec.Body.String())
+	}
+	admin.jobErr = nil
+
+	rec = doJSON(t, h, http.MethodPatch, "/api/v1/jobs/job-1", testToken, `{"enabled":false}`)
+	if rec.Code != http.StatusOK || admin.jobID != "job-1" || admin.jobInput.Spec != nil || admin.jobInput.Enabled == nil || *admin.jobInput.Enabled {
+		t.Fatalf("patch job = %d %s input=%+v", rec.Code, rec.Body.String(), admin.jobInput)
+	}
+
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs/job-1/run", testToken, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"summary":"done"`) {
+		t.Fatalf("run job = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/jobs/job-1", testToken, nil)
+	if rec.Code != http.StatusOK || admin.jobDelete != "job-1" || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("delete job = %d %s", rec.Code, rec.Body.String())
+	}
+
+	admin.jobErr = server.NewNotFound("missing")
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs/nope/run", testToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("run missing job = %d", rec.Code)
+	}
+	admin.jobErr = server.NewConflict("busy")
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs/job-1/run", testToken, "")
+	if rec.Code != http.StatusConflict {
+		t.Errorf("run busy job = %d", rec.Code)
+	}
+	admin.jobErr = nil
+
+	admin.jobRun = server.JobRunView{JobID: "job-1", Kind: "proactive", Summary: "已发送", Error: "boom"}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/jobs/job-1/run", testToken, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"error":"boom"`) {
+		t.Errorf("run job with error summary = %d %s", rec.Code, rec.Body.String())
 	}
 }

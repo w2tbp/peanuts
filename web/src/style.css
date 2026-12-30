@@ -1623,3 +1623,156 @@ pre,
     display: none;
   }
 }
+
+
+/* ---------- schedule ---------- */
+
+.schedule-intro {
+  line-height: 1.65;
+  margin-bottom: 12px;
+}
+
+.schedule-form {
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+
+.schedule-form-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 10px;
+}
+
+.schedule-form-row {
+  margin-top: 12px;
+}
+
+.schedule-note-field {
+  grid-column: span 2;
+}
+
+.schedule-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  flex-wrap: wrap;
+}
+
+.schedule-form-error {
+  margin-top: 12px;
+}
+
+.schedule-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.schedule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.schedule-item {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.schedule-item-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.schedule-item-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.schedule-kind {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.schedule-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.schedule-desc {
+  line-height: 1.55;
+}
+
+.schedule-spec {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.schedule-chip {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--text);
+  word-break: break-all;
+}
+
+.schedule-times {
+  font-size: 12px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.schedule-last {
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
+  color: var(--text);
+  word-break: break-word;
+}
+
+.schedule-last.error {
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+  border-color: color-mix(in srgb, var(--err) 38%, transparent);
+}
+
+@media (max-width: 768px) {
+  .schedule-note-field {
+    grid-column: auto;
+  }
+
+  .schedule-item-actions {
+    width: 100%;
+  }
+
+  .schedule-form-actions .n-button {
+    flex: 1;
+  }
+}

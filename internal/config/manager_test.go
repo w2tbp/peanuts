@@ -254,6 +254,9 @@ func TestValidationErrors(t *testing.T) {
 		{"bad compression", baseYAML + "\nagent:\n  context:\n    compress_at_ratio: 1.5\n", "compress_at_ratio"},
 		{"zero ask timeout", baseYAML + "\ntools:\n  ask_question:\n    timeout: 0s\n", "ask_question.timeout"},
 		{"zero approval ttl", baseYAML + "\ntools:\n  approval:\n    ttl: 0s\n", "approval.ttl"},
+		{"bad schedule threshold", baseYAML + "\nschedule:\n  threshold: 0\n", "schedule.threshold"},
+		{"negative schedule cooldown", baseYAML + "\nschedule:\n  cooldown_minutes: -1\n", "schedule.cooldown_minutes"},
+		{"bad schedule quiet hour", baseYAML + "\nschedule:\n  quiet_start: 24\n", "schedule.quiet_start"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

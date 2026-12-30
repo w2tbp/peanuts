@@ -59,6 +59,11 @@ type RunRequest struct {
 	// Stream enables incremental sink callbacks; RunResult.Text is complete
 	// either way.
 	Stream bool
+	// Proactive marks a scheduler-initiated turn: the synthetic user prompt is
+	// not persisted, only qq_send is exposed, plain text is not persisted as a
+	// reply, and successfully sent texts are collected in RunResult.Delivered.
+	Proactive     bool
+	ProactiveHint string
 }
 
 // RunResult is the outcome of a completed turn.
@@ -69,6 +74,9 @@ type RunResult struct {
 	Usage      Usage
 	Iterations int
 	Stopped    bool
+	// Delivered holds text messages actually sent through qq_send during the
+	// turn (proactive mode uses it to decide whether the model spoke).
+	Delivered []string
 }
 
 // Deliverer sends outbound messages produced by tools (e.g. qq_send).
@@ -378,7 +386,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 		}
 	}
 
-	if r.sessions != nil {
+	if r.sessions != nil && !req.Proactive {
 		if _, err := r.sessions.AppendMessage(ctx, session.Message{
 			ChannelID:  sess.ChannelID,
 			SessionID:  sess.ID,
@@ -396,7 +404,11 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	var specs []ToolSpec
 	if r.tools != nil {
 		for _, t := range r.tools.ForTier(req.Tier, sess.Scope) {
-			if hasPreset && !preset.AllowsTool(t.Name()) {
+			if req.Proactive {
+				if t.Name() != "qq_send" {
+					continue
+				}
+			} else if hasPreset && !preset.AllowsTool(t.Name()) {
 				continue
 			}
 			specs = append(specs, ToolSpec{Name: t.Name(), Description: t.Description(), Schema: t.Schema()})
@@ -411,6 +423,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 		toolRounds int
 		stopped    bool
 		mediaSent  int
+		delivered  []string
 	)
 
 	for {
@@ -517,7 +530,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 				if runCtx.Err() != nil {
 					break
 				}
-				result := r.execTool(runCtx, req, call, preset, hasPreset, &mediaSent)
+				result := r.execTool(runCtx, req, call, preset, hasPreset, &mediaSent, &delivered)
 				messages = append(messages, Message{
 					Role:       "tool",
 					ToolCallID: call.ID,
@@ -554,8 +567,9 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	res.Iterations = iterations
 	res.Usage = total
 	res.Text = finalText
+	res.Delivered = delivered
 
-	if !stopped && runErr == nil && finalText != "" && r.sessions != nil {
+	if !stopped && runErr == nil && finalText != "" && r.sessions != nil && !req.Proactive {
 		if _, err := r.sessions.AppendMessage(ctx, session.Message{
 			ChannelID:  sess.ChannelID,
 			SessionID:  sess.ID,
@@ -614,11 +628,14 @@ func orderedToolCalls(calls map[int]*callAcc) []ToolCall {
 	return out
 }
 
-func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, preset Preset, hasPreset bool, mediaSent *int) string {
+func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, preset Preset, hasPreset bool, mediaSent *int, delivered *[]string) string {
 	if r.tools == nil {
 		return "tool error: no tools are available"
 	}
-	if hasPreset && !preset.AllowsTool(call.Name) {
+	if req.Proactive && call.Name != "qq_send" {
+		return fmt.Sprintf("tool error: tool %s is not available in proactive mode", call.Name)
+	}
+	if !req.Proactive && hasPreset && !preset.AllowsTool(call.Name) {
 		return fmt.Sprintf("tool error: tool %s is not available in the current preset", call.Name)
 	}
 	sess := req.Session
@@ -658,6 +675,9 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 			}
 			if out.Kind == channel.OutKindMedia && out.Media != nil && mediaSent != nil {
 				*mediaSent++
+			}
+			if req.Proactive && out.Kind == channel.OutKindText && strings.TrimSpace(out.Text) != "" && delivered != nil {
+				*delivered = append(*delivered, out.Text)
 			}
 		}
 	}
@@ -999,12 +1019,16 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 		}
 	}
 	if r.memory != nil {
+		recallText := req.Text
+		if req.Proactive && strings.TrimSpace(req.ProactiveHint) != "" {
+			recallText = req.ProactiveHint
+		}
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		res, err := r.memory.Recall(mctx, memory.Query{
 			ChannelID: req.Session.ChannelID,
 			Scope:     req.Session.Scope,
 			PeerID:    req.Session.PeerID,
-			Text:      req.Text,
+			Text:      recallText,
 		})
 		cancel()
 		if err != nil {
@@ -1024,6 +1048,15 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 		b.WriteString("\n")
 		b.WriteString(block)
 		b.WriteString("\n")
+	}
+	if req.Proactive {
+		b.WriteString("\n[主动搭话]\n")
+		if hint := strings.TrimSpace(req.ProactiveHint); hint != "" {
+			b.WriteString(hint)
+			b.WriteString("\n")
+		}
+		b.WriteString("这是一次主动搭话机会：如果你想开口，请调用 qq_send 发送消息（一次调用一条）；如果不想打扰对方，就保持沉默。\n")
+		b.WriteString("当前只有 qq_send 可用；直接输出的普通文本不会发送给用户。")
 	}
 	return b.String()
 }

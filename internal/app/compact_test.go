@@ -29,10 +29,21 @@ func TestCompactCommandEndToEnd(t *testing.T) {
 
 	env.adapter.events <- c2cEvent("e1", "owner-1", "owner-1", "主人", "/compact", "m1")
 	out := waitOutbound(t, env.adapter)
-	if out.Text != "已压缩 2 条历史记录。" {
+	if out.Text != "已压缩 2 条历史记录，并开启新会话。" {
 		t.Fatalf("compact reply = %q", out.Text)
 	}
-	active, err := env.app.db.EpochMessages(t.Context(), sess.ID, sess.Epoch)
+	refreshed, err := env.app.sessions.GetOrCreate(t.Context(), key)
+	if err != nil {
+		t.Fatalf("GetOrCreate after compact: %v", err)
+	}
+	if refreshed.ID != sess.ID || refreshed.Epoch != 1 {
+		t.Fatalf("cached session after compact = %+v", refreshed)
+	}
+	old, err := env.app.db.EpochMessages(t.Context(), sess.ID, 0)
+	if err != nil || len(old) != 0 {
+		t.Fatalf("old epoch active = %+v, %v", old, err)
+	}
+	active, err := env.app.db.EpochMessages(t.Context(), sess.ID, refreshed.Epoch)
 	if err != nil {
 		t.Fatalf("EpochMessages: %v", err)
 	}

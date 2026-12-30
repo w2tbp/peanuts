@@ -920,6 +920,11 @@ func TestRuntimeCompact(t *testing.T) {
 	if err != nil || n != 4 {
 		t.Fatalf("Compact = %d, %v", n, err)
 	}
+	if fresh, err := db.GetSession(ctx, sess.ID); err != nil || fresh.Epoch != 1 {
+		t.Fatalf("session after compact = %+v, %v", fresh, err)
+	} else {
+		sess = fresh
+	}
 	reqs := p.requests()
 	if len(reqs) != 1 || !reqs[0].Stream || reqs[0].Model != "m" || len(reqs[0].Messages) != 2 {
 		t.Fatalf("compact request = %+v", reqs)
@@ -948,13 +953,19 @@ func TestRuntimeCompact(t *testing.T) {
 	if len(active) != 3 || active[0].Content != "m5" || active[1].Content != "m6" || active[2].Role != "summary" || active[2].Content != "压缩摘要" {
 		t.Fatalf("active after first compact = %+v", active)
 	}
+	if old, _ := db.EpochMessages(ctx, sess.ID, 0); len(old) != 0 {
+		t.Fatalf("old epoch after compact = %+v", old)
+	}
 
-	// Nothing older than KeepRecent: no provider call.
+	// Nothing older than KeepRecent: no provider call and no epoch change.
 	if n2, err := rt.Compact(ctx, sess); err != nil || n2 != 0 {
 		t.Fatalf("noop Compact = %d, %v", n2, err)
 	}
 	if len(p.requests()) != 1 {
 		t.Fatalf("noop compact called provider: %d", len(p.requests()))
+	}
+	if fresh, _ := db.GetSession(ctx, sess.ID); fresh.Epoch != 1 {
+		t.Fatalf("noop compact advanced epoch to %d", fresh.Epoch)
 	}
 
 	// Second compaction folds the existing summary plus newly old messages.
@@ -962,6 +973,11 @@ func TestRuntimeCompact(t *testing.T) {
 	appendMsg("m8")
 	if n3, err := rt.Compact(ctx, sess); err != nil || n3 != 2 {
 		t.Fatalf("second Compact = %d, %v", n3, err)
+	}
+	if fresh, err := db.GetSession(ctx, sess.ID); err != nil || fresh.Epoch != 2 {
+		t.Fatalf("session after second compact = %+v, %v", fresh, err)
+	} else {
+		sess = fresh
 	}
 	reqs = p.requests()
 	if len(reqs) != 2 {
@@ -977,6 +993,9 @@ func TestRuntimeCompact(t *testing.T) {
 	active, _ = db.EpochMessages(ctx, sess.ID, sess.Epoch)
 	if len(active) != 3 || active[0].Content != "m7" || active[1].Content != "m8" || active[2].Content != "新摘要" {
 		t.Fatalf("active after second compact = %+v", active)
+	}
+	if old, _ := db.EpochMessages(ctx, sess.ID, 1); len(old) != 0 {
+		t.Fatalf("epoch 1 after second compact = %+v", old)
 	}
 	if recs := u.all(); len(recs) != 2 {
 		t.Fatalf("usage records = %d, want 2", len(recs))
@@ -1029,9 +1048,11 @@ func TestRuntimeAutoCompact(t *testing.T) {
 		reply(agent.Chunk{DeltaText: "自动摘要"}, agent.Chunk{Done: true}),
 		reply(agent.Chunk{DeltaText: "最终回复"}, agent.Chunk{Done: true}),
 	}}
+	var epochChanges []string
 	rt := agent.NewRuntime(agent.RuntimeOptions{
 		Provider: p, DefaultModel: "m", Sessions: db, HistoryLimit: 10, Logger: discard(),
-		Context: agent.ContextOptions{WindowTokens: 200, CompressAtRatio: 0.5, KeepRecent: 1},
+		Context:        agent.ContextOptions{WindowTokens: 200, CompressAtRatio: 0.5, KeepRecent: 1},
+		OnEpochChanged: func(id string, epoch int) { epochChanges = append(epochChanges, fmt.Sprintf("%s:%d", id, epoch)) },
 	})
 	res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "现在"}, nil)
 	if err != nil {
@@ -1039,6 +1060,13 @@ func TestRuntimeAutoCompact(t *testing.T) {
 	}
 	if res.Text != "最终回复" {
 		t.Fatalf("result text = %q", res.Text)
+	}
+	if len(epochChanges) != 1 || epochChanges[0] != fmt.Sprintf("%s:1", sess.ID) {
+		t.Fatalf("epoch changes = %v", epochChanges)
+	}
+	updated, err := db.GetSession(ctx, sess.ID)
+	if err != nil || updated.Epoch != 1 {
+		t.Fatalf("session after auto compact = %+v, %v", updated, err)
 	}
 	reqs := p.requests()
 	if len(reqs) != 2 {
@@ -1063,15 +1091,25 @@ func TestRuntimeAutoCompact(t *testing.T) {
 	if !strings.Contains(runMsgs[1].Content, "[早前对话摘要]\n自动摘要") || !strings.Contains(runMsgs[2].Content, "-3") || runMsgs[3].Content != "现在" {
 		t.Fatalf("chat messages after auto compact = %+v", runMsgs)
 	}
-	active, _ := db.EpochMessages(ctx, sess.ID, sess.Epoch)
+	active, _ := db.EpochMessages(ctx, sess.ID, updated.Epoch)
 	summaries := 0
+	persistedNow := false
 	for _, m := range active {
 		if m.Role == "summary" {
 			summaries++
 		}
+		if m.Role == "user" && m.Content == "现在" {
+			persistedNow = true
+		}
+		if m.Epoch != 1 {
+			t.Fatalf("active message epoch = %d: %+v", m.Epoch, m)
+		}
 	}
-	if summaries != 1 {
-		t.Fatalf("active summaries = %d: %+v", summaries, active)
+	if summaries != 1 || !persistedNow {
+		t.Fatalf("active messages = %+v", active)
+	}
+	if old, _ := db.EpochMessages(ctx, sess.ID, 0); len(old) != 0 {
+		t.Fatalf("old epoch active = %+v", old)
 	}
 }
 

@@ -44,7 +44,7 @@ func RegisterBuiltins(r *Router) {
 		Name:    "compact",
 		MinTier: auth.TierMember,
 		Usage:   "/compact",
-		Desc:    "压缩当前会话历史（旧的对话记录替换为摘要）",
+		Desc:    "压缩当前会话历史（旧对话替换为摘要，并开启新会话）",
 		Run: func(ctx context.Context, req Request, args []string) (string, error) {
 			if r.opts.Runtime == nil {
 				return "运行时不可用，无法压缩。", nil
@@ -63,7 +63,7 @@ func RegisterBuiltins(r *Router) {
 			if n == 0 {
 				return "没有可压缩的历史（当前历史条数未超过保留阈值）。", nil
 			}
-			return fmt.Sprintf("已压缩 %d 条历史记录。", n), nil
+			return fmt.Sprintf("已压缩 %d 条历史记录，并开启新会话。", n), nil
 		},
 	})
 

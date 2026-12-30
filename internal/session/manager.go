@@ -177,6 +177,20 @@ func (m *Manager) ResetEpoch(ctx context.Context, key Key) (Session, error) {
 	return updated, nil
 }
 
+// SetEpoch refreshes the cached session's epoch after runtime compaction has
+// already advanced the persisted row, so later lookups use the new epoch.
+func (m *Manager) SetEpoch(id string, epoch int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.byID[id]
+	if !ok {
+		return
+	}
+	s.Epoch = epoch
+	m.byID[id] = s
+	m.byKey[s.Key().String()] = s
+}
+
 // SetModel stores a per-session model override (empty string clears it).
 func (m *Manager) SetModel(ctx context.Context, key Key, model string) (Session, error) {
 	s, err := m.GetOrCreate(ctx, key)

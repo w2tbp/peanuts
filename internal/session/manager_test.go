@@ -158,6 +158,28 @@ func TestManagerSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestManagerSetEpoch(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	m := newManager(t, db, 4)
+	key := session.Key{ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "user-1"}
+	s, err := m.GetOrCreate(ctx, key)
+	if err != nil {
+		t.Fatalf("GetOrCreate: %v", err)
+	}
+	m.SetEpoch("no-such-id", 9)
+	m.SetEpoch(s.ID, 5)
+	if got, err := m.Get(ctx, key); err != nil || got.Epoch != 5 {
+		t.Fatalf("Get after SetEpoch = %+v, %v", got, err)
+	}
+	if got, err := m.GetByID(ctx, s.ID); err != nil || got.Epoch != 5 {
+		t.Fatalf("GetByID after SetEpoch = %+v, %v", got, err)
+	}
+	if got, err := m.GetOrCreate(ctx, key); err != nil || got.Epoch != 5 {
+		t.Fatalf("GetOrCreate after SetEpoch = %+v, %v", got, err)
+	}
+}
+
 func TestManagerQueueSerialAndParallel(t *testing.T) {
 	ctx := context.Background()
 	m := newManager(t, openDB(t), 8)

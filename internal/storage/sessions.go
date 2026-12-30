@@ -293,18 +293,31 @@ func (db *DB) EpochMessages(ctx context.Context, sessionID string, epoch int) ([
 	return out, nil
 }
 
-// CompactMessages atomically marks compactedIDs as compacted and appends a
-// role=summary message with summary text in the same epoch.
-func (db *DB) CompactMessages(ctx context.Context, channelID, sessionID string, epoch int, compactedIDs []int64, summary string) error {
+// CompactToNewEpoch atomically marks compactedIDs as compacted in the given
+// epoch, moves the remaining active messages of that epoch to epoch+1,
+// advances the session epoch and appends summary as the opening role=summary
+// message of the new epoch.
+func (db *DB) CompactToNewEpoch(ctx context.Context, channelID, sessionID string, epoch int, compactedIDs []int64, summary string) (session.Session, error) {
 	summary = strings.TrimSpace(summary)
 	if len(compactedIDs) == 0 || summary == "" {
-		return fmt.Errorf("storage: compact messages: empty input")
+		return session.Session{}, fmt.Errorf("storage: compact session: empty input")
 	}
 	tx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("storage: compact messages: %w", err)
+		return session.Session{}, fmt.Errorf("storage: compact session: %w", err)
 	}
 	defer tx.Rollback()
+	var current int
+	err = tx.QueryRowContext(ctx, `SELECT epoch FROM sessions WHERE id = ?`, sessionID).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return session.Session{}, session.ErrNotFound
+	}
+	if err != nil {
+		return session.Session{}, fmt.Errorf("storage: compact session: read epoch: %w", err)
+	}
+	if current != epoch {
+		return session.Session{}, fmt.Errorf("storage: compact session: stale epoch %d (current %d)", epoch, current)
+	}
 	args := make([]any, 0, len(compactedIDs)+2)
 	args = append(args, sessionID, epoch)
 	placeholders := make([]string, len(compactedIDs))
@@ -316,20 +329,31 @@ func (db *DB) CompactMessages(ctx context.Context, channelID, sessionID string, 
 		`UPDATE messages SET compacted = 1 WHERE session_id = ? AND epoch = ? AND compacted = 0 AND id IN (`+strings.Join(placeholders, ",")+`)`,
 		args...)
 	if err != nil {
-		return fmt.Errorf("storage: compact messages: mark: %w", err)
+		return session.Session{}, fmt.Errorf("storage: compact session: mark: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if int(n) != len(compactedIDs) {
-		return fmt.Errorf("storage: compact messages: marked %d of %d rows", n, len(compactedIDs))
+		return session.Session{}, fmt.Errorf("storage: compact session: marked %d of %d rows", n, len(compactedIDs))
 	}
+	newEpoch := epoch + 1
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE messages SET epoch = ? WHERE session_id = ? AND epoch = ? AND compacted = 0`,
+		newEpoch, sessionID, epoch); err != nil {
+		return session.Session{}, fmt.Errorf("storage: compact session: move kept: %w", err)
+	}
+	now := time.Now().Unix()
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (channel_id, session_id, epoch, role, sender_id, sender_name, content, meta_json, compacted, created_at)
 		 VALUES (?, ?, ?, 'summary', 'system', '', ?, '{}', 0, ?)`,
-		channelID, sessionID, epoch, summary, time.Now().Unix()); err != nil {
-		return fmt.Errorf("storage: compact messages: insert summary: %w", err)
+		channelID, sessionID, newEpoch, summary, now); err != nil {
+		return session.Session{}, fmt.Errorf("storage: compact session: insert summary: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET epoch = ?, updated_at = ? WHERE id = ?`, newEpoch, now, sessionID); err != nil {
+		return session.Session{}, fmt.Errorf("storage: compact session: advance epoch: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("storage: compact messages: %w", err)
+		return session.Session{}, fmt.Errorf("storage: compact session: %w", err)
 	}
-	return nil
+	return db.GetSession(ctx, sessionID)
 }

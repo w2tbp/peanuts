@@ -126,8 +126,11 @@ type RuntimeOptions struct {
 	// Tuning, when set, supplies live values for hot-reloadable knobs and is
 	// consulted per turn so admin settings changes apply without a restart.
 	Tuning func() RuntimeTuning
-	Logger *slog.Logger
-	Now    func() time.Time
+	// OnEpochChanged, when set, is called after compaction advances a
+	// session's epoch (the persisted row is already updated) so caches refresh.
+	OnEpochChanged func(sessionID string, epoch int)
+	Logger         *slog.Logger
+	Now            func() time.Time
 }
 
 // ContextOptions controls context-window budgeting and automatic compaction.
@@ -163,29 +166,30 @@ type callAcc struct {
 // Runtime assembles context, runs the streaming tool loop, persists messages
 // and records usage. It also implements command's Runtime and ModelCatalog.
 type Runtime struct {
-	provider      Provider
-	defaultModel  string
-	models        []string
-	sessions      session.Store
-	tools         tool.Registry
-	persona       persona.Loader
-	stickers      StickerCatalog
-	memory        MemoryRecaller
-	stickerLevel  func() string
-	tuning        func() RuntimeTuning
-	presets       map[string]Preset
-	defaultPreset string
-	deliverer     Deliverer
-	usage         usage.Store
-	historyLimit  int
-	maxToolIter   int
-	maxToolFiles  int
-	timeout       time.Duration
-	contextWindow int
-	compressRatio float64
-	keepRecent    int
-	log           *slog.Logger
-	now           func() time.Time
+	provider       Provider
+	defaultModel   string
+	models         []string
+	sessions       session.Store
+	tools          tool.Registry
+	persona        persona.Loader
+	stickers       StickerCatalog
+	memory         MemoryRecaller
+	stickerLevel   func() string
+	tuning         func() RuntimeTuning
+	onEpochChanged func(sessionID string, epoch int)
+	presets        map[string]Preset
+	defaultPreset  string
+	deliverer      Deliverer
+	usage          usage.Store
+	historyLimit   int
+	maxToolIter    int
+	maxToolFiles   int
+	timeout        time.Duration
+	contextWindow  int
+	compressRatio  float64
+	keepRecent     int
+	log            *slog.Logger
+	now            func() time.Time
 
 	mu     sync.Mutex
 	active map[string]*runHandle
@@ -222,30 +226,31 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		models = []string{opts.DefaultModel}
 	}
 	return &Runtime{
-		provider:      opts.Provider,
-		defaultModel:  opts.DefaultModel,
-		models:        models,
-		sessions:      opts.Sessions,
-		tools:         opts.Tools,
-		persona:       opts.Persona,
-		stickers:      opts.Stickers,
-		memory:        opts.Memory,
-		stickerLevel:  opts.StickerLevel,
-		tuning:        opts.Tuning,
-		presets:       opts.Presets,
-		defaultPreset: opts.DefaultPreset,
-		deliverer:     opts.Deliverer,
-		usage:         opts.Usage,
-		historyLimit:  opts.HistoryLimit,
-		maxToolIter:   opts.MaxToolIterations,
-		maxToolFiles:  opts.MaxToolFiles,
-		timeout:       opts.ProcessingTimeout,
-		contextWindow: ctxOpts.WindowTokens,
-		compressRatio: ctxOpts.CompressAtRatio,
-		keepRecent:    ctxOpts.KeepRecent,
-		log:           opts.Logger,
-		now:           opts.Now,
-		active:        make(map[string]*runHandle),
+		provider:       opts.Provider,
+		defaultModel:   opts.DefaultModel,
+		models:         models,
+		sessions:       opts.Sessions,
+		tools:          opts.Tools,
+		persona:        opts.Persona,
+		stickers:       opts.Stickers,
+		memory:         opts.Memory,
+		stickerLevel:   opts.StickerLevel,
+		tuning:         opts.Tuning,
+		onEpochChanged: opts.OnEpochChanged,
+		presets:        opts.Presets,
+		defaultPreset:  opts.DefaultPreset,
+		deliverer:      opts.Deliverer,
+		usage:          opts.Usage,
+		historyLimit:   opts.HistoryLimit,
+		maxToolIter:    opts.MaxToolIterations,
+		maxToolFiles:   opts.MaxToolFiles,
+		timeout:        opts.ProcessingTimeout,
+		contextWindow:  ctxOpts.WindowTokens,
+		compressRatio:  ctxOpts.CompressAtRatio,
+		keepRecent:     ctxOpts.KeepRecent,
+		log:            opts.Logger,
+		now:            opts.Now,
+		active:         make(map[string]*runHandle),
 	}
 }
 
@@ -381,9 +386,12 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	r.loadHistory(runCtx, req, &messages)
 	messages = append(messages, Message{Role: "user", Content: req.Text})
 	if r.sessions != nil && r.shouldCompact(messages) {
-		if n, cerr := r.Compact(runCtx, sess); cerr != nil {
+		updated, n, cerr := r.compact(runCtx, sess)
+		if cerr != nil {
 			r.log.Warn("auto compact failed", "session", sess.ID, "err", cerr)
 		} else if n > 0 {
+			sess = updated
+			req.Session = updated
 			messages = []Message{{Role: "system", Content: system}}
 			r.loadHistory(runCtx, req, &messages)
 			messages = append(messages, Message{Role: "user", Content: req.Text})
@@ -781,33 +789,39 @@ const summarizeSystemPrompt = "你是对话摘要器。请把提供的对话历�
 
 // Compact replaces the oldest regular messages (beyond KeepRecent) and any
 // existing active summary with a fresh summary generated by the session's
-// model. It returns the number of regular messages that were compacted.
+// model, opening a new epoch with the summary and the kept messages. It
+// returns the number of regular messages that were compacted.
 func (r *Runtime) Compact(ctx context.Context, sess session.Session) (int, error) {
+	_, n, err := r.compact(ctx, sess)
+	return n, err
+}
+
+func (r *Runtime) compact(ctx context.Context, sess session.Session) (session.Session, int, error) {
 	if r.sessions == nil {
-		return 0, errors.New("agent: session store unavailable")
+		return sess, 0, errors.New("agent: session store unavailable")
 	}
 	if r.provider == nil {
-		return 0, ErrNotConfigured
+		return sess, 0, ErrNotConfigured
 	}
 	model := r.modelFor(sess)
 	if model == "" {
-		return 0, ErrNotConfigured
+		return sess, 0, ErrNotConfigured
 	}
 	all, err := r.sessions.EpochMessages(ctx, sess.ID, sess.Epoch)
 	if err != nil {
-		return 0, err
+		return sess, 0, err
 	}
 	keepRecent := r.currentTuning().Context.KeepRecent
 	summary, regular := splitHistory(all)
 	if len(regular) <= keepRecent {
-		return 0, nil
+		return sess, 0, nil
 	}
 	older := regular[:len(regular)-keepRecent]
 	transcript := buildCompactTranscript(summary, older)
 	start := r.now()
 	text, u, err := r.summarize(ctx, model, transcript)
 	if err != nil {
-		return 0, err
+		return sess, 0, err
 	}
 	ids := make([]int64, 0, len(older)+1)
 	for _, m := range older {
@@ -816,8 +830,9 @@ func (r *Runtime) Compact(ctx context.Context, sess session.Session) (int, error
 	if summary != nil {
 		ids = append(ids, summary.ID)
 	}
-	if err := r.sessions.CompactMessages(ctx, sess.ChannelID, sess.ID, sess.Epoch, ids, text); err != nil {
-		return 0, err
+	updated, err := r.sessions.CompactToNewEpoch(ctx, sess.ChannelID, sess.ID, sess.Epoch, ids, text)
+	if err != nil {
+		return sess, 0, err
 	}
 	if r.usage != nil {
 		rec := usage.Record{
@@ -835,8 +850,11 @@ func (r *Runtime) Compact(ctx context.Context, sess session.Session) (int, error
 			r.log.Warn("record compact usage failed", "session", sess.ID, "err", err)
 		}
 	}
-	r.log.Info("session compacted", "session", sess.ID, "compacted", len(older), "kept", keepRecent)
-	return len(older), nil
+	if r.onEpochChanged != nil {
+		r.onEpochChanged(updated.ID, updated.Epoch)
+	}
+	r.log.Info("session compacted", "session", updated.ID, "compacted", len(older), "kept", keepRecent, "epoch", updated.Epoch)
+	return updated, len(older), nil
 }
 
 func (r *Runtime) summarize(ctx context.Context, model, transcript string) (string, Usage, error) {

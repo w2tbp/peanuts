@@ -82,7 +82,9 @@ type Store interface {
 	// EpochMessages returns all active (not compacted) messages of an epoch in
 	// chronological order.
 	EpochMessages(ctx context.Context, sessionID string, epoch int) ([]Message, error)
-	// CompactMessages atomically marks compactedIDs as compacted and appends a
-	// role=summary message with summary text in the same epoch.
-	CompactMessages(ctx context.Context, channelID, sessionID string, epoch int, compactedIDs []int64, summary string) error
+	// CompactToNewEpoch atomically marks compactedIDs as compacted in the given
+	// epoch, moves the remaining active messages of that epoch to epoch+1,
+	// advances the session epoch and appends summary as the opening
+	// role=summary message of the new epoch. It returns the updated session.
+	CompactToNewEpoch(ctx context.Context, channelID, sessionID string, epoch int, compactedIDs []int64, summary string) (Session, error)
 }

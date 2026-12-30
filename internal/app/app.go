@@ -356,6 +356,9 @@ func New(ctx context.Context, opts Options) (*App, error) {
 				},
 			}
 		},
+		OnEpochChanged: func(sessionID string, epoch int) {
+			a.sessions.SetEpoch(sessionID, epoch)
+		},
 		Logger: log,
 	}
 	rtOpts.Memory = a.memoryMgr

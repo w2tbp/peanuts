@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -213,7 +214,7 @@ func TestUsageAndMeta(t *testing.T) {
 	}
 }
 
-func TestCompactMessages(t *testing.T) {
+func TestCompactToNewEpoch(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
 	sess, err := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
@@ -228,40 +229,72 @@ func TestCompactMessages(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, nil, "summary"); err == nil {
+	if _, err := db.CompactToNewEpoch(ctx, "qq-main", sess.ID, 0, nil, "summary"); err == nil {
 		t.Fatal("empty compactedIDs must error")
 	}
-	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, ids[:2], "   "); err == nil {
+	if _, err := db.CompactToNewEpoch(ctx, "qq-main", sess.ID, 0, ids[:2], "   "); err == nil {
 		t.Fatal("empty summary must error")
 	}
-	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, ids[:2], "  第一段摘要  "); err != nil {
-		t.Fatalf("CompactMessages: %v", err)
+	if _, err := db.CompactToNewEpoch(ctx, "qq-main", "missing", 0, ids[:2], "summary"); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("missing session err = %v, want ErrNotFound", err)
 	}
-	active, err := db.EpochMessages(ctx, sess.ID, 0)
+	updated, err := db.CompactToNewEpoch(ctx, "qq-main", sess.ID, 0, ids[:2], "  第一段摘要  ")
+	if err != nil {
+		t.Fatalf("CompactToNewEpoch: %v", err)
+	}
+	if updated.Epoch != 1 {
+		t.Fatalf("updated epoch = %d, want 1", updated.Epoch)
+	}
+	oldActive, err := db.EpochMessages(ctx, sess.ID, 0)
+	if err != nil || len(oldActive) != 0 {
+		t.Fatalf("old epoch active = %+v, %v", oldActive, err)
+	}
+	active, err := db.EpochMessages(ctx, sess.ID, 1)
 	if err != nil {
 		t.Fatalf("EpochMessages: %v", err)
 	}
 	if len(active) != 3 || active[0].Content != "m3" || active[1].Content != "m4" || active[2].Role != "summary" || active[2].Content != "第一段摘要" {
 		t.Fatalf("active after compact = %+v", active)
 	}
-	recent, err := db.RecentMessages(ctx, sess.ID, 0, 10)
+	for _, m := range active {
+		if m.Epoch != 1 {
+			t.Fatalf("active message epoch = %d, want 1: %+v", m.Epoch, m)
+		}
+	}
+	recent, err := db.RecentMessages(ctx, sess.ID, 1, 10)
 	if err != nil {
 		t.Fatalf("RecentMessages: %v", err)
 	}
 	if len(recent) != 3 || recent[0].Content != "m3" || recent[2].Role != "summary" {
 		t.Fatalf("recent after compact = %+v", recent)
 	}
-	// Re-compacting an already compacted row must roll back the whole txn.
-	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, []int64{ids[0], ids[2]}, "第二段摘要"); err == nil {
-		t.Fatal("compacting stale id must fail")
+	// Compacting against a stale epoch must roll back the whole txn.
+	if _, err := db.CompactToNewEpoch(ctx, "qq-main", sess.ID, 0, []int64{ids[0], ids[2]}, "第二段摘要"); err == nil {
+		t.Fatal("stale epoch compact must fail")
 	}
-	active, _ = db.EpochMessages(ctx, sess.ID, 0)
+	active, _ = db.EpochMessages(ctx, sess.ID, 1)
 	if len(active) != 3 || active[2].Content != "第一段摘要" {
 		t.Fatalf("failed compact must not mutate state: %+v", active)
 	}
+	// Compacting an already compacted row must also roll back the whole txn.
+	if _, err := db.CompactToNewEpoch(ctx, "qq-main", sess.ID, 1, []int64{ids[0], active[0].ID}, "第二段摘要"); err == nil {
+		t.Fatal("compacting stale id must fail")
+	}
+	next, err := db.CompactToNewEpoch(ctx, "qq-main", sess.ID, 1, []int64{active[0].ID, active[2].ID}, "第二段摘要")
+	if err != nil || next.Epoch != 2 {
+		t.Fatalf("second CompactToNewEpoch = %+v, %v", next, err)
+	}
+	oldActive, _ = db.EpochMessages(ctx, sess.ID, 1)
+	if len(oldActive) != 0 {
+		t.Fatalf("epoch 1 active after second compact = %+v", oldActive)
+	}
+	active2, _ := db.EpochMessages(ctx, sess.ID, 2)
+	if len(active2) != 2 || active2[0].Content != "m4" || active2[1].Role != "summary" || active2[1].Content != "第二段摘要" {
+		t.Fatalf("active after second compact = %+v", active2)
+	}
 	all, _ := db.ListMessages(ctx, sess.ID, 0)
-	if len(all) != 5 {
-		t.Fatalf("ListMessages len = %d, want 5", len(all))
+	if len(all) != 6 {
+		t.Fatalf("ListMessages len = %d, want 6", len(all))
 	}
 	compacted := 0
 	for _, m := range all {
@@ -269,7 +302,7 @@ func TestCompactMessages(t *testing.T) {
 			compacted++
 		}
 	}
-	if compacted != 2 {
-		t.Fatalf("compacted rows = %d, want 2", compacted)
+	if compacted != 4 {
+		t.Fatalf("compacted rows = %d, want 4", compacted)
 	}
 }

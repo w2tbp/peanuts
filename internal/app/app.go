@@ -26,6 +26,7 @@ import (
 	"peanuts/internal/interaction"
 	"peanuts/internal/kernel"
 	"peanuts/internal/media"
+	"peanuts/internal/memory"
 	"peanuts/internal/persona"
 	"peanuts/internal/pipeline"
 	"peanuts/internal/server"
@@ -69,6 +70,7 @@ type App struct {
 	provider       *agent.OpenAI
 	visionProv     *agent.OpenAI
 	mediaMgr       *media.Manager
+	memoryMgr      *memory.Service
 	prompts        *interaction.Manager
 	interceptDedup *pipeline.Dedup
 	sessions       *session.Manager
@@ -239,6 +241,29 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Log:               log,
 	})
 	stickerLib := sticker.New(resolveStickerDir(opts.DataDir, cfg.Stickers.Dir))
+	if cfg.Memory.Enabled {
+		var embedder memory.Embedder
+		if ec := cfg.Memory.Embedder; ec.Type == "openai-compatible" {
+			embedder = memory.NewOpenAIEmbedder(memory.EmbedderOptions{
+				BaseURL: ec.BaseURL,
+				APIKey:  ec.APIKey,
+				Model:   ec.Model,
+				Dims:    ec.Dims,
+				Logger:  log,
+			})
+		}
+		a.memoryMgr = memory.NewService(memory.Options{
+			Store:    db,
+			Sessions: db,
+			Embedder: embedder,
+			TopK:     cfg.Memory.Retrieval.TopK,
+			RRFK:     cfg.Memory.Retrieval.RRFK,
+			Enabled: func() bool {
+				return a.cfgMgr.Current().Config().Memory.Enabled
+			},
+			Logger: log,
+		})
+	}
 	a.prompts = interaction.NewManager(interaction.Options{
 		Sender:          a,
 		QuestionTimeout: cfg.Tools.AskQuestion.Timeout.D(),
@@ -255,6 +280,9 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	tools.Register(tool.AskQuestion{Asker: a.prompts})
 	tools.Register(tool.Approval{Approver: a.prompts})
 	tools.Register(tool.StickerSend{Catalog: stickerLib})
+	if a.memoryMgr != nil {
+		tools.Register(tool.Recall{Recaller: a.memoryMgr})
+	}
 	if visionDescriber != nil {
 		tools.Register(tool.DescribeImage{
 			MediaRoot: filepath.Join(opts.DataDir, "media"),
@@ -266,7 +294,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		MaxQueue: cfg.Agent.MaxQueue,
 		Logger:   log,
 	})
-	a.runtime = agent.NewRuntime(agent.RuntimeOptions{
+	rtOpts := agent.RuntimeOptions{
 		Provider:     prov,
 		DefaultModel: cfg.LLM.DefaultModel,
 		Models:       providerModels(cfg),
@@ -291,7 +319,11 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		MaxToolFiles:      cfg.Tools.SendFile.MaxFiles,
 		ProcessingTimeout: cfg.Agent.ProcessingTimeout.D(),
 		Logger:            log,
-	})
+	}
+	if a.memoryMgr != nil {
+		rtOpts.Memory = a.memoryMgr
+	}
+	a.runtime = agent.NewRuntime(rtOpts)
 
 	a.commands = command.NewRouter(command.Options{
 		Sessions: a.sessions,
@@ -667,6 +699,13 @@ func (a *App) Run(ctx context.Context) error {
 		defer a.wg.Done()
 		a.mediaMgr.CleanupLoop(runCtx, time.Hour)
 	}()
+	if a.memoryMgr != nil {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.memoryMgr.Run(runCtx, 10*time.Minute)
+		}()
+	}
 
 	<-runCtx.Done()
 	a.chMu.Lock()

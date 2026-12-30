@@ -263,6 +263,9 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			MsgID:       msgID,
 			Attachments: ev.Attachments,
 		}, nil)
+		if a.memoryMgr != nil {
+			a.memoryMgr.EnqueueBackfill(sid)
+		}
 		if err != nil {
 			if jobCtx.Err() != nil || ctx.Err() != nil {
 				return nil
@@ -342,6 +345,9 @@ func (a *App) RecordGroupMessage(ctx context.Context, m *pipeline.Message) error
 		Content:    m.Ev.Text,
 		MsgID:      msgID,
 	})
+	if err == nil && a.memoryMgr != nil {
+		a.memoryMgr.EnqueueBackfill(sess.ID)
+	}
 	return err
 }
 

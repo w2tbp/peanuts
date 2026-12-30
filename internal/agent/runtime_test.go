@@ -14,6 +14,7 @@ import (
 	"peanuts/internal/agent"
 	"peanuts/internal/auth"
 	"peanuts/internal/channel"
+	"peanuts/internal/memory"
 	"peanuts/internal/persona"
 	"peanuts/internal/session"
 	"peanuts/internal/storage"
@@ -1092,5 +1093,151 @@ func TestRuntimeStickerOverviewFollowsLevel(t *testing.T) {
 	sys = runTurn(sess)
 	if !strings.Contains(sys, "[梗图库]\n分类概览：开心（2 张）") {
 		t.Fatalf("active system prompt missing sticker overview: %q", sys)
+	}
+}
+
+type fakeMemory struct {
+	mu      sync.Mutex
+	queries []memory.Query
+	res     memory.Result
+	err     error
+}
+
+func (f *fakeMemory) Recall(ctx context.Context, q memory.Query) (memory.Result, error) {
+	f.mu.Lock()
+	f.queries = append(f.queries, q)
+	res, err := f.res, f.err
+	f.mu.Unlock()
+	return res, err
+}
+
+func (f *fakeMemory) queryList() []memory.Query {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]memory.Query(nil), f.queries...)
+}
+
+func TestRuntimeMemoryPromptInjection(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, err := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	at := time.Date(2026, 4, 5, 6, 7, 0, 0, time.UTC)
+	fm := &fakeMemory{res: memory.Result{
+		Mode: memory.ModeKeyword,
+		Hits: []memory.Hit{{
+			Chunk:   memory.Chunk{ID: 1, Text: "小明：我喜欢吃草莓蛋糕\n助手：记住啦", CreatedAt: at},
+			Sources: []string{memory.SourceKeyword},
+		}},
+	}}
+	p := &fakeProvider{name: "fake", script: []chatFunc{reply(
+		agent.Chunk{DeltaText: "草莓蛋糕"},
+		agent.Chunk{Done: true, Finish: "stop"},
+	)}}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "deepseek-chat", Models: []string{"deepseek-chat"},
+		Sessions: db, Persona: fakePersona{prompt: persona.Prompt{System: "你是测试人格"}},
+		Memory: fm, HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+	res, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "u1", SenderName: "小明", Tier: auth.TierMember, Text: "我喜欢吃什么？", Stream: true,
+	}, &sinkRec{})
+	if err != nil || res.Text != "草莓蛋糕" {
+		t.Fatalf("Run = %+v, %v", res, err)
+	}
+	qs := fm.queryList()
+	if len(qs) != 1 {
+		t.Fatalf("recall calls = %d", len(qs))
+	}
+	want := memory.Query{ChannelID: "qq-main", Scope: channel.ScopeC2C, PeerID: "u1", Text: "我喜欢吃什么？"}
+	if qs[0] != want {
+		t.Errorf("recall query = %+v, want %+v", qs[0], want)
+	}
+	reqs := p.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("provider calls = %d", len(reqs))
+	}
+	sys := reqs[0].Messages[0].Content
+	mi := strings.Index(sys, "<memory>")
+	ci := strings.Index(sys, "[当前会话]")
+	if mi < 0 || ci < 0 || mi > ci {
+		t.Fatalf("memory block should appear before [当前会话]: %q", sys)
+	}
+	if !strings.Contains(sys, "</memory>") || !strings.Contains(sys, "我喜欢吃草莓蛋糕 / 助手：记住啦") {
+		t.Errorf("memory block content = %q", sys)
+	}
+	if !strings.HasPrefix(sys, "你是测试人格") {
+		t.Errorf("memory block should not replace persona: %q", sys)
+	}
+	if len(reqs[0].Messages) != 2 || reqs[0].Messages[1].Role != "user" || reqs[0].Messages[1].Content != "我喜欢吃什么？" {
+		t.Errorf("messages = %+v", reqs[0].Messages)
+	}
+}
+
+func TestRuntimeMemoryErrorAndEmptyOmitted(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, err := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeGroup, "g1")
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	var logBuf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	run := func(fm *fakeMemory) (string, error) {
+		p := &fakeProvider{name: "fake", script: []chatFunc{reply(agent.Chunk{DeltaText: "ok"}, agent.Chunk{Done: true})}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{
+			Provider: p, DefaultModel: "m", Models: []string{"m"}, Sessions: db,
+			Persona: fakePersona{prompt: persona.Prompt{System: "人格"}},
+			Memory:  fm, HistoryLimit: 10, MaxToolIterations: 2, ProcessingTimeout: time.Minute, Logger: logger,
+		})
+		if _, err := rt.Run(ctx, agent.RunRequest{
+			Session: sess, SenderID: "u1", SenderName: "小明", Tier: auth.TierMember, Text: "在吗",
+		}, &sinkRec{}); err != nil {
+			return "", err
+		}
+		reqs := p.requests()
+		if len(reqs) == 0 {
+			return "", nil
+		}
+		return reqs[0].Messages[0].Content, nil
+	}
+
+	// recall error is tolerated and does not inject a block
+	sys, err := run(&fakeMemory{err: errors.New("store exploded")})
+	if err != nil {
+		t.Fatalf("Run with failing memory: %v", err)
+	}
+	if strings.Contains(sys, "<memory>") {
+		t.Errorf("failed recall should not inject memory: %q", sys)
+	}
+	if !strings.Contains(logBuf.String(), "memory recall failed") {
+		t.Errorf("expected warning log, got %q", logBuf.String())
+	}
+	// empty hits, disabled and no-peer results inject nothing either
+	for _, res := range []memory.Result{
+		{},
+		{Disabled: true, Hits: []memory.Hit{{Chunk: memory.Chunk{Text: "x"}}}},
+		{NoPeer: true, Hits: []memory.Hit{{Chunk: memory.Chunk{Text: "x"}}}},
+	} {
+		logBuf.Reset()
+		sys, err := run(&fakeMemory{res: res})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if strings.Contains(sys, "<memory>") {
+			t.Errorf("result %+v should not inject memory: %q", res, sys)
+		}
+	}
+	// group scope is forwarded to recall as-is
+	fm := &fakeMemory{}
+	if _, err := run(fm); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	qs := fm.queryList()
+	if len(qs) != 1 || qs[0].Scope != channel.ScopeGroup || qs[0].PeerID != "g1" {
+		t.Errorf("group recall query = %+v", qs)
 	}
 }

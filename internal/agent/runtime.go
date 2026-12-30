@@ -14,6 +14,7 @@ import (
 
 	"peanuts/internal/auth"
 	"peanuts/internal/channel"
+	"peanuts/internal/memory"
 	"peanuts/internal/persona"
 	"peanuts/internal/session"
 	"peanuts/internal/tool"
@@ -81,6 +82,12 @@ type StickerCatalog interface {
 	Overview() string
 }
 
+// MemoryRecaller is implemented by memory.Service; recalled snippets are
+// injected into the system prompt each turn.
+type MemoryRecaller interface {
+	Recall(ctx context.Context, q memory.Query) (memory.Result, error)
+}
+
 type RuntimeOptions struct {
 	Provider     Provider
 	DefaultModel string
@@ -89,6 +96,7 @@ type RuntimeOptions struct {
 	Tools        tool.Registry
 	Persona      persona.Loader
 	Stickers     StickerCatalog
+	Memory       MemoryRecaller
 	// StickerLevel returns the current rules.sticker_level (off|quiet|normal|
 	// active); it is read per turn so admin changes apply without restart.
 	StickerLevel func() string
@@ -135,6 +143,7 @@ type Runtime struct {
 	tools         tool.Registry
 	persona       persona.Loader
 	stickers      StickerCatalog
+	memory        MemoryRecaller
 	stickerLevel  func() string
 	presets       map[string]Preset
 	defaultPreset string
@@ -192,6 +201,7 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		tools:         opts.Tools,
 		persona:       opts.Persona,
 		stickers:      opts.Stickers,
+		memory:        opts.Memory,
 		stickerLevel:  opts.StickerLevel,
 		presets:       opts.Presets,
 		defaultPreset: opts.DefaultPreset,
@@ -915,6 +925,24 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 		if ov := strings.TrimSpace(r.stickers.Overview()); ov != "" {
 			b.WriteString("\n\n[梗图库]\n")
 			b.WriteString(ov)
+		}
+	}
+	if r.memory != nil {
+		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		res, err := r.memory.Recall(mctx, memory.Query{
+			ChannelID: req.Session.ChannelID,
+			Scope:     req.Session.Scope,
+			PeerID:    req.Session.PeerID,
+			Text:      req.Text,
+		})
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				r.log.Warn("memory recall failed", "session", req.Session.ID, "err", err)
+			}
+		} else if block := memory.PromptBlock(res); block != "" {
+			b.WriteString("\n\n")
+			b.WriteString(block)
 		}
 	}
 	b.WriteString("\n\n[当前会话]\n")

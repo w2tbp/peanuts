@@ -615,6 +615,14 @@ type Manager interface {
 
 **隐私边界（硬不变量）**：召回只认同 `(channel_id, scope, peer_id)` 且 `status=active` 的记录；`scope=global` 的跨群事实必须显式标记 `shared=true`；解析不出归属的 chunk 只进索引、永不可召回；`/forget` 按人三档：断链（默认，不再提起，数据保留可恢复）/ 归档留快照 / 彻底删除（二次确认）。
 
+**P1 实现要点（v1）**：
+
+- **切片**：只取 `user`/`assistant`/`context` 三种角色（`tool`/`summary`/`system` 不入记忆）；`user` 消息开启新 chunk，`context` 在已有非 context 内容时另起一块，`assistant` 跟随当前回合；消息间隔超过 30 分钟或单块超过 1200 字时切分；标签为 `助手`、`群友(昵称/ID)`、用户昵称/ID/`对方`。
+- **增量回填**：每个会话以 `max(seq_end)` 为游标，只切新增消息；回合结束与群上下文写入后投递回填提示，worker 每 10 分钟兜底全量扫描并补齐缺失/过期向量；归属不完整的会话写入 `status='unattributed'`（仅入索引，永不可召回）。
+- **关键词档**：查询抽取小写关键词（2–24 字，最多 8 个；超过 6 字的中文长句按常见虚词切分），≥3 字的词走 FTS5 trigram 短语并 AND，短词走转义后的 `LIKE`；全库或无可走 FTS 的词时统一 `LIKE`。
+- **混合档**：查询向量与按 peer 流式扫描的 active chunk 余弦匹配；仅比较 `embed_model` 与 `dims` 一致的向量，低于 `VectorFloor=0.45` 丢弃；关键词与向量两条排名经 RRF（k=60）融合，同分取较新 chunk。embedder 失败自动降级关键词档并只告警一次，恢复后下次召回自动回到 hybrid。
+- **召回出口**：`recall` 工具返回带时间与来源（关键词/语义/关键词+语义）的片段，总长限 3000 字；系统提示在 `[当前会话]` 之前注入 `<memory>` 块（限 2000 字，换行折叠为 ` / `），无命中/禁用/无归属时不注入；`recall` 工具要求模型使用 2–6 个词的简短关键词并禁止编造。
+
 ### 5.8 persona（人格）
 
 - 文件化：`persona/direct.md`（私聊）、`persona/group.md`（群聊）、`persona/lessons/*.md`（按文件名排序拼接）、`persona/worldbook/*.md`（命中才注入，P2）、`persona/sticker-levels.md`（四档积极度改写，P1）。

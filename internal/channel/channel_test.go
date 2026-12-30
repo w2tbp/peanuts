@@ -1,0 +1,371 @@
+package channel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestSplitMarkdownBasics(t *testing.T) {
+	if got := SplitMarkdown("  ", 100); got != nil {
+		t.Errorf("empty text should yield nil, got %v", got)
+	}
+	if got := SplitMarkdown("hello", 100); len(got) != 1 || got[0] != "hello" {
+		t.Errorf("short text: %v", got)
+	}
+}
+
+func TestSplitMarkdownFenceBalanced(t *testing.T) {
+	code := "```go\n" + strings.Repeat("fmt.Println(\"hello world\")\n", 12) + "```"
+	text := "intro paragraph\n\n" + code + "\n\noutro paragraph"
+	const limit = 120
+	chunks := SplitMarkdown(text, limit)
+	if len(chunks) < 2 {
+		t.Fatalf("expected multiple chunks, got %d", len(chunks))
+	}
+	var codeChunks int
+	for i, c := range chunks {
+		if runeLen(c) > limit {
+			t.Errorf("chunk %d exceeds limit: %d > %d", i, runeLen(c), limit)
+		}
+		if strings.Count(c, "```")%2 != 0 {
+			t.Errorf("chunk %d has unbalanced fences:\n%s", i, c)
+		}
+		if strings.Contains(c, "```") {
+			codeChunks++
+			if !strings.HasPrefix(c, "```") || !strings.HasSuffix(c, "```") {
+				t.Errorf("code chunk %d not wrapped in fences:\n%s", i, c)
+			}
+		}
+	}
+	if codeChunks < 2 {
+		t.Errorf("expected code block to be split into >=2 chunks, got %d", codeChunks)
+	}
+	// All code lines must survive.
+	var joined strings.Builder
+	for _, c := range chunks {
+		joined.WriteString(c)
+		joined.WriteString("\n")
+	}
+	if !strings.Contains(joined.String(), "intro paragraph") || !strings.Contains(joined.String(), "outro paragraph") {
+		t.Errorf("paragraph text lost")
+	}
+	if got := strings.Count(joined.String(), "fmt.Println"); got != 12 {
+		t.Errorf("code lines lost: %d", got)
+	}
+}
+
+func TestSplitMarkdownUnterminatedFence(t *testing.T) {
+	text := "```python\n" + strings.Repeat("print(1234567890)\n", 10)
+	chunks := SplitMarkdown(text, 80)
+	for i, c := range chunks {
+		if strings.Count(c, "```")%2 != 0 {
+			t.Errorf("chunk %d unclosed:\n%s", i, c)
+		}
+	}
+}
+
+func TestSplitMarkdownTableRepeatsHeader(t *testing.T) {
+	rows := []string{"| 1 | alpha |", "| 2 | beta |", "| 3 | gamma |", "| 4 | delta |", "| 5 | epsilon |", "| 6 | zeta |"}
+	text := "| id | name |\n|---|---|\n" + strings.Join(rows, "\n")
+	const limit = 60
+	chunks := SplitMarkdown(text, limit)
+	if len(chunks) < 2 {
+		t.Fatalf("expected table split, got %d chunks: %v", len(chunks), chunks)
+	}
+	for i, c := range chunks {
+		if runeLen(c) > limit {
+			t.Errorf("chunk %d too long: %d", i, runeLen(c))
+		}
+		if !strings.HasPrefix(c, "| id | name |\n|---|---|") {
+			t.Errorf("chunk %d lost table header:\n%s", i, c)
+		}
+	}
+}
+
+func TestSplitMarkdownLongParagraph(t *testing.T) {
+	para := strings.Repeat("今天天气很好，我们去公园散步吧。", 30)
+	const limit = 100
+	chunks := SplitMarkdown(para, limit)
+	if len(chunks) < 2 {
+		t.Fatalf("expected splits, got %d", len(chunks))
+	}
+	total := 0
+	for i, c := range chunks {
+		if runeLen(c) > limit {
+			t.Errorf("chunk %d too long: %d", i, runeLen(c))
+		}
+		total += runeLen(c)
+	}
+	if total != runeLen(para) {
+		t.Errorf("chars lost: %d != %d", total, runeLen(para))
+	}
+}
+
+type fakeAdapter struct {
+	mu   sync.Mutex
+	sent []Outbound
+	fail func(Outbound) error
+	caps Capabilities
+}
+
+func (f *fakeAdapter) ID() string { return "fake" }
+func (f *fakeAdapter) Start(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+func (f *fakeAdapter) Events() <-chan Event { return nil }
+func (f *fakeAdapter) Send(_ context.Context, msg Outbound) (Receipt, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil {
+		if err := f.fail(msg); err != nil {
+			return Receipt{}, err
+		}
+	}
+	f.sent = append(f.sent, msg)
+	return Receipt{PlatformMsgID: fmt.Sprintf("out-%d", len(f.sent)), SentAt: time.Now()}, nil
+}
+func (f *fakeAdapter) Capabilities() Capabilities { return f.caps }
+func (f *fakeAdapter) Health() Health             { return Health{State: "connected"} }
+
+func (f *fakeAdapter) snapshot() []Outbound {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Outbound(nil), f.sent...)
+}
+
+func newTestDispatcher(caps Capabilities, opts DispatcherOptions) (*Dispatcher, *fakeAdapter) {
+	fa := &fakeAdapter{caps: caps}
+	return NewDispatcher(fa, opts), fa
+}
+
+func TestDispatcherSeqAndActiveFallback(t *testing.T) {
+	d, fa := newTestDispatcher(Capabilities{Markdown: true, MaxTextLen: 1000}, DispatcherOptions{})
+	ctx := context.Background()
+	scope, peer, msgID := ScopeGroup, "G1", "m1"
+	d.Remember(scope, peer, ReplyRef{MsgID: msgID})
+
+	// 1: explicit anchor -> seq 1
+	ref := ReplyRef{MsgID: msgID}
+	r, err := d.Send(ctx, Outbound{Scope: scope, PeerID: peer, Kind: OutKindText, Text: "one", ReplyTo: &ref})
+	if err != nil || len(r) != 1 || !r[0].Passive || r[0].Seq != 1 {
+		t.Fatalf("explicit reply: %+v err=%v", r, err)
+	}
+	// 2: no ReplyTo -> cached anchor -> seq 2
+	r, err = d.Send(ctx, Outbound{Scope: scope, PeerID: peer, Kind: OutKindText, Text: "two"})
+	if err != nil || !r[0].Passive || r[0].Seq != 2 {
+		t.Fatalf("cached reply: %+v err=%v", r, err)
+	}
+	// 3..5: explicit anchor continues numbering
+	for want := 3; want <= 5; want++ {
+		r, err = d.Send(ctx, Outbound{Scope: scope, PeerID: peer, Kind: OutKindText, Text: "more", ReplyTo: &ref})
+		if err != nil || !r[0].Passive || r[0].Seq != want {
+			t.Fatalf("reply %d: %+v err=%v", want, r, err)
+		}
+	}
+	// 6: limiter exhausted -> active push (no ReplyTo)
+	r, err = d.Send(ctx, Outbound{Scope: scope, PeerID: peer, Kind: OutKindText, Text: "active", ReplyTo: &ref})
+	if err != nil || r[0].Passive || r[0].Seq != 0 {
+		t.Fatalf("active fallback: %+v err=%v", r, err)
+	}
+	sent := fa.snapshot()
+	if len(sent) != 6 {
+		t.Fatalf("sent %d", len(sent))
+	}
+	if sent[5].ReplyTo != nil {
+		t.Errorf("active push must not carry ReplyTo, got %+v", sent[5].ReplyTo)
+	}
+	for i := 0; i < 5; i++ {
+		if sent[i].ReplyTo == nil || sent[i].ReplyTo.MsgID != msgID || sent[i].ReplyTo.Seq != i+1 {
+			t.Errorf("sent[%d] anchor = %+v", i, sent[i].ReplyTo)
+		}
+	}
+}
+
+func TestDispatcherRejectedFallsBackToNewerAnchor(t *testing.T) {
+	d, fa := newTestDispatcher(Capabilities{Markdown: true}, DispatcherOptions{})
+	fa.fail = func(m Outbound) error {
+		if m.ReplyTo != nil && m.ReplyTo.MsgID == "old" {
+			return fmt.Errorf("%w: expired", ErrPassiveReplyRejected)
+		}
+		return nil
+	}
+	ctx := context.Background()
+	scope, peer := ScopeGroup, "G1"
+	d.Remember(scope, peer, ReplyRef{MsgID: "old"})
+	d.Remember(scope, peer, ReplyRef{MsgID: "new"})
+
+	ref := ReplyRef{MsgID: "old"}
+	r, err := d.Send(ctx, Outbound{Scope: scope, PeerID: peer, Kind: OutKindText, Text: "hello", ReplyTo: &ref})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if !r[0].Passive || r[0].Seq != 1 {
+		t.Fatalf("receipt = %+v", r[0])
+	}
+	sent := fa.snapshot()
+	if len(sent) != 1 || sent[0].ReplyTo.MsgID != "new" || sent[0].ReplyTo.Seq != 1 {
+		t.Fatalf("sent = %+v", sent)
+	}
+	// Old anchor is now marked failed; a subsequent cached send must use "new" seq 2.
+	r, err = d.Send(ctx, Outbound{Scope: scope, PeerID: peer, Kind: OutKindText, Text: "again"})
+	if err != nil || !r[0].Passive || r[0].Seq != 2 {
+		t.Fatalf("second send: %+v err=%v", r, err)
+	}
+	sent = fa.snapshot()
+	if sent[1].ReplyTo.MsgID != "new" || sent[1].ReplyTo.Seq != 2 {
+		t.Errorf("second sent = %+v", sent[1].ReplyTo)
+	}
+}
+
+func TestDispatcherAllRejectedFallsToActive(t *testing.T) {
+	d, fa := newTestDispatcher(Capabilities{Markdown: true}, DispatcherOptions{})
+	fa.fail = func(m Outbound) error {
+		if m.ReplyTo != nil {
+			return fmt.Errorf("%w: gone", ErrPassiveReplyRejected)
+		}
+		return nil
+	}
+	ctx := context.Background()
+	d.Remember(ScopeC2C, "U1", ReplyRef{MsgID: "m1"})
+	ref := ReplyRef{MsgID: "m1"}
+	r, err := d.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindText, Text: "hi", ReplyTo: &ref})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if r[0].Passive {
+		t.Errorf("expected active push, got passive %+v", r[0])
+	}
+	sent := fa.snapshot()
+	if len(sent) != 1 || sent[0].ReplyTo != nil {
+		t.Errorf("sent = %+v", sent)
+	}
+}
+
+func TestDispatcherChunksShareAnchorSeq(t *testing.T) {
+	d, fa := newTestDispatcher(Capabilities{Markdown: true, MaxTextLen: 12}, DispatcherOptions{ChunkLimit: 100})
+	ctx := context.Background()
+	d.Remember(ScopeC2C, "U1", ReplyRef{MsgID: "m1"})
+	ref := ReplyRef{MsgID: "m1"}
+	text := strings.Repeat("abcdefghij", 4) // 40 runes -> chunks of <= 12
+	r, err := d.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindMarkdown, Text: text, ReplyTo: &ref})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if len(r) < 3 {
+		t.Fatalf("expected >=3 chunks, got %d", len(r))
+	}
+	for i, rec := range r {
+		if !rec.Passive || rec.Seq != i+1 {
+			t.Errorf("receipt[%d] = %+v", i, rec)
+		}
+	}
+	sent := fa.snapshot()
+	for i, m := range sent {
+		if runeLen(m.Text) > 12 {
+			t.Errorf("chunk %d too long: %d", i, runeLen(m.Text))
+		}
+		if m.Kind != OutKindMarkdown {
+			t.Errorf("kind = %q", m.Kind)
+		}
+		if m.ReplyTo == nil || m.ReplyTo.MsgID != "m1" || m.ReplyTo.Seq != i+1 {
+			t.Errorf("chunk %d anchor = %+v", i, m.ReplyTo)
+		}
+	}
+}
+
+func TestDispatcherDegradesMarkdownAndCard(t *testing.T) {
+	d, fa := newTestDispatcher(Capabilities{Markdown: false, Card: false}, DispatcherOptions{})
+	ctx := context.Background()
+	if _, err := d.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindMarkdown, Text: "**hi**"}); err != nil {
+		t.Fatalf("Send markdown: %v", err)
+	}
+	if _, err := d.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindCard, Card: &Card{Title: "T", Desc: "D"}}); err != nil {
+		t.Fatalf("Send card: %v", err)
+	}
+	sent := fa.snapshot()
+	if sent[0].Kind != OutKindText {
+		t.Errorf("markdown should degrade to text, got %q", sent[0].Kind)
+	}
+	if sent[1].Kind != OutKindText || !strings.Contains(sent[1].Text, "T") {
+		t.Errorf("card should degrade to text, got %+v", sent[1])
+	}
+}
+
+func TestAnchorTTLExpiry(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cache := NewAnchorCache(time.Minute, 10*time.Minute)
+	cache.now = func() time.Time { return now }
+	lim := NewReplyLimiter(5, 0)
+	lim.now = func() time.Time { return now }
+
+	cache.Remember(ScopeGroup, "G", ReplyRef{MsgID: "m1"})
+	if _, ok := cache.ClaimLatest(ScopeGroup, "G", lim, nil); !ok {
+		t.Fatal("expected anchor before expiry")
+	}
+	now = now.Add(2 * time.Minute)
+	if _, ok := cache.ClaimLatest(ScopeGroup, "G", lim, nil); ok {
+		t.Fatal("group anchor should expire after 5m")
+	}
+	// c2c TTL is longer
+	cache.Remember(ScopeC2C, "U", ReplyRef{MsgID: "m2"})
+	now = now.Add(9 * time.Minute)
+	if _, ok := cache.ClaimLatest(ScopeC2C, "U", lim, nil); !ok {
+		t.Fatal("c2c anchor should still be valid after 9m")
+	}
+}
+
+func TestEventAnchorSingleUse(t *testing.T) {
+	cache := NewAnchorCache(time.Minute, time.Minute)
+	lim := NewReplyLimiter(5, 0)
+	ref := ReplyRef{EventID: "e1"}
+	cache.Remember(ScopeGroup, "G", ref)
+	r, ok := cache.Claim(ScopeGroup, "G", ref, lim)
+	if !ok || r.EventID != "e1" || r.Seq != 1 {
+		t.Fatalf("first claim: %+v %v", r, ok)
+	}
+	if _, ok := cache.Claim(ScopeGroup, "G", ref, lim); ok {
+		t.Errorf("event anchor must be single-use")
+	}
+	if _, ok := cache.ClaimLatest(ScopeGroup, "G", lim, nil); ok {
+		t.Errorf("event anchor must not be reused by fallback")
+	}
+}
+
+func TestReplyLimiterCooldown(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	l := NewReplyLimiter(2, 500*time.Millisecond)
+	l.now = func() time.Time { return now }
+	if !l.Acquire("k") {
+		t.Fatal("first acquire")
+	}
+	if l.Acquire("k") {
+		t.Fatal("second acquire should hit cooldown")
+	}
+	now = now.Add(time.Second)
+	if !l.Acquire("k") {
+		t.Fatal("third acquire after cooldown")
+	}
+	now = now.Add(time.Second)
+	if l.Acquire("k") {
+		t.Fatal("fourth acquire should hit max count")
+	}
+	if got := l.Uses("k"); got != 2 {
+		t.Errorf("uses = %d", got)
+	}
+}
+
+func TestDispatcherErrorPropagatesNonPassive(t *testing.T) {
+	d, fa := newTestDispatcher(Capabilities{Markdown: true}, DispatcherOptions{})
+	boom := errors.New("network down")
+	fa.fail = func(m Outbound) error { return boom }
+	_, err := d.Send(context.Background(), Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindText, Text: "hi"})
+	if !errors.Is(err, boom) {
+		t.Fatalf("want boom, got %v", err)
+	}
+}

@@ -26,10 +26,32 @@ import (
 // ChannelStatus is a snapshot of one channel adapter's health.
 type ChannelStatus struct {
 	ID          string    `json:"id"`
+	Bound       bool      `json:"bound"`
 	State       string    `json:"state"`
 	Since       time.Time `json:"since,omitempty"`
 	LastError   string    `json:"last_error,omitempty"`
 	LastEventAt time.Time `json:"last_event_at,omitempty"`
+}
+
+// BindState is the QR bind state of the primary QQ channel.
+type BindState struct {
+	ChannelID string    `json:"channel_id,omitempty"`
+	Phase     string    `json:"phase"` // idle | waiting | saving | bound | failed | unavailable
+	Bound     bool      `json:"bound"`
+	URL       string    `json:"url,omitempty"`
+	IssuedAt  time.Time `json:"issued_at,omitempty"`
+	AppID     string    `json:"app_id,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	LockedBy  string    `json:"locked_by,omitempty"`
+}
+
+// Binder drives QQ QR binding: start/refresh an ephemeral bind task, report
+// its state, and unbind stored credentials.
+type Binder interface {
+	BindState() BindState
+	StartBind(ctx context.Context) (BindState, error)
+	RefreshBind(ctx context.Context) (BindState, error)
+	Unbind(ctx context.Context) (BindState, error)
 }
 
 // DebugUsage is the token usage of a debug turn.
@@ -54,19 +76,21 @@ type DebugChatter interface {
 }
 
 type Options struct {
-	Addr      string
-	Token     string
-	Version   string
-	Ring      *kernel.LogRing
-	Channels  func() []ChannelStatus
-	Warnings  []string
-	Debug     DebugChatter
-	Static    fs.FS // web/dist; nil disables the console
-	Logger    *slog.Logger
-	StartedAt time.Time
-	Now       func() time.Time
-	TicketTTL time.Duration
-	Heartbeat time.Duration
+	Addr       string
+	Token      string
+	Version    string
+	Ring       *kernel.LogRing
+	Channels   func() []ChannelStatus
+	Warnings   []string
+	WarningsFn func() []string
+	Binder     Binder
+	Debug      DebugChatter
+	Static     fs.FS // web/dist; nil disables the console
+	Logger     *slog.Logger
+	StartedAt  time.Time
+	Now        func() time.Time
+	TicketTTL  time.Duration
+	Heartbeat  time.Duration
 }
 
 type Server struct {
@@ -115,6 +139,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/events/ticket", s.withAuth(s.handleTicket))
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	mux.HandleFunc("POST /api/v1/debug/chat", s.withAuth(s.handleDebugChat))
+	mux.HandleFunc("GET /api/v1/bind/qq", s.withAuth(s.handleBindState))
+	mux.HandleFunc("POST /api/v1/bind/qq/start", s.withAuth(s.handleBindStart))
+	mux.HandleFunc("POST /api/v1/bind/qq/refresh", s.withAuth(s.handleBindRefresh))
+	mux.HandleFunc("POST /api/v1/bind/qq/unbind", s.withAuth(s.handleBindUnbind))
 	mux.Handle("/", s.staticHandler())
 	return mux
 }
@@ -150,7 +178,8 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 type errorBody struct {
-	Error string `json:"error"`
+	Error    string `json:"error"`
+	LockedBy string `json:"locked_by,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -202,6 +231,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.opts.Channels != nil {
 		channels = append(channels, s.opts.Channels()...)
 	}
+	warnings := s.opts.Warnings
+	if s.opts.WarningsFn != nil {
+		warnings = s.opts.WarningsFn()
+	}
 	writeJSON(w, http.StatusOK, statusResponse{
 		Version:   s.opts.Version,
 		StartedAt: s.opts.StartedAt,
@@ -215,7 +248,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			Goroutines:     runtime.NumGoroutine(),
 		},
 		Channels: channels,
-		Warnings: s.opts.Warnings,
+		Warnings: warnings,
 	})
 }
 
@@ -343,6 +376,61 @@ func (s *Server) handleDebugChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBindState(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Binder == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "binding unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.Binder.BindState())
+}
+
+func (s *Server) handleBindStart(w http.ResponseWriter, r *http.Request) {
+	s.bindAction(w, r, "start")
+}
+
+func (s *Server) handleBindRefresh(w http.ResponseWriter, r *http.Request) {
+	s.bindAction(w, r, "refresh")
+}
+
+func (s *Server) handleBindUnbind(w http.ResponseWriter, r *http.Request) {
+	s.bindAction(w, r, "unbind")
+}
+
+func (s *Server) bindAction(w http.ResponseWriter, r *http.Request, action string) {
+	if s.opts.Binder == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "binding unavailable"})
+		return
+	}
+	var (
+		st  BindState
+		err error
+	)
+	switch action {
+	case "start":
+		st, err = s.opts.Binder.StartBind(r.Context())
+	case "refresh":
+		st, err = s.opts.Binder.RefreshBind(r.Context())
+	case "unbind":
+		st, err = s.opts.Binder.Unbind(r.Context())
+	}
+	if err != nil {
+		cur := s.opts.Binder.BindState()
+		status := http.StatusBadGateway
+		body := errorBody{Error: err.Error(), LockedBy: cur.LockedBy}
+		switch {
+		case cur.LockedBy != "":
+			status = http.StatusConflict
+		case cur.Phase == "unavailable":
+			status = http.StatusConflict
+		case action == "unbind":
+			status = http.StatusInternalServerError
+		}
+		writeJSON(w, status, body)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) staticHandler() http.Handler {

@@ -593,3 +593,240 @@ func TestRunListenError(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+type fakeBinder struct {
+	mu      sync.Mutex
+	state   server.BindState
+	actions map[string]func() (server.BindState, error)
+	calls   []string
+}
+
+func (f *fakeBinder) BindState() server.BindState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.state
+}
+
+func (f *fakeBinder) run(action string, ctx context.Context) (server.BindState, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, action)
+	fn := f.actions[action]
+	f.mu.Unlock()
+	if fn == nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.state, nil
+	}
+	st, err := fn()
+	f.mu.Lock()
+	f.state = st
+	f.mu.Unlock()
+	return st, err
+}
+
+func (f *fakeBinder) StartBind(ctx context.Context) (server.BindState, error) {
+	return f.run("start", ctx)
+}
+
+func (f *fakeBinder) RefreshBind(ctx context.Context) (server.BindState, error) {
+	return f.run("refresh", ctx)
+}
+
+func (f *fakeBinder) Unbind(ctx context.Context) (server.BindState, error) {
+	return f.run("unbind", ctx)
+}
+
+func TestBindEndpoints(t *testing.T) {
+	b := &fakeBinder{state: server.BindState{ChannelID: "qq-main", Phase: "idle"}}
+	b.actions = map[string]func() (server.BindState, error){
+		"start": func() (server.BindState, error) {
+			return server.BindState{ChannelID: "qq-main", Phase: "waiting", URL: "https://q.qq.com/qqbot/openclaw/connect.html?task_id=t1&source=peanuts&_wv=2"}, nil
+		},
+		"refresh": func() (server.BindState, error) {
+			return server.BindState{ChannelID: "qq-main", Phase: "waiting", URL: "https://q.qq.com/qqbot/openclaw/connect.html?task_id=t2&source=peanuts&_wv=2"}, nil
+		},
+		"unbind": func() (server.BindState, error) {
+			return server.BindState{ChannelID: "qq-main", Phase: "idle"}, nil
+		},
+	}
+	h := newTestServer(t, func(o *server.Options) { o.Binder = b }).Handler()
+
+	// Auth is required.
+	for _, m := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/bind/qq"},
+		{http.MethodPost, "/api/v1/bind/qq/start"},
+		{http.MethodPost, "/api/v1/bind/qq/refresh"},
+		{http.MethodPost, "/api/v1/bind/qq/unbind"},
+	} {
+		rec := doJSON(t, h, m.method, m.path, "", nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s without token = %d, want 401", m.method, m.path, rec.Code)
+		}
+	}
+
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/bind/qq", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET bind = %d", rec.Code)
+	}
+	var st server.BindState
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if st.ChannelID != "qq-main" || st.Phase != "idle" {
+		t.Fatalf("state = %+v", st)
+	}
+
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/bind/qq/start", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start = %d %s", rec.Code, rec.Body.String())
+	}
+	st = server.BindState{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+	if st.Phase != "waiting" || !strings.Contains(st.URL, "task_id=t1") {
+		t.Fatalf("start state = %+v", st)
+	}
+
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/bind/qq/refresh", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "task_id=t2") {
+		t.Fatalf("refresh body = %s", rec.Body.String())
+	}
+
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/bind/qq/unbind", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unbind = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"phase":"idle"`) {
+		t.Fatalf("unbind body = %s", rec.Body.String())
+	}
+
+	b.mu.Lock()
+	calls := append([]string(nil), b.calls...)
+	b.mu.Unlock()
+	if strings.Join(calls, ",") != "start,refresh,unbind" {
+		t.Fatalf("binder calls = %v", calls)
+	}
+}
+
+func TestBindEndpointErrorsAndUnavailable(t *testing.T) {
+	t.Run("binder nil", func(t *testing.T) {
+		h := newTestServer(t, nil).Handler()
+		for _, m := range []struct{ method, path string }{
+			{http.MethodGet, "/api/v1/bind/qq"},
+			{http.MethodPost, "/api/v1/bind/qq/start"},
+		} {
+			rec := doJSON(t, h, m.method, m.path, testToken, nil)
+			if rec.Code != http.StatusNotImplemented {
+				t.Errorf("%s %s = %d, want 501", m.method, m.path, rec.Code)
+			}
+		}
+	})
+
+	t.Run("upstream failure is 502", func(t *testing.T) {
+		b := &fakeBinder{state: server.BindState{ChannelID: "qq-main", Phase: "failed", Reason: "boom"}}
+		b.actions = map[string]func() (server.BindState, error){
+			"start": func() (server.BindState, error) {
+				return server.BindState{ChannelID: "qq-main", Phase: "failed", Reason: "boom"}, errors.New("boom")
+			},
+		}
+		h := newTestServer(t, func(o *server.Options) { o.Binder = b }).Handler()
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/bind/qq/start", testToken, nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "boom") {
+			t.Fatalf("body = %s", rec.Body.String())
+		}
+	})
+
+	t.Run("locked is 409 with locked_by", func(t *testing.T) {
+		b := &fakeBinder{state: server.BindState{ChannelID: "qq-main", Phase: "bound", Bound: true, LockedBy: "file"}}
+		b.actions = map[string]func() (server.BindState, error){
+			"refresh": func() (server.BindState, error) {
+				return b.state, errors.New("locked")
+			},
+		}
+		h := newTestServer(t, func(o *server.Options) { o.Binder = b }).Handler()
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/bind/qq/refresh", testToken, nil)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409", rec.Code)
+		}
+		var body struct {
+			Error    string `json:"error"`
+			LockedBy string `json:"locked_by"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if body.LockedBy != "file" || body.Error != "locked" {
+			t.Fatalf("body = %+v", body)
+		}
+	})
+
+	t.Run("unavailable is 409", func(t *testing.T) {
+		b := &fakeBinder{state: server.BindState{Phase: "unavailable", Reason: "no channel"}}
+		b.actions = map[string]func() (server.BindState, error){
+			"start": func() (server.BindState, error) {
+				return b.state, errors.New("no channel")
+			},
+		}
+		h := newTestServer(t, func(o *server.Options) { o.Binder = b }).Handler()
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/bind/qq/start", testToken, nil)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409", rec.Code)
+		}
+	})
+
+	t.Run("unbind storage failure is 500", func(t *testing.T) {
+		b := &fakeBinder{state: server.BindState{ChannelID: "qq-main", Phase: "bound", Bound: true}}
+		b.actions = map[string]func() (server.BindState, error){
+			"unbind": func() (server.BindState, error) {
+				return b.state, errors.New("db down")
+			},
+		}
+		h := newTestServer(t, func(o *server.Options) { o.Binder = b }).Handler()
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/bind/qq/unbind", testToken, nil)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+}
+
+func TestStatusDynamicWarnings(t *testing.T) {
+	cur := []string{"first"}
+	var mu sync.Mutex
+	h := newTestServer(t, func(o *server.Options) {
+		o.Warnings = []string{"static"}
+		o.WarningsFn = func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), cur...)
+		}
+	}).Handler()
+	read := func() []string {
+		rec := doJSON(t, h, http.MethodGet, "/api/v1/status", testToken, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d", rec.Code)
+		}
+		var resp struct {
+			Warnings []string `json:"config_warnings"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return resp.Warnings
+	}
+	if got := read(); len(got) != 1 || got[0] != "first" {
+		t.Fatalf("warnings = %v", got)
+	}
+	mu.Lock()
+	cur = nil
+	mu.Unlock()
+	if got := read(); len(got) != 0 {
+		t.Fatalf("warnings after clear = %v", got)
+	}
+}

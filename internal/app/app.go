@@ -301,7 +301,10 @@ func New(ctx context.Context, opts Options) (*App, error) {
 
 	a.sessions = session.NewManager(baseCtx, db, session.Options{
 		MaxQueue: cfg.Agent.MaxQueue,
-		Logger:   log,
+		MaxQueueFn: func() int {
+			return a.cfgMgr.Current().Config().Agent.MaxQueue
+		},
+		Logger: log,
 	})
 	rtOpts := agent.RuntimeOptions{
 		Provider:     prov,
@@ -327,7 +330,23 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		MaxToolIterations: cfg.Agent.MaxToolIterations,
 		MaxToolFiles:      cfg.Tools.SendFile.MaxFiles,
 		ProcessingTimeout: cfg.Agent.ProcessingTimeout.D(),
-		Logger:            log,
+		Tuning: func() agent.RuntimeTuning {
+			c := a.cfgMgr.Current().Config()
+			return agent.RuntimeTuning{
+				DefaultModel:      c.LLM.DefaultModel,
+				Models:            providerModels(c),
+				HistoryLimit:      c.Agent.HistoryLimit,
+				MaxToolIterations: c.Agent.MaxToolIterations,
+				MaxToolFiles:      c.Tools.SendFile.MaxFiles,
+				ProcessingTimeout: c.Agent.ProcessingTimeout.D(),
+				Context: agent.ContextOptions{
+					WindowTokens:    c.Agent.Context.WindowTokens,
+					CompressAtRatio: c.Agent.Context.CompressAtRatio,
+					KeepRecent:      c.Agent.Context.KeepRecent,
+				},
+			}
+		},
+		Logger: log,
 	}
 	rtOpts.Memory = a.memoryMgr
 	a.runtime = agent.NewRuntime(rtOpts)
@@ -441,7 +460,14 @@ func (a *App) setupChannels(cfg *config.Config) error {
 		Release: a.releaseTrigger,
 		Logger:  a.log,
 	})
-	history := pipeline.NewHistory(pipeline.HistoryOptions{Limit: cfg.Agent.HistoryLimit, Sink: a, Log: a.log})
+	history := pipeline.NewHistory(pipeline.HistoryOptions{
+		Limit: cfg.Agent.HistoryLimit,
+		LimitFn: func() int {
+			return a.cfgMgr.Current().Config().Agent.HistoryLimit
+		},
+		Sink: a,
+		Log:  a.log,
+	})
 	attachment := pipeline.NewAttachment(pipeline.AttachmentOptions{
 		Fetcher: a.mediaMgr,
 		Enabled: func() bool { return a.cfgMgr.Current().Config().Media.Enabled },

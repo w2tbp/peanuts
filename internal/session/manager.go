@@ -22,7 +22,10 @@ type Job func(ctx context.Context) error
 
 type Options struct {
 	MaxQueue int
-	Logger   *slog.Logger
+	// MaxQueueFn, when set, returns the live per-session queue capacity for
+	// newly created session queues (admin agent.max_queue changes).
+	MaxQueueFn func() int
+	Logger     *slog.Logger
 }
 
 type queuedJob struct {
@@ -46,12 +49,13 @@ func (s QueueStatus) Busy() bool { return s.Pending > 0 || s.Running > 0 }
 // Manager owns the session cache, epoch/model mutations and the per-session
 // serial queue. Queues are drained and in-flight jobs cancelled on Close.
 type Manager struct {
-	store    Store
-	maxQueue int
-	log      *slog.Logger
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	store      Store
+	maxQueue   int
+	maxQueueFn func() int
+	log        *slog.Logger
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 
 	mu     sync.Mutex
 	closed bool
@@ -72,14 +76,15 @@ func NewManager(parent context.Context, store Store, opts Options) *Manager {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	return &Manager{
-		store:    store,
-		maxQueue: opts.MaxQueue,
-		log:      opts.Logger,
-		ctx:      ctx,
-		cancel:   cancel,
-		byKey:    make(map[string]Session),
-		byID:     make(map[string]Session),
-		queues:   make(map[string]*sessionQueue),
+		store:      store,
+		maxQueue:   opts.MaxQueue,
+		maxQueueFn: opts.MaxQueueFn,
+		log:        opts.Logger,
+		ctx:        ctx,
+		cancel:     cancel,
+		byKey:      make(map[string]Session),
+		byID:       make(map[string]Session),
+		queues:     make(map[string]*sessionQueue),
 	}
 }
 
@@ -268,7 +273,13 @@ func (m *Manager) enqueue(sessionID string, j queuedJob) error {
 	}
 	q := m.queues[sessionID]
 	if q == nil {
-		q = &sessionQueue{ch: make(chan queuedJob, m.maxQueue)}
+		limit := m.maxQueue
+		if m.maxQueueFn != nil {
+			if n := m.maxQueueFn(); n > 0 {
+				limit = n
+			}
+		}
+		q = &sessionQueue{ch: make(chan queuedJob, limit)}
 		m.queues[sessionID] = q
 		m.wg.Add(1)
 		go m.runQueue(q)

@@ -66,7 +66,7 @@ func isDynamicKey(key string) bool {
 // DynamicKeys returns every dynamic setting key for a config with
 // channelCount channels, sorted alphabetically.
 func DynamicKeys(channelCount int) []string {
-	out := make([]string, 0, len(dynamicExact)+channelCount*13)
+	out := make([]string, 0, len(dynamicExact)+channelCount*12)
 	for k := range dynamicExact {
 		out = append(out, k)
 	}

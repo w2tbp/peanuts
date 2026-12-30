@@ -580,6 +580,47 @@ func TestHistoryRingLimitAndDisable(t *testing.T) {
 	}
 }
 
+func TestHistoryLiveLimit(t *testing.T) {
+	ctx := context.Background()
+	sink := &fakeSink{}
+	limit := 5
+	h := NewHistory(HistoryOptions{Limit: 0, LimitFn: func() int { return limit }, Sink: sink, Log: testLogger()})
+	noop := func(ctx context.Context, m *Message) error { return nil }
+	// LimitFn overrides the static zero: buffering is enabled live.
+	for i := 0; i < 4; i++ {
+		m := &Message{Ev: groupEvent("l"+string(rune('0'+i)), "g1", "mem1", "t"+string(rune('0'+i)), false), SessionKey: "s1", ReceivedAt: baseTime.Add(time.Duration(i) * time.Second)}
+		if err := h.Handle(ctx, m, noop); err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+	}
+	if snap := h.Snapshot("s1"); len(snap) != 4 {
+		t.Fatalf("snapshot len = %d, want 4", len(snap))
+	}
+	// Shrinking the live limit trims the buffer on the next append.
+	limit = 2
+	if err := h.Handle(ctx, &Message{Ev: groupEvent("l4", "g1", "mem1", "t4", false), SessionKey: "s1", ReceivedAt: baseTime.Add(5 * time.Second)}, noop); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	snap := h.Snapshot("s1")
+	if len(snap) != 2 || snap[0].Text != "t3" || snap[1].Text != "t4" {
+		t.Fatalf("snap = %+v", snap)
+	}
+	// Zero disables history live: no prior history is attached and dropped
+	// messages are not persisted.
+	limit = 0
+	m := &Message{Ev: groupEvent("l5", "g1", "mem1", "t5", false), SessionKey: "s1", ReceivedAt: baseTime.Add(6 * time.Second)}
+	if err := h.Handle(ctx, m, noop); err != nil {
+		t.Fatalf("Handle disabled: %v", err)
+	}
+	if m.History != nil {
+		t.Errorf("disabled history attached: %+v", m.History)
+	}
+	h.RecordUntriggered(ctx, m)
+	if sink.count() != 0 {
+		t.Errorf("disabled RecordUntriggered persisted %d rows", sink.count())
+	}
+}
+
 func TestHistorySanitizeAttachmentsDedupeAndReset(t *testing.T) {
 	ctx := context.Background()
 	sink := &fakeSink{}

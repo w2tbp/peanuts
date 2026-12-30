@@ -700,6 +700,128 @@ func TestRuntimeModelOverrideAndToolIterationLimit(t *testing.T) {
 	})
 }
 
+func TestRuntimeTuningLive(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	live := agent.RuntimeTuning{}
+	tuning := func() agent.RuntimeTuning { return live }
+
+	t.Run("default model and models", func(t *testing.T) {
+		live = agent.RuntimeTuning{}
+		defer func() { live = agent.RuntimeTuning{} }()
+		p := &fakeProvider{name: "fake", script: []chatFunc{
+			reply(agent.Chunk{DeltaText: "ok"}, agent.Chunk{Done: true, Finish: "stop"}),
+		}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{
+			Provider: p, DefaultModel: "base", Models: []string{"base"}, Sessions: db, Tuning: tuning, Logger: discard(),
+		})
+		live = agent.RuntimeTuning{DefaultModel: "live-model", Models: []string{"live-model", "other"}}
+		if got := rt.DefaultModel(); got != "live-model" {
+			t.Fatalf("DefaultModel = %q", got)
+		}
+		if models := rt.Models(); len(models) != 2 || models[0] != "live-model" || models[1] != "other" {
+			t.Fatalf("Models = %v", models)
+		}
+		if _, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "hi"}, nil); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if got := p.requests()[0].Model; got != "live-model" {
+			t.Fatalf("request model = %q", got)
+		}
+		// Zero live values fall back to the startup baseline.
+		live = agent.RuntimeTuning{}
+		if got := rt.DefaultModel(); got != "base" {
+			t.Fatalf("DefaultModel fallback = %q", got)
+		}
+		if models := rt.Models(); len(models) != 1 || models[0] != "base" {
+			t.Fatalf("Models fallback = %v", models)
+		}
+	})
+
+	t.Run("max tool iterations", func(t *testing.T) {
+		live = agent.RuntimeTuning{MaxToolIterations: 1}
+		defer func() { live = agent.RuntimeTuning{} }()
+		reg := tool.NewRegistry()
+		echo := &fakeTool{name: "echo", minTier: auth.TierMember, scopes: []string{"both"}, res: tool.Result{Text: "ok"}}
+		reg.Register(echo)
+		p := &fakeProvider{name: "fake", script: []chatFunc{
+			reply(
+				agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "c1", Name: "echo", Arguments: `{}`}},
+				agent.Chunk{Done: true, Finish: "tool_calls"},
+			),
+			reply(
+				agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "c2", Name: "echo", Arguments: `{}`}},
+				agent.Chunk{Done: true, Finish: "tool_calls"},
+			),
+		}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{
+			Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, MaxToolIterations: 8, Tuning: tuning, Logger: discard(),
+		})
+		res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "loop"}, nil)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Text != "（工具调用次数已达上限，未能完成请求）" || res.Iterations != 2 {
+			t.Fatalf("res = %+v", res)
+		}
+		if calls := echo.callList(); len(calls) != 1 {
+			t.Fatalf("echo calls = %d, want 1", len(calls))
+		}
+	})
+
+	t.Run("processing timeout", func(t *testing.T) {
+		live = agent.RuntimeTuning{ProcessingTimeout: 30 * time.Millisecond}
+		defer func() { live = agent.RuntimeTuning{} }()
+		p := &fakeProvider{name: "fake", script: []chatFunc{hang()}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{
+			Provider: p, DefaultModel: "m", Sessions: db, ProcessingTimeout: time.Minute, Tuning: tuning, Logger: discard(),
+		})
+		start := time.Now()
+		_, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "hi"}, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("live timeout took %v", elapsed)
+		}
+	})
+
+	t.Run("history limit", func(t *testing.T) {
+		hs, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u-hist")
+		for _, m := range []session.Message{
+			{Role: "user", SenderID: "u-hist", SenderName: "小明", Content: "第一句"},
+			{Role: "assistant", SenderID: "assistant", SenderName: "peanuts", Content: "第一答"},
+			{Role: "user", SenderID: "u-hist", SenderName: "小明", Content: "第二句"},
+			{Role: "assistant", SenderID: "assistant", SenderName: "peanuts", Content: "第二答"},
+		} {
+			m.ChannelID, m.SessionID = "qq-main", hs.ID
+			if _, err := db.AppendMessage(ctx, m); err != nil {
+				t.Fatalf("append: %v", err)
+			}
+		}
+		live = agent.RuntimeTuning{HistoryLimit: 2}
+		defer func() { live = agent.RuntimeTuning{} }()
+		p := &fakeProvider{name: "fake", script: []chatFunc{
+			reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+		}}
+		rt := agent.NewRuntime(agent.RuntimeOptions{
+			Provider: p, DefaultModel: "m", Sessions: db, HistoryLimit: 10, Tuning: tuning, Logger: discard(),
+		})
+		if _, err := rt.Run(ctx, agent.RunRequest{Session: hs, SenderID: "u-hist", Tier: auth.TierMember, Text: "现在问"}, nil); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		// system + last 2 loaded messages + current user
+		msgs := p.requests()[0].Messages
+		if len(msgs) != 4 {
+			t.Fatalf("messages len = %d: %+v", len(msgs), msgs)
+		}
+		if msgs[1].Content != "第二句" || msgs[2].Content != "第二答" || msgs[3].Content != "现在问" {
+			t.Fatalf("messages = %+v", msgs)
+		}
+	})
+}
+
 type stickerPersona struct {
 	level string
 	scope channel.Scope

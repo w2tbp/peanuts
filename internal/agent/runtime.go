@@ -111,8 +111,11 @@ type RuntimeOptions struct {
 	MaxToolIterations int
 	MaxToolFiles      int
 	ProcessingTimeout time.Duration
-	Logger            *slog.Logger
-	Now               func() time.Time
+	// Tuning, when set, supplies live values for hot-reloadable knobs and is
+	// consulted per turn so admin settings changes apply without a restart.
+	Tuning func() RuntimeTuning
+	Logger *slog.Logger
+	Now    func() time.Time
 }
 
 // ContextOptions controls context-window budgeting and automatic compaction.
@@ -120,6 +123,18 @@ type ContextOptions struct {
 	WindowTokens    int
 	CompressAtRatio float64
 	KeepRecent      int
+}
+
+// RuntimeTuning is the hot-reloadable subset of runtime knobs. Zero values
+// mean "keep the startup value".
+type RuntimeTuning struct {
+	DefaultModel      string
+	Models            []string
+	HistoryLimit      int
+	MaxToolIterations int
+	MaxToolFiles      int
+	ProcessingTimeout time.Duration
+	Context           ContextOptions
 }
 
 type runHandle struct {
@@ -145,6 +160,7 @@ type Runtime struct {
 	stickers      StickerCatalog
 	memory        MemoryRecaller
 	stickerLevel  func() string
+	tuning        func() RuntimeTuning
 	presets       map[string]Preset
 	defaultPreset string
 	deliverer     Deliverer
@@ -203,6 +219,7 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		stickers:      opts.Stickers,
 		memory:        opts.Memory,
 		stickerLevel:  opts.StickerLevel,
+		tuning:        opts.Tuning,
 		presets:       opts.Presets,
 		defaultPreset: opts.DefaultPreset,
 		deliverer:     opts.Deliverer,
@@ -225,9 +242,57 @@ var _ interface {
 	Busy(sessionID string) bool
 } = (*Runtime)(nil)
 
-func (r *Runtime) DefaultModel() string { return r.defaultModel }
+func (r *Runtime) currentTuning() RuntimeTuning {
+	t := RuntimeTuning{
+		DefaultModel:      r.defaultModel,
+		Models:            append([]string(nil), r.models...),
+		HistoryLimit:      r.historyLimit,
+		MaxToolIterations: r.maxToolIter,
+		MaxToolFiles:      r.maxToolFiles,
+		ProcessingTimeout: r.timeout,
+		Context: ContextOptions{
+			WindowTokens:    r.contextWindow,
+			CompressAtRatio: r.compressRatio,
+			KeepRecent:      r.keepRecent,
+		},
+	}
+	if r.tuning == nil {
+		return t
+	}
+	lt := r.tuning()
+	if lt.DefaultModel != "" {
+		t.DefaultModel = lt.DefaultModel
+	}
+	if len(lt.Models) > 0 {
+		t.Models = append([]string(nil), lt.Models...)
+	}
+	if lt.HistoryLimit > 0 {
+		t.HistoryLimit = lt.HistoryLimit
+	}
+	if lt.MaxToolIterations > 0 {
+		t.MaxToolIterations = lt.MaxToolIterations
+	}
+	if lt.MaxToolFiles > 0 {
+		t.MaxToolFiles = lt.MaxToolFiles
+	}
+	if lt.ProcessingTimeout > 0 {
+		t.ProcessingTimeout = lt.ProcessingTimeout
+	}
+	if lt.Context.WindowTokens > 0 {
+		t.Context.WindowTokens = lt.Context.WindowTokens
+	}
+	if lt.Context.CompressAtRatio > 0 && lt.Context.CompressAtRatio <= 1 {
+		t.Context.CompressAtRatio = lt.Context.CompressAtRatio
+	}
+	if lt.Context.KeepRecent > 0 {
+		t.Context.KeepRecent = lt.Context.KeepRecent
+	}
+	return t
+}
 
-func (r *Runtime) Models() []string { return append([]string(nil), r.models...) }
+func (r *Runtime) DefaultModel() string { return r.currentTuning().DefaultModel }
+
+func (r *Runtime) Models() []string { return append([]string(nil), r.currentTuning().Models...) }
 
 // Stop cancels the in-flight run for sessionID, reporting whether one existed.
 func (r *Runtime) Stop(sessionID string) bool {
@@ -269,10 +334,11 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	res.Provider = r.provider.Name()
 	start := r.now()
 
+	timeout := r.currentTuning().ProcessingTimeout
 	runCtx := ctx
 	var cancel context.CancelFunc
-	if r.timeout > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, r.timeout)
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
 	} else {
 		runCtx, cancel = context.WithCancel(ctx)
 	}
@@ -438,7 +504,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 
 		ordered := orderedToolCalls(calls)
 		if len(ordered) > 0 {
-			if toolRounds >= r.maxToolIter {
+			if toolRounds >= r.currentTuning().MaxToolIterations {
 				finalText = textBuf.String()
 				if strings.TrimSpace(finalText) == "" {
 					finalText = "（工具调用次数已达上限，未能完成请求）"
@@ -580,9 +646,10 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 				mediaCount++
 			}
 		}
-		if mediaCount > 0 && r.maxToolFiles > 0 && mediaSent != nil && *mediaSent+mediaCount > r.maxToolFiles {
-			r.log.Warn("tool media delivery limit reached", "tool", call.Name, "limit", r.maxToolFiles)
-			return fmt.Sprintf("tool error: 单轮最多发送 %d 个文件，已达上限", r.maxToolFiles)
+		maxFiles := r.currentTuning().MaxToolFiles
+		if mediaCount > 0 && maxFiles > 0 && mediaSent != nil && *mediaSent+mediaCount > maxFiles {
+			r.log.Warn("tool media delivery limit reached", "tool", call.Name, "limit", maxFiles)
+			return fmt.Sprintf("tool error: 单轮最多发送 %d 个文件，已达上限", maxFiles)
 		}
 		for _, out := range res.Deliver {
 			if err := r.deliverer.Deliver(ctx, sess.ChannelID, out); err != nil {
@@ -606,7 +673,8 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 }
 
 func (r *Runtime) loadHistory(ctx context.Context, req RunRequest, messages *[]Message) {
-	if r.sessions == nil || r.historyLimit <= 0 {
+	limit := r.currentTuning().HistoryLimit
+	if r.sessions == nil || limit <= 0 {
 		return
 	}
 	sess := req.Session
@@ -619,8 +687,8 @@ func (r *Runtime) loadHistory(ctx context.Context, req RunRequest, messages *[]M
 	if summary != nil && strings.TrimSpace(summary.Content) != "" {
 		*messages = append(*messages, Message{Role: "user", Content: "[早前对话摘要]\n" + summary.Content})
 	}
-	if len(regular) > r.historyLimit {
-		regular = regular[len(regular)-r.historyLimit:]
+	if len(regular) > limit {
+		regular = regular[len(regular)-limit:]
 	}
 	for _, m := range regular {
 		if role, content, ok := renderHistoryMessage(m, sess.Scope); ok {
@@ -679,7 +747,7 @@ func (r *Runtime) modelFor(sess session.Session) string {
 	if sess.Model != "" {
 		return sess.Model
 	}
-	return r.defaultModel
+	return r.currentTuning().DefaultModel
 }
 
 const summarizeSystemPrompt = "你是对话摘要器。请把提供的对话历史压缩成简洁、准确的中文摘要，保留重要事实、约定、用户偏好、关键结论与未完成事项；不要编造信息，不要输出寒暄或额外格式包装，只输出摘要正文。"
@@ -702,11 +770,12 @@ func (r *Runtime) Compact(ctx context.Context, sess session.Session) (int, error
 	if err != nil {
 		return 0, err
 	}
+	keepRecent := r.currentTuning().Context.KeepRecent
 	summary, regular := splitHistory(all)
-	if len(regular) <= r.keepRecent {
+	if len(regular) <= keepRecent {
 		return 0, nil
 	}
-	older := regular[:len(regular)-r.keepRecent]
+	older := regular[:len(regular)-keepRecent]
 	transcript := buildCompactTranscript(summary, older)
 	start := r.now()
 	text, u, err := r.summarize(ctx, model, transcript)
@@ -739,7 +808,7 @@ func (r *Runtime) Compact(ctx context.Context, sess session.Session) (int, error
 			r.log.Warn("record compact usage failed", "session", sess.ID, "err", err)
 		}
 	}
-	r.log.Info("session compacted", "session", sess.ID, "compacted", len(older), "kept", r.keepRecent)
+	r.log.Info("session compacted", "session", sess.ID, "compacted", len(older), "kept", keepRecent)
 	return len(older), nil
 }
 
@@ -826,10 +895,11 @@ func compactMessageLine(m session.Message) string {
 }
 
 func (r *Runtime) shouldCompact(messages []Message) bool {
-	if r.contextWindow <= 0 || r.compressRatio <= 0 {
+	ctxOpts := r.currentTuning().Context
+	if ctxOpts.WindowTokens <= 0 || ctxOpts.CompressAtRatio <= 0 {
 		return false
 	}
-	limit := int(float64(r.contextWindow) * r.compressRatio)
+	limit := int(float64(ctxOpts.WindowTokens) * ctxOpts.CompressAtRatio)
 	if limit <= 0 {
 		limit = 1
 	}
@@ -861,8 +931,9 @@ func estimateMessagesTokens(msgs []Message) int {
 
 // ContextUsage estimates the active history tokens and the configured window.
 func (r *Runtime) ContextUsage(ctx context.Context, sess session.Session) (int, int) {
-	limit := r.contextWindow
-	if r.sessions == nil || r.historyLimit <= 0 {
+	tn := r.currentTuning()
+	limit := tn.Context.WindowTokens
+	if r.sessions == nil || tn.HistoryLimit <= 0 {
 		return 0, limit
 	}
 	all, err := r.sessions.EpochMessages(ctx, sess.ID, sess.Epoch)
@@ -871,8 +942,8 @@ func (r *Runtime) ContextUsage(ctx context.Context, sess session.Session) (int, 
 		return 0, limit
 	}
 	summary, regular := splitHistory(all)
-	if len(regular) > r.historyLimit {
-		regular = regular[len(regular)-r.historyLimit:]
+	if len(regular) > tn.HistoryLimit {
+		regular = regular[len(regular)-tn.HistoryLimit:]
 	}
 	used := 0
 	if summary != nil {

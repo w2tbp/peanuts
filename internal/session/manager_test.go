@@ -372,3 +372,42 @@ func TestManagerConcurrentGetOrCreate(t *testing.T) {
 		t.Fatalf("sessions in db = %d, want 1", len(list))
 	}
 }
+
+func TestManagerMaxQueueFnAppliesToNewQueues(t *testing.T) {
+	db := openDB(t)
+	var live atomic.Int32
+	live.Store(1)
+	m := session.NewManager(context.Background(), db, session.Options{
+		MaxQueue:   4,
+		MaxQueueFn: func() int { return int(live.Load()) },
+		Logger:     discardLogger(),
+	})
+	t.Cleanup(m.Close)
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	block := func(ctx context.Context) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	}
+	fill := func(sessionID string, pending int) {
+		t.Helper()
+		if err := m.Submit(sessionID, block); err != nil {
+			t.Fatalf("Submit running: %v", err)
+		}
+		<-started
+		for i := 0; i < pending; i++ {
+			if err := m.Submit(sessionID, func(ctx context.Context) error { return nil }); err != nil {
+				t.Fatalf("Submit pending %d: %v", i, err)
+			}
+		}
+		if err := m.Submit(sessionID, func(ctx context.Context) error { return nil }); !errors.Is(err, session.ErrQueueFull) {
+			t.Fatalf("overflow err = %v, want ErrQueueFull", err)
+		}
+	}
+	fill("s-live-1", 1)
+	live.Store(3)
+	fill("s-live-2", 3)
+	close(release)
+}

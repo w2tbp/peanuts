@@ -18,8 +18,11 @@ type HistorySink interface {
 
 type HistoryOptions struct {
 	Limit int // per-peer ring size; <= 0 disables history entirely
-	Sink  HistorySink
-	Log   *slog.Logger
+	// LimitFn, when set, returns the live ring size so admin changes to
+	// agent.history_limit apply without rebuilding the pipeline.
+	LimitFn func() int
+	Sink    HistorySink
+	Log     *slog.Logger
 }
 
 // History keeps a per-peer ring buffer of group messages passed through the
@@ -30,9 +33,10 @@ type HistoryOptions struct {
 // as role=context via RecordUntriggered, so a triggered message never shows up
 // twice or collides on its msg_id.
 type History struct {
-	limit int
-	sink  HistorySink
-	log   *slog.Logger
+	limit   int
+	limitFn func() int
+	sink    HistorySink
+	log     *slog.Logger
 
 	mu      sync.Mutex
 	buffers map[string][]HistoryItem
@@ -44,16 +48,24 @@ func NewHistory(opts HistoryOptions) *History {
 	}
 	return &History{
 		limit:   opts.Limit,
+		limitFn: opts.LimitFn,
 		sink:    opts.Sink,
 		log:     opts.Log,
 		buffers: make(map[string][]HistoryItem),
 	}
 }
 
+func (h *History) currentLimit() int {
+	if h.limitFn != nil {
+		return h.limitFn()
+	}
+	return h.limit
+}
+
 func (h *History) Name() string { return "history" }
 
 func (h *History) Handle(ctx context.Context, m *Message, next Next) error {
-	if h.limit <= 0 || m.Ev.Kind != channel.KindMessage {
+	if h.currentLimit() <= 0 || m.Ev.Kind != channel.KindMessage {
 		return next(ctx, m)
 	}
 	// Only group chats need a pipeline-level context buffer; c2c context comes
@@ -95,7 +107,7 @@ func (h *History) Handle(ctx context.Context, m *Message, next Next) error {
 // with no displayable content, or without a sink; sink errors are logged and
 // never break the chain.
 func (h *History) RecordUntriggered(ctx context.Context, m *Message) {
-	if h == nil || h.limit <= 0 || h.sink == nil {
+	if h == nil || h.currentLimit() <= 0 || h.sink == nil {
 		return
 	}
 	if m == nil || m.Ev.Kind != channel.KindMessage || m.Ev.Scope != channel.ScopeGroup {
@@ -134,8 +146,12 @@ func (h *History) append(sessionKey string, item HistoryItem) {
 		}
 	}
 	buf = append(buf, item)
-	if len(buf) > h.limit {
-		buf = append([]HistoryItem(nil), buf[len(buf)-h.limit:]...)
+	limit := h.currentLimit()
+	if limit <= 0 {
+		return
+	}
+	if len(buf) > limit {
+		buf = append([]HistoryItem(nil), buf[len(buf)-limit:]...)
 	}
 	h.buffers[sessionKey] = buf
 }

@@ -12,7 +12,13 @@ const theme = useThemeStore()
 
 const navs = [
   { name: 'overview', path: '/', label: '概览' },
-  { name: 'bind', path: '/bind', label: '接入绑定' },
+  { name: 'bind', path: '/bind', label: '接入' },
+  { name: 'rules', path: '/rules', label: '群规则' },
+  { name: 'persona', path: '/persona', label: '人格' },
+  { name: 'memory', path: '/memory', label: '记忆' },
+  { name: 'sessions', path: '/sessions', label: '会话' },
+  { name: 'tools', path: '/tools', label: '工具' },
+  { name: 'settings', path: '/settings', label: '设置' },
   { name: 'logs', path: '/logs', label: '实时日志' },
   { name: 'debug', path: '/debug', label: '调试对话' },
 ]

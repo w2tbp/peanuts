@@ -6,6 +6,12 @@ import OverviewView from './views/OverviewView.vue'
 import LogsView from './views/LogsView.vue'
 import DebugView from './views/DebugView.vue'
 import BindView from './views/BindView.vue'
+import RulesView from './views/RulesView.vue'
+import PersonaView from './views/PersonaView.vue'
+import MemoryView from './views/MemoryView.vue'
+import SessionsView from './views/SessionsView.vue'
+import ToolsView from './views/ToolsView.vue'
+import SettingsView from './views/SettingsView.vue'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -17,6 +23,12 @@ const router = createRouter({
       children: [
         { path: '', name: 'overview', component: OverviewView, meta: { title: '概览' } },
         { path: 'bind', name: 'bind', component: BindView, meta: { title: '接入绑定' } },
+        { path: 'rules', name: 'rules', component: RulesView, meta: { title: '群规则' } },
+        { path: 'persona', name: 'persona', component: PersonaView, meta: { title: '人格' } },
+        { path: 'memory', name: 'memory', component: MemoryView, meta: { title: '记忆' } },
+        { path: 'sessions', name: 'sessions', component: SessionsView, meta: { title: '会话' } },
+        { path: 'tools', name: 'tools', component: ToolsView, meta: { title: '工具' } },
+        { path: 'settings', name: 'settings', component: SettingsView, meta: { title: '设置' } },
         { path: 'logs', name: 'logs', component: LogsView, meta: { title: '实时日志' } },
         { path: 'debug', name: 'debug', component: DebugView, meta: { title: '调试对话' } },
       ],

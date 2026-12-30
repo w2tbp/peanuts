@@ -65,3 +65,184 @@ export interface DebugResult {
   usage: DebugUsage
   iterations: number
 }
+
+export type SettingValue = string | number | boolean | string[]
+
+export interface ConfigView {
+  config: Record<string, any>
+  sources: Record<string, string>
+  dynamic: string[]
+  locked: Record<string, string>
+  warnings: string[]
+}
+
+export interface SettingsUpdate {
+  set?: Record<string, SettingValue>
+  unset?: string[]
+}
+
+export interface RulesChannelView {
+  index: number
+  id: string
+  enabled: boolean
+  owners: string[]
+  access: Record<string, any>
+  sources: Record<string, string>
+  locked: Record<string, string>
+}
+
+export interface RulesView {
+  rules: Record<string, any>
+  channels: RulesChannelView[]
+  sources: Record<string, string>
+  dynamic: string[]
+  locked: Record<string, string>
+}
+
+export interface ChannelView {
+  index: number
+  id: string
+  kind: string
+  enabled: boolean
+  bound: boolean
+  state: string
+  runtime: boolean
+  since?: string
+  last_error?: string
+  last_event_at?: string
+  config: Record<string, any>
+  sources: Record<string, string>
+  locked: Record<string, string>
+}
+
+export interface ChannelsView {
+  channels: ChannelView[]
+}
+
+export interface AccessPatch {
+  c2c_mode?: string
+  c2c_allow?: string[]
+  c2c_deny?: string[]
+  group_mode?: string
+  group_allow?: string[]
+  group_deny?: string[]
+}
+
+export interface ChannelPatch {
+  enabled?: boolean
+  app_id?: string
+  app_secret?: string
+  streaming?: boolean
+  text_chunk_limit?: number
+  owners?: string[]
+  access?: AccessPatch
+}
+
+export interface SessionView {
+  id: string
+  channel_id: string
+  scope: string
+  peer_id: string
+  title?: string
+  model?: string
+  preset?: string
+  epoch: number
+  created_at: string
+  updated_at: string
+  pending: number
+  running: number
+  busy: boolean
+}
+
+export interface MessageView {
+  id: number
+  epoch: number
+  role: string
+  sender_id?: string
+  sender_name?: string
+  content: string
+  compacted: boolean
+  created_at: string
+}
+
+export interface PersonaFileInfo {
+  path: string
+  kind: string
+  exists: boolean
+  size: number
+  updated_at?: string
+}
+
+export interface PersonaPreview {
+  direct: string
+  group: string
+}
+
+export interface PersonaView {
+  enabled: boolean
+  sticker_level: string
+  files: PersonaFileInfo[]
+  preview: PersonaPreview
+}
+
+export interface PersonaFile {
+  path: string
+  content: string
+  exists: boolean
+  size: number
+  updated_at?: string
+}
+
+export interface MemoryChunkView {
+  id: number
+  channel_id: string
+  scope: string
+  peer_id: string
+  session_id: string
+  seq_start: number
+  seq_end: number
+  kind: string
+  text: string
+  status: string
+  embed_model?: string
+  dims?: number
+  has_vector: boolean
+  created_at: string
+}
+
+export interface MemoryPeerStat {
+  channel_id: string
+  scope: string
+  peer_id: string
+  chunks: number
+  active: number
+  embedded: number
+  last_at?: string
+}
+
+export interface MemoryEmbedderView {
+  type: string
+  model?: string
+  dims?: number
+}
+
+export interface MemoryStatsResponse {
+  enabled: boolean
+  total: number
+  active: number
+  archived: number
+  unattributed: number
+  embedded: number
+  pending_vectors: number
+  latest_at?: string
+  embedder: MemoryEmbedderView
+  retrieval: Record<string, number>
+  peers: MemoryPeerStat[]
+}
+
+export interface ToolView {
+  name: string
+  description: string
+  min_tier: string
+  scopes: string[]
+}

@@ -4,12 +4,14 @@ export const UNAUTHORIZED_EVENT = 'peanuts:unauthorized'
 export class ApiError extends Error {
   status: number
   lockedBy: string
+  key: string
 
-  constructor(status: number, message: string, lockedBy = '') {
+  constructor(status: number, message: string, lockedBy = '', key = '') {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.lockedBy = lockedBy
+    this.key = key
   }
 }
 
@@ -55,15 +57,19 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (!res.ok) {
     let message = `请求失败（HTTP ${res.status}）`
     let lockedBy = ''
+    let key = ''
     if (data && typeof data === 'object') {
       if ('error' in data) message = String((data as { error: unknown }).error)
       if ('locked_by' in data && (data as { locked_by: unknown }).locked_by) {
         lockedBy = String((data as { locked_by: unknown }).locked_by)
       }
+      if ('key' in data && (data as { key: unknown }).key) {
+        key = String((data as { key: unknown }).key)
+      }
     } else if (typeof data === 'string' && data.trim()) {
       message = data.trim()
     }
-    throw new ApiError(res.status, message, lockedBy)
+    throw new ApiError(res.status, message, lockedBy, key)
   }
   return data as T
 }

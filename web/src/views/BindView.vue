@@ -1,17 +1,40 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { NButton, NSpin, NTag } from 'naive-ui'
+import { NButton, NInput, NInputNumber, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
 import QRCode from 'qrcode'
 import { ApiError, apiFetch } from '../api'
-import type { BindState } from '../types'
+import SettingField from '../components/SettingField.vue'
+import type { BindState, ChannelPatch, ChannelView, ChannelsView } from '../types'
+import { errorText } from '../utils/config'
 import { formatTime } from '../utils/format'
 
+interface ChannelDraft {
+  enabled: boolean
+  app_id: string
+  app_secret: string
+  streaming: boolean
+  text_chunk_limit: number | null
+}
+
+interface ChannelForm {
+  ch: ChannelView
+  draft: ChannelDraft
+  orig: ChannelDraft
+}
+
+const message = useMessage()
 const state = ref<BindState | null>(null)
 const error = ref('')
 const busy = ref('')
 const qrDataUrl = ref('')
 let pollTimer: number | undefined
 let qrUrl = ''
+
+const forms = ref<ChannelForm[]>([])
+const channelsLoading = ref(false)
+const channelsError = ref('')
+const channelSaving = ref('')
+const channelRestarting = ref('')
 
 function stopPolling() {
   if (pollTimer !== undefined) {
@@ -43,7 +66,11 @@ async function renderQR(url: string) {
 }
 
 function apply(next: BindState) {
+  const prev = state.value
   state.value = next
+  if (prev && prev.phase !== next.phase && (next.phase === 'bound' || prev.phase === 'bound')) {
+    void loadChannels()
+  }
   if (next.phase === 'waiting' && next.url) {
     if (qrUrl !== next.url) {
       qrUrl = next.url
@@ -73,10 +100,6 @@ async function poll() {
   }
 }
 
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : '请求失败'
-}
-
 async function runAction(action: 'start' | 'refresh' | 'unbind') {
   if (busy.value) return
   busy.value = action
@@ -102,7 +125,178 @@ function onUnbind() {
   void runAction('unbind')
 }
 
+function draftFromChannel(ch: ChannelView): ChannelDraft {
+  const c = ch.config ?? {}
+  return {
+    enabled: typeof c.enabled === 'boolean' ? c.enabled : ch.enabled,
+    app_id: typeof c.app_id === 'string' ? c.app_id : '',
+    app_secret: '',
+    streaming: c.streaming === true,
+    text_chunk_limit:
+      typeof c.text_chunk_limit === 'number' && c.text_chunk_limit > 0 ? c.text_chunk_limit : 4500,
+  }
+}
+
+function buildForm(ch: ChannelView): ChannelForm {
+  const d = draftFromChannel(ch)
+  return { ch, draft: d, orig: { ...d } }
+}
+
+function chSource(ch: ChannelView, field: string): string {
+  return ch.sources?.[field] ?? 'default'
+}
+
+function chLockedBy(ch: ChannelView, field: string): string {
+  return ch.locked?.[field] ?? ''
+}
+
+function chLocked(ch: ChannelView, field: string): boolean {
+  return Boolean(chLockedBy(ch, field))
+}
+
+function formDirty(f: ChannelForm): boolean {
+  const d = f.draft
+  const o = f.orig
+  return (
+    d.enabled !== o.enabled ||
+    d.app_id !== o.app_id ||
+    d.streaming !== o.streaming ||
+    d.text_chunk_limit !== o.text_chunk_limit ||
+    d.app_secret.trim() !== ''
+  )
+}
+
+function resetChannelForm(f: ChannelForm) {
+  f.draft = { ...f.orig }
+}
+
+async function loadChannels() {
+  channelsLoading.value = true
+  channelsError.value = ''
+  try {
+    const res = await apiFetch<ChannelsView>('/api/v1/channels')
+    forms.value = (res.channels ?? []).map(buildForm)
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return
+    channelsError.value = errorText(e)
+  } finally {
+    channelsLoading.value = false
+  }
+}
+
+async function refreshChannelStates() {
+  const res = await apiFetch<ChannelsView>('/api/v1/channels')
+  for (const item of res.channels ?? []) {
+    const f = forms.value.find((x) => x.ch.id === item.id)
+    if (f) f.ch = item
+  }
+}
+
+async function saveChannel(f: ChannelForm) {
+  if (channelSaving.value) return
+  const d = f.draft
+  const o = f.orig
+  if (
+    d.text_chunk_limit === null ||
+    typeof d.text_chunk_limit !== 'number' ||
+    !Number.isFinite(d.text_chunk_limit) ||
+    d.text_chunk_limit <= 0
+  ) {
+    message.warning('文本分片上限需为大于 0 的数字')
+    return
+  }
+  const patch: ChannelPatch = {}
+  if (d.enabled !== o.enabled) patch.enabled = d.enabled
+  if (d.app_id !== o.app_id) patch.app_id = d.app_id.trim()
+  if (d.streaming !== o.streaming) patch.streaming = d.streaming
+  if (d.text_chunk_limit !== o.text_chunk_limit) patch.text_chunk_limit = d.text_chunk_limit
+  const secret = d.app_secret.trim()
+  if (secret !== '' && secret !== '****') patch.app_secret = secret
+  if (Object.keys(patch).length === 0) {
+    message.info('没有需要保存的修改')
+    return
+  }
+  channelSaving.value = f.ch.id
+  channelsError.value = ''
+  try {
+    const updated = await apiFetch<ChannelView>(`/api/v1/channels/${encodeURIComponent(f.ch.id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    const fresh = draftFromChannel(updated)
+    f.ch = updated
+    f.draft = fresh
+    f.orig = { ...fresh }
+    message.success(`通道 ${updated.id} 已保存并即时生效`)
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return
+    channelsError.value = errorText(e)
+    message.error(channelsError.value)
+  } finally {
+    channelSaving.value = ''
+  }
+}
+
+async function restartChannel(f: ChannelForm) {
+  if (channelRestarting.value) return
+  if (!window.confirm(`重启通道 ${f.ch.id} 会断开当前连接并重新启动，确定继续？`)) return
+  channelRestarting.value = f.ch.id
+  channelsError.value = ''
+  try {
+    await apiFetch<{ ok: boolean; id: string }>(
+      `/api/v1/channels/${encodeURIComponent(f.ch.id)}/restart`,
+      { method: 'POST' },
+    )
+    message.success(`通道 ${f.ch.id} 已重启`)
+    await refreshChannelStates()
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return
+    channelsError.value = errorText(e)
+    message.error(channelsError.value)
+  } finally {
+    channelRestarting.value = ''
+  }
+}
+
+function stateType(state: string): 'success' | 'warning' | 'error' | 'default' {
+  switch (state) {
+    case 'connected':
+      return 'success'
+    case 'connecting':
+    case 'reconnecting':
+    case 'unbound':
+    case 'stopped':
+      return 'warning'
+    case 'disconnected':
+      return 'error'
+    default:
+      return 'default'
+  }
+}
+
+function stateLabel(state: string): string {
+  switch (state) {
+    case 'connected':
+      return '已连接'
+    case 'connecting':
+      return '连接中'
+    case 'reconnecting':
+      return '重连中'
+    case 'disconnected':
+      return '已断开'
+    case 'unbound':
+      return '未绑定'
+    case 'disabled':
+      return '未启用'
+    case 'stopped':
+      return '未启动'
+    default:
+      return state
+  }
+}
+
 onMounted(async () => {
+  void loadChannels()
   try {
     const next = await loadState()
     if (next.phase === 'idle') {
@@ -245,6 +439,129 @@ const lockedLabel = computed(() => (state.value?.locked_by === 'env' ? '环境�
           <li>peanuts 会把凭据写入 SQLite settings 并立即热启动通道，无需重启服务。</li>
           <li>如需更换机器人可点击「重新绑定」；解绑会删除已保存的凭据并停止通道。</li>
         </ol>
+      </div>
+
+      <div class="card">
+        <div class="card-title flex-head">
+          <span>通道配置</span>
+          <span class="toolbar-spacer" />
+          <n-button size="tiny" quaternary :loading="channelsLoading" @click="loadChannels">刷新通道</n-button>
+        </div>
+        <div class="muted" style="margin-bottom: 10px">
+          通道级参数（启用、凭据、流式、分片上限）可在此修改并即时生效；主人、访问控制与唤醒规则请到
+          <router-link to="/rules" class="inline-link">群规则</router-link> 页配置。
+        </div>
+        <div v-if="channelsError" class="warning-item" style="margin-bottom: 10px">{{ channelsError }}</div>
+        <div v-if="!forms.length && channelsLoading" class="center-box">
+          <n-spin size="small" />
+        </div>
+        <div v-else-if="!forms.length" class="muted">未配置任何通道。</div>
+        <div v-else class="channel-admin-list">
+          <div v-for="f in forms" :key="f.ch.id" class="channel-admin">
+            <div class="rules-channel-head">
+              <span class="channel-id">{{ f.ch.id }}</span>
+              <n-tag size="tiny" :type="stateType(f.ch.state)" :bordered="false">{{ stateLabel(f.ch.state) }}</n-tag>
+              <n-tag size="tiny" :bordered="false">{{ f.ch.kind }}</n-tag>
+              <n-tag v-if="f.ch.bound" size="tiny" type="success" :bordered="false">已绑定</n-tag>
+              <n-tag v-else size="tiny" type="warning" :bordered="false">未绑定</n-tag>
+              <span class="muted">channels.{{ f.ch.index }}</span>
+              <span class="toolbar-spacer" />
+              <n-button
+                size="tiny"
+                :loading="channelRestarting === f.ch.id"
+                :disabled="!f.ch.enabled || !f.ch.bound || !!channelRestarting"
+                @click="restartChannel(f)"
+              >
+                重启通道
+              </n-button>
+            </div>
+            <div v-if="f.ch.last_error" class="channel-error">{{ f.ch.last_error }}</div>
+            <div class="muted channel-admin-times">
+              <template v-if="f.ch.since">状态始于 {{ formatTime(f.ch.since) }}</template>
+              <template v-if="f.ch.last_event_at"> · 最近事件 {{ formatTime(f.ch.last_event_at) }}</template>
+            </div>
+
+            <div class="channel-fields">
+              <SettingField
+                label="启用通道"
+                hint="停用后不会连接 QQ 开放平台。"
+                :source="chSource(f.ch, 'enabled')"
+                :locked-by="chLockedBy(f.ch, 'enabled')"
+              >
+                <n-switch v-model:value="f.draft.enabled" :disabled="chLocked(f.ch, 'enabled')" />
+              </SettingField>
+              <SettingField
+                label="AppID"
+                hint="QQ 机器人 AppID。"
+                :source="chSource(f.ch, 'app_id')"
+                :locked-by="chLockedBy(f.ch, 'app_id')"
+              >
+                <n-input
+                  v-model:value="f.draft.app_id"
+                  placeholder="QQ 机器人 AppID"
+                  :disabled="chLocked(f.ch, 'app_id')"
+                />
+              </SettingField>
+              <SettingField
+                label="AppSecret"
+                :hint="f.ch.bound ? '已保存凭据，留空表示保持不变；填写新值会覆盖当前密钥。' : '尚未设置，填写后保存即可绑定凭据。'"
+                :source="chSource(f.ch, 'app_secret')"
+                :locked-by="chLockedBy(f.ch, 'app_secret')"
+              >
+                <n-input
+                  v-model:value="f.draft.app_secret"
+                  type="password"
+                  show-password-on="click"
+                  :placeholder="f.ch.bound ? '当前已设置（留空保持不变）' : '请输入 AppSecret'"
+                  :disabled="chLocked(f.ch, 'app_secret')"
+                />
+              </SettingField>
+              <SettingField
+                label="流式输出"
+                hint="开启后回复会边生成边分段发送。"
+                :source="chSource(f.ch, 'streaming')"
+                :locked-by="chLockedBy(f.ch, 'streaming')"
+              >
+                <n-switch v-model:value="f.draft.streaming" :disabled="chLocked(f.ch, 'streaming')" />
+              </SettingField>
+              <SettingField
+                label="文本分片上限"
+                hint="单条文本消息的最大长度（> 0），超出会分片发送。"
+                :source="chSource(f.ch, 'text_chunk_limit')"
+                :locked-by="chLockedBy(f.ch, 'text_chunk_limit')"
+              >
+                <n-input-number
+                  v-model:value="f.draft.text_chunk_limit"
+                  :min="1"
+                  :show-button="false"
+                  :disabled="chLocked(f.ch, 'text_chunk_limit')"
+                />
+              </SettingField>
+            </div>
+
+            <div class="channel-admin-actions">
+              <span class="muted">{{ formDirty(f) ? '有未保存的修改' : '已保存' }}</span>
+              <span class="toolbar-spacer" />
+              <n-button
+                size="small"
+                quaternary
+                :disabled="!formDirty(f) || !!channelSaving"
+                @click="resetChannelForm(f)"
+              >
+                放弃修改
+              </n-button>
+              <n-button
+                size="small"
+                type="primary"
+                :loading="channelSaving === f.ch.id"
+                :disabled="!formDirty(f) || !!channelSaving"
+                @click="saveChannel(f)"
+              >
+                保存通道
+              </n-button>
+            </div>
+          </div>
+        </div>
       </div>
     </template>
   </div>

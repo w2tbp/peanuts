@@ -755,3 +755,23 @@ func (f mwFunc) Name() string { return f.name }
 func (f mwFunc) Handle(ctx context.Context, m *Message, next Next) error {
 	return f.fn(ctx, m, next)
 }
+
+func TestDedupSeenExported(t *testing.T) {
+	d := NewDedup(time.Minute, 2)
+	if d.Seen("") {
+		t.Fatal("empty id should never be dropped")
+	}
+	if d.Seen("x") {
+		t.Fatal("first Seen(x) should be false")
+	}
+	if !d.Seen("x") {
+		t.Fatal("second Seen(x) should be true")
+	}
+	err := d.Handle(context.Background(), &Message{Ev: channel.Event{ID: "x"}}, func(context.Context, *Message) error {
+		t.Fatal("next should not run for duplicate")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected handle error: %v", err)
+	}
+}

@@ -118,6 +118,10 @@ tools:
     restrict_paths: true
     extra_roots: []
     max_files: 4
+  ask_question:
+    timeout: 5m            # 每次提问等待回答的超时时间
+  approval:
+    ttl: 5m                # 主人确认卡片的有效期，超时自动拒绝
 
 schedule:
   enabled: false

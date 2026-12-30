@@ -82,7 +82,7 @@ func (a *Adapter) Capabilities() channel.Capabilities {
 		Streaming:  false,
 		Media:      []string{"image", "file", "voice", "video"},
 		Card:       false,
-		Buttons:    false,
+		Buttons:    true,
 		MaxTextLen: 4500,
 	}
 }
@@ -173,6 +173,9 @@ func (a *Adapter) Send(ctx context.Context, msg channel.Outbound) (channel.Recei
 		p.MsgType = 2
 		p.Content = ""
 		p.Markdown = &Markdown{Content: msg.Text}
+		if msg.Keyboard != nil {
+			p.Keyboard = msg.Keyboard
+		}
 	case channel.OutKindMedia:
 		if msg.Media == nil {
 			return channel.Receipt{}, fmt.Errorf("qqofficial: media outbound without media payload")

@@ -42,6 +42,16 @@ type Event struct {
 	// kept for adapters that need platform-specific wake semantics.
 	RawType  string
 	Mentions []Mention
+	// Interaction carries button callback details for KindInteraction events.
+	Interaction *Interaction
+}
+
+// Interaction is the normalized button callback payload. ButtonData is the
+// raw data string authored on the pressed button; ButtonID is the platform id.
+type Interaction struct {
+	ID         string
+	ButtonID   string
+	ButtonData string
 }
 
 // Mention is one @ entity attached to an inbound message.
@@ -102,8 +112,47 @@ type Outbound struct {
 	Text      string
 	Media     *OutMedia
 	Card      *Card
+	Keyboard  *Keyboard // optional inline buttons for markdown messages
 	ReplyTo   *ReplyRef // nil => active push (msg_seq assigned by Dispatcher)
 	StreamKey string
+}
+
+// Keyboard is the inline button block attached below a markdown message.
+// Field names mirror the QQ official OpenAPI wire format.
+type Keyboard struct {
+	Content KeyboardContent `json:"content"`
+}
+
+type KeyboardContent struct {
+	Rows []KeyboardRow `json:"rows"`
+}
+
+type KeyboardRow struct {
+	Buttons []KeyboardButton `json:"buttons"`
+}
+
+type KeyboardButton struct {
+	ID         string         `json:"id"`
+	RenderData KeyboardRender `json:"render_data"`
+	Action     KeyboardAction `json:"action"`
+	GroupID    string         `json:"group_id,omitempty"`
+}
+
+type KeyboardRender struct {
+	Label        string `json:"label"`
+	VisitedLabel string `json:"visited_label"`
+	Style        int    `json:"style"`
+}
+
+type KeyboardAction struct {
+	Type       int                `json:"type"`
+	Permission KeyboardPermission `json:"permission"`
+	ClickLimit int                `json:"click_limit"`
+	Data       string             `json:"data"`
+}
+
+type KeyboardPermission struct {
+	Type int `json:"type"`
 }
 
 type OutMedia struct {

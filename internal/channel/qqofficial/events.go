@@ -61,6 +61,15 @@ type interactionEvent struct {
 	Data              json.RawMessage `json:"data"`
 }
 
+type interactionData struct {
+	Type       int    `json:"type"`
+	ButtonData string `json:"button_data"`
+	Resolved   *struct {
+		ButtonData string `json:"button_data"`
+		ButtonID   string `json:"button_id"`
+	} `json:"resolved"`
+}
+
 type noticeEvent struct {
 	ID             string `json:"id"`
 	GroupOpenid    string `json:"group_openid"`
@@ -170,17 +179,28 @@ func normalizeDispatch(channelID string, frame dispatchFrame, now time.Time) (ch
 		if err := json.Unmarshal(frame.D, &d); err != nil {
 			return channel.Event{}, false
 		}
+		var data interactionData
+		_ = json.Unmarshal(d.Data, &data)
+		buttonData := data.ButtonData
+		buttonID := ""
+		if data.Resolved != nil {
+			if data.Resolved.ButtonData != "" {
+				buttonData = data.Resolved.ButtonData
+			}
+			buttonID = data.Resolved.ButtonID
+		}
 		ev := channel.Event{
-			ID:         eventID(channelID, d.ID, frame, now),
-			Kind:       channel.KindInteraction,
-			ChannelID:  channelID,
-			ReceivedAt: now,
-			Raw:        frame.D,
+			ID:          eventID(channelID, d.ID, frame, now),
+			Kind:        channel.KindInteraction,
+			ChannelID:   channelID,
+			ReceivedAt:  now,
+			Raw:         frame.D,
+			Interaction: &channel.Interaction{ID: d.ID, ButtonID: buttonID, ButtonData: buttonData},
 		}
 		if d.GroupOpenid != "" {
 			ev.Scope = channel.ScopeGroup
 			ev.PeerID = d.GroupOpenid
-			ev.SenderID = d.GroupMemberOpenid
+			ev.SenderID = firstNonEmpty(d.GroupMemberOpenid, d.UserOpenid)
 		} else if d.UserOpenid != "" {
 			ev.Scope = channel.ScopeC2C
 			ev.PeerID = d.UserOpenid

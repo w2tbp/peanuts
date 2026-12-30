@@ -149,13 +149,23 @@ type StickersConfig struct {
 }
 
 type ToolsConfig struct {
-	SendFile SendFileConfig `yaml:"send_file"`
+	SendFile    SendFileConfig    `yaml:"send_file"`
+	AskQuestion AskQuestionConfig `yaml:"ask_question"`
+	Approval    ApprovalConfig    `yaml:"approval"`
 }
 
 type SendFileConfig struct {
 	RestrictPaths bool     `yaml:"restrict_paths"`
 	ExtraRoots    []string `yaml:"extra_roots"`
 	MaxFiles      int      `yaml:"max_files"`
+}
+
+type AskQuestionConfig struct {
+	Timeout Duration `yaml:"timeout"`
+}
+
+type ApprovalConfig struct {
+	TTL Duration `yaml:"ttl"`
 }
 
 type ScheduleConfig struct {
@@ -206,7 +216,11 @@ func Defaults() Config {
 		},
 		Media:    MediaConfig{Enabled: true, MaxMB: 200, TTLHours: 24, DailyLimit: 200, Vision: VisionConfig{Enabled: false}},
 		Stickers: StickersConfig{Dir: "data/stickers"},
-		Tools:    ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}, MaxFiles: 4}},
+		Tools: ToolsConfig{
+			SendFile:    SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}, MaxFiles: 4},
+			AskQuestion: AskQuestionConfig{Timeout: Duration(5 * time.Minute)},
+			Approval:    ApprovalConfig{TTL: Duration(5 * time.Minute)},
+		},
 		Schedule: ScheduleConfig{Enabled: false},
 		Presets:  map[string]PresetConfig{},
 	}

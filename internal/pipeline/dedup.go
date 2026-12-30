@@ -60,6 +60,16 @@ func (d *Dedup) Handle(ctx context.Context, m *Message, next Next) error {
 	return next(ctx, m)
 }
 
+// Seen records id and reports whether it was already present within TTL.
+// Out-of-band routing (interactions, pending foreground answers) uses it to
+// enforce the same duplicate suppression as the dedup stage.
+func (d *Dedup) Seen(id string) bool {
+	if id == "" {
+		return false
+	}
+	return d.seen(id)
+}
+
 // seen records id and reports whether it was already present within TTL.
 func (d *Dedup) seen(id string) bool {
 	now := d.now()

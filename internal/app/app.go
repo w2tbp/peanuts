@@ -23,6 +23,7 @@ import (
 	"peanuts/internal/channel/qqofficial"
 	"peanuts/internal/command"
 	"peanuts/internal/config"
+	"peanuts/internal/interaction"
 	"peanuts/internal/kernel"
 	"peanuts/internal/media"
 	"peanuts/internal/persona"
@@ -60,21 +61,23 @@ type sharedMiddlewares struct {
 }
 
 type App struct {
-	opts        Options
-	log         *slog.Logger
-	ring        *kernel.LogRing
-	db          *storage.DB
-	cfgMgr      *config.Manager
-	provider    *agent.OpenAI
-	visionProv  *agent.OpenAI
-	mediaMgr    *media.Manager
-	sessions    *session.Manager
-	runtime     *agent.Runtime
-	commands    *command.Router
-	server      *server.Server
-	mw          sharedMiddlewares
-	missingWarn string
-	startedAt   time.Time
+	opts           Options
+	log            *slog.Logger
+	ring           *kernel.LogRing
+	db             *storage.DB
+	cfgMgr         *config.Manager
+	provider       *agent.OpenAI
+	visionProv     *agent.OpenAI
+	mediaMgr       *media.Manager
+	prompts        *interaction.Manager
+	interceptDedup *pipeline.Dedup
+	sessions       *session.Manager
+	runtime        *agent.Runtime
+	commands       *command.Router
+	server         *server.Server
+	mw             sharedMiddlewares
+	missingWarn    string
+	startedAt      time.Time
 
 	// chMu guards channels and runCtx; runCtx is non-nil while Run is active.
 	chMu     sync.RWMutex
@@ -104,6 +107,7 @@ var (
 	_ server.DebugChatter  = (*App)(nil)
 	_ server.Binder        = (*App)(nil)
 	_ pipeline.HistorySink = (*App)(nil)
+	_ interaction.Sender   = (*App)(nil)
 )
 
 func New(ctx context.Context, opts Options) (*App, error) {
@@ -160,16 +164,17 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		bindClient = &qqofficial.QRConnect{}
 	}
 	a := &App{
-		opts:        opts,
-		log:         log,
-		ring:        ring,
-		db:          db,
-		cfgMgr:      cfgMgr,
-		missingWarn: missingWarn,
-		startedAt:   time.Now(),
-		bindClient:  bindClient,
-		baseCtx:     baseCtx,
-		baseCancel:  baseCancel,
+		opts:           opts,
+		log:            log,
+		ring:           ring,
+		db:             db,
+		cfgMgr:         cfgMgr,
+		missingWarn:    missingWarn,
+		startedAt:      time.Now(),
+		bindClient:     bindClient,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		interceptDedup: pipeline.NewDedup(10*time.Minute, 0),
 	}
 	a.mediaMgr = media.New(media.Options{
 		Root:       filepath.Join(opts.DataDir, "media"),
@@ -234,6 +239,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Log:               log,
 	})
 	stickerLib := sticker.New(resolveStickerDir(opts.DataDir, cfg.Stickers.Dir))
+	a.prompts = interaction.NewManager(interaction.Options{
+		Sender:          a,
+		QuestionTimeout: cfg.Tools.AskQuestion.Timeout.D(),
+		ApprovalTTL:     cfg.Tools.Approval.TTL.D(),
+		Logger:          log,
+	})
 	tools := tool.NewRegistry()
 	tools.Register(tool.QQSend{})
 	tools.Register(tool.SendFile{
@@ -241,6 +252,8 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		ExtraRoots:   resolveDataPaths(opts.DataDir, cfg.Tools.SendFile.ExtraRoots),
 		AllowAnyPath: !cfg.Tools.SendFile.RestrictPaths,
 	})
+	tools.Register(tool.AskQuestion{Asker: a.prompts})
+	tools.Register(tool.Approval{Approver: a.prompts})
 	tools.Register(tool.StickerSend{Catalog: stickerLib})
 	if visionDescriber != nil {
 		tools.Register(tool.DescribeImage{
@@ -487,6 +500,7 @@ func (a *App) buildChannelRuntime(cc config.ChannelConfig) (*channelRuntime, err
 		cfg:        cc,
 		adapter:    adapter,
 		dispatcher: dispatcher,
+		access:     access,
 		chain:      chain,
 	}, nil
 }

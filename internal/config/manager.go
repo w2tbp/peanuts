@@ -550,6 +550,12 @@ func validate(c *Config) (warnings []string, err error) {
 	if c.Tools.SendFile.MaxFiles < 1 {
 		return nil, fmt.Errorf("config: tools.send_file.max_files must be >= 1")
 	}
+	if c.Tools.AskQuestion.Timeout <= 0 {
+		return nil, fmt.Errorf("config: tools.ask_question.timeout must be > 0")
+	}
+	if c.Tools.Approval.TTL <= 0 {
+		return nil, fmt.Errorf("config: tools.approval.ttl must be > 0")
+	}
 
 	if c.Media.MaxMB <= 0 {
 		return nil, fmt.Errorf("config: media.max_mb must be > 0")

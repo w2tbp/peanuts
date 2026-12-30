@@ -584,8 +584,8 @@ type Manager interface {
 | `describe_image` | member | 视觉理解：调用配置的视觉模型（`vision.provider/model`），输入 media 里的图片 | P1 |
 | `recall` | member | 记忆召回：`memory.Recall`，返回带时间/来源的片段 | P1 |
 | `memory_note` / `memory_search` | owner | 让模型主动记一条 / 查旧账（对齐 roost 记忆工具） | P2 |
-| `ask_question` | member | 向用户提问：单选=内联按钮，多选=编号回复；`ask_timeout` 默认 5 分钟 | P1 |
-| `approval` | owner | 高危操作请求主人确认（按钮「允许/拒绝」）；一次性、带 TTL | P1 |
+| `ask_question` | member | 向用户提问：单选=内联按钮（无按钮渠道/发送失败自动回退编号文本），多选/开放题=编号或自由文本回复；`tools.ask_question.timeout` 默认 5 分钟；`/stop` 可中止 | P1 |
+| `approval` | owner | 高危操作请求主人确认（按钮「允许一次/拒绝」，仅主人点击有效）；一次性、nonce 校验、`tools.approval.ttl` 默认 5 分钟；不支持按钮或发送失败时 fail-closed（不执行） | P1 |
 | `group_info` / `group_member` | member | 群信息、成员名单（只读） | P2 |
 | `group_admin` | owner | 禁言/撤回他人/全员禁言/黑名单（写操作，经 approval 中继） | P2 |
 | `sticker_send` | member | 按序号/标签发梗图（见 5.9） | P1 |
@@ -949,6 +949,11 @@ tools:
   send_file:
     restrict_paths: true
     extra_roots: []
+    max_files: 4
+  ask_question:
+    timeout: 5m             # 每次提问等待回答的超时时间
+  approval:
+    ttl: 5m                 # 主人确认卡片有效期，超时自动拒绝
 schedule:
   enabled: false
 ```

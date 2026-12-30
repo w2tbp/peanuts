@@ -80,32 +80,53 @@ func toSet(items []string) map[string]bool {
 
 func (a *Access) Name() string { return "access" }
 
-func (a *Access) Handle(ctx context.Context, m *Message, next Next) error {
-	var p accessPolicy
-	switch m.Ev.Scope {
+// policyFor returns the access policy for scope.
+func (a *Access) policyFor(scope channel.Scope) (accessPolicy, bool) {
+	if a == nil {
+		return accessPolicy{}, false
+	}
+	switch scope {
 	case channel.ScopeC2C:
-		p = a.c2c
+		return a.c2c, true
 	case channel.ScopeGroup:
-		p = a.group
+		return a.group, true
 	default:
-		m.Allowed = false
-		m.SilentDrop = true
-		return nil
+		return accessPolicy{}, false
 	}
-	subject := m.Ev.PeerID
-	if p.deny[subject] {
-		m.Allowed = false
-		m.SilentDrop = true
-		return nil
+}
+
+// policyAllows reports whether peerID passes the policy (deny wins).
+func policyAllows(p accessPolicy, peerID string) bool {
+	if peerID == "" {
+		return false
 	}
-	allowed := false
+	if p.deny[peerID] {
+		return false
+	}
 	switch p.mode {
 	case AccessOpen:
-		allowed = true
+		return true
 	case AccessAllow:
-		allowed = p.allow[subject]
+		return p.allow[peerID]
+	default:
+		return false
 	}
-	if !allowed {
+}
+
+// Allows reports whether an event for (scope, peerID) passes the access
+// policy. It lets out-of-band routing (button interactions, pending question
+// answers) enforce the same zero-output rules as the pipeline stage.
+func (a *Access) Allows(scope channel.Scope, peerID string) bool {
+	p, ok := a.policyFor(scope)
+	if !ok {
+		return false
+	}
+	return policyAllows(p, peerID)
+}
+
+func (a *Access) Handle(ctx context.Context, m *Message, next Next) error {
+	p, ok := a.policyFor(m.Ev.Scope)
+	if !ok || !policyAllows(p, m.Ev.PeerID) {
 		m.Allowed = false
 		m.SilentDrop = true
 		return nil

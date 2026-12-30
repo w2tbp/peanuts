@@ -545,7 +545,7 @@ func TestAdapterSendPayloads(t *testing.T) {
 		t.Errorf("ID = %q", ad.ID())
 	}
 	caps := ad.Capabilities()
-	if !caps.Markdown || caps.Streaming || caps.Card || caps.MaxTextLen != 4500 || len(caps.Media) != 4 {
+	if !caps.Markdown || !caps.Buttons || caps.Streaming || caps.Card || caps.MaxTextLen != 4500 || len(caps.Media) != 4 {
 		t.Errorf("caps = %+v", caps)
 	}
 	if h := ad.Health(); h.State != "disconnected" {
@@ -653,6 +653,77 @@ func TestAdapterSendPayloads(t *testing.T) {
 	}
 }
 
+func TestAdapterSendKeyboardPayload(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", tokenHandler(new(atomic.Int32)))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"id":"out-kb"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	ad := NewAdapter(Options{
+		ChannelID: "qq-main", AppID: "app1", AppSecret: "secret",
+		BaseURL: srv.URL, TokenURL: srv.URL + "/token",
+		HTTPClient: srv.Client(), Logger: discardLogger(),
+	})
+	kb := &channel.Keyboard{Content: channel.KeyboardContent{Rows: []channel.KeyboardRow{{
+		Buttons: []channel.KeyboardButton{{
+			ID:         "q-q1-opt-0",
+			RenderData: channel.KeyboardRender{Label: "红", VisitedLabel: "已选", Style: 1},
+			Action: channel.KeyboardAction{
+				Type: 1, Permission: channel.KeyboardPermission{Type: 2}, ClickLimit: 1,
+				Data: `{"t":"question","q":"q1","i":0}`,
+			},
+			GroupID: "q-q1",
+		}},
+	}}}}
+	if _, err := ad.Send(context.Background(), channel.Outbound{
+		Scope: channel.ScopeC2C, PeerID: "u1", Kind: channel.OutKindMarkdown,
+		Text: "**选一个**", Keyboard: kb,
+	}); err != nil {
+		t.Fatalf("send keyboard: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("requests = %d", len(bodies))
+	}
+	b := bodies[0]
+	if b["msg_type"] != float64(2) || b["content"] != "" {
+		t.Fatalf("body = %v", b)
+	}
+	if md, _ := b["markdown"].(map[string]any); md["content"] != "**选一个**" {
+		t.Fatalf("markdown = %v", b["markdown"])
+	}
+	keyboard, _ := b["keyboard"].(map[string]any)
+	content, _ := keyboard["content"].(map[string]any)
+	rows, _ := content["rows"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("keyboard content = %v", keyboard)
+	}
+	row, _ := rows[0].(map[string]any)
+	buttons, _ := row["buttons"].([]any)
+	if len(buttons) != 1 {
+		t.Fatalf("row = %v", row)
+	}
+	btn, _ := buttons[0].(map[string]any)
+	if btn["id"] != "q-q1-opt-0" || btn["group_id"] != "q-q1" {
+		t.Fatalf("button = %v", btn)
+	}
+	action, _ := btn["action"].(map[string]any)
+	if action["type"] != float64(1) || action["click_limit"] != float64(1) || action["data"] != `{"t":"question","q":"q1","i":0}` {
+		t.Fatalf("action = %v", action)
+	}
+}
+
 func TestNormalizeDispatch(t *testing.T) {
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	s := int64(7)
@@ -744,6 +815,23 @@ func TestNormalizeDispatch(t *testing.T) {
 		if ev.Kind != channel.KindInteraction || ev.Scope != channel.ScopeGroup || ev.PeerID != "g1" ||
 			ev.SenderID != "mem1" || ev.ReplyRef == nil || ev.ReplyRef.EventID != "int1" || ev.ReplyRef.MsgID != "" {
 			t.Errorf("event = %+v ref=%+v", ev, ev.ReplyRef)
+		}
+		if ev.Interaction == nil || ev.Interaction.ButtonData != "approve" || ev.Interaction.ID != "int1" {
+			t.Errorf("interaction = %+v", ev.Interaction)
+		}
+	})
+
+	t.Run("interaction resolved button payload", func(t *testing.T) {
+		ev, ok := normalizeDispatch("qq-main", frame("INTERACTION_CREATE",
+			`{"id":"int3","type":11,"group_openid":"g1","user_openid":"u1","data":{"button_data":"stale","resolved":{"button_data":"{\"t\":\"approval\",\"d\":\"allow\",\"n\":\"abcd1234\"}","button_id":"approval-allow"}}}`), now)
+		if !ok {
+			t.Fatal("not ok")
+		}
+		if ev.SenderID != "u1" {
+			t.Errorf("sender fallback = %q, want u1", ev.SenderID)
+		}
+		if ev.Interaction == nil || ev.Interaction.ButtonID != "approval-allow" || ev.Interaction.ButtonData != `{"t":"approval","d":"allow","n":"abcd1234"}` {
+			t.Errorf("interaction = %+v", ev.Interaction)
 		}
 	})
 

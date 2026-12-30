@@ -81,17 +81,28 @@ func (d *Dispatcher) Send(ctx context.Context, msg Outbound) ([]Receipt, error) 
 		if kind == OutKindMarkdown && !d.caps.Markdown {
 			kind = OutKindText
 		}
+		keyboard := msg.Keyboard
+		if keyboard != nil && !d.caps.Buttons {
+			keyboard = nil
+		}
+		if keyboard != nil && kind == OutKindText && d.caps.Markdown {
+			kind = OutKindMarkdown
+		}
 		chunks := SplitMarkdown(msg.Text, d.chunkLimit)
 		if len(chunks) == 0 {
 			return nil, fmt.Errorf("channel: empty outbound text")
 		}
 		receipts := make([]Receipt, 0, len(chunks))
-		for _, chunk := range chunks {
+		for i, chunk := range chunks {
 			part := msg
 			part.Kind = kind
 			part.Text = chunk
 			part.Media = nil
 			part.Card = nil
+			part.Keyboard = nil
+			if i == len(chunks)-1 {
+				part.Keyboard = keyboard
+			}
 			r, err := d.sendWithFallback(ctx, part)
 			if err != nil {
 				return receipts, err

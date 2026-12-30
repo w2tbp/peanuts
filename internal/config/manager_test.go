@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const baseYAML = `
@@ -54,6 +55,9 @@ func TestLoadDefaultsAndSources(t *testing.T) {
 	}
 	if !cfg.Tools.SendFile.RestrictPaths || cfg.Tools.SendFile.MaxFiles != 4 {
 		t.Errorf("send_file defaults: %+v", cfg.Tools.SendFile)
+	}
+	if cfg.Tools.AskQuestion.Timeout.D() != 5*time.Minute || cfg.Tools.Approval.TTL.D() != 5*time.Minute {
+		t.Errorf("interaction timeouts: ask=%v approval=%v", cfg.Tools.AskQuestion.Timeout, cfg.Tools.Approval.TTL)
 	}
 
 	snap := m.Current()
@@ -246,6 +250,8 @@ func TestValidationErrors(t *testing.T) {
 		{"bad quiet window", baseYAML + "\nrules:\n  quiet_window:\n    idle_ms: 1000\n    max_wait_ms: 0\n", "max_wait_ms"},
 		{"bad embedder", baseYAML + "\nmemory:\n  embedder:\n    type: openai-compatible\n", "embedder"},
 		{"bad compression", baseYAML + "\nagent:\n  context:\n    compress_at_ratio: 1.5\n", "compress_at_ratio"},
+		{"zero ask timeout", baseYAML + "\ntools:\n  ask_question:\n    timeout: 0s\n", "ask_question.timeout"},
+		{"zero approval ttl", baseYAML + "\ntools:\n  approval:\n    ttl: 0s\n", "approval.ttl"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

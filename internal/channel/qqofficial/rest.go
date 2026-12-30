@@ -386,13 +386,14 @@ type Media struct {
 }
 
 type SendPayload struct {
-	MsgType  int       `json:"msg_type"`
-	Content  string    `json:"content"`
-	MsgID    string    `json:"msg_id,omitempty"`
-	MsgSeq   int       `json:"msg_seq,omitempty"`
-	EventID  string    `json:"event_id,omitempty"`
-	Markdown *Markdown `json:"markdown,omitempty"`
-	Media    *Media    `json:"media,omitempty"`
+	MsgType  int               `json:"msg_type"`
+	Content  string            `json:"content"`
+	MsgID    string            `json:"msg_id,omitempty"`
+	MsgSeq   int               `json:"msg_seq,omitempty"`
+	EventID  string            `json:"event_id,omitempty"`
+	Markdown *Markdown         `json:"markdown,omitempty"`
+	Keyboard *channel.Keyboard `json:"keyboard,omitempty"`
+	Media    *Media            `json:"media,omitempty"`
 }
 
 func messagePath(scope channel.Scope, peerID string) string {

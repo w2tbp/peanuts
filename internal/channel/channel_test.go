@@ -369,3 +369,57 @@ func TestDispatcherErrorPropagatesNonPassive(t *testing.T) {
 		t.Fatalf("want boom, got %v", err)
 	}
 }
+
+func TestDispatcherKeyboardCapabilities(t *testing.T) {
+	ctx := context.Background()
+	kb := &Keyboard{Content: KeyboardContent{Rows: []KeyboardRow{{Buttons: []KeyboardButton{{ID: "b1"}}}}}}
+
+	// Buttons unsupported: keyboard dropped.
+	d, fa := newTestDispatcher(Capabilities{Markdown: true, Buttons: false, MaxTextLen: 1000}, DispatcherOptions{})
+	if _, err := d.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindMarkdown, Text: "**q**", Keyboard: kb}); err != nil {
+		t.Fatalf("send markdown: %v", err)
+	}
+	sent := fa.snapshot()
+	if len(sent) != 1 || sent[0].Kind != OutKindMarkdown || sent[0].Keyboard != nil {
+		t.Fatalf("keyboard should be dropped: %+v", sent)
+	}
+
+	// Text + keyboard upgrades to markdown when supported.
+	d2, fa2 := newTestDispatcher(Capabilities{Markdown: true, Buttons: true, MaxTextLen: 1000}, DispatcherOptions{})
+	if _, err := d2.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindText, Text: "q", Keyboard: kb}); err != nil {
+		t.Fatalf("send text+keyboard: %v", err)
+	}
+	sent2 := fa2.snapshot()
+	if len(sent2) != 1 || sent2[0].Kind != OutKindMarkdown || sent2[0].Keyboard == nil {
+		t.Fatalf("text+keyboard should become markdown: %+v", sent2)
+	}
+
+	// Multi-chunk markdown keeps the keyboard only on the last chunk.
+	d3, fa3 := newTestDispatcher(Capabilities{Markdown: true, Buttons: true, MaxTextLen: 20}, DispatcherOptions{})
+	if _, err := d3.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindMarkdown, Text: strings.Repeat("a", 55), Keyboard: kb}); err != nil {
+		t.Fatalf("send chunked: %v", err)
+	}
+	sent3 := fa3.snapshot()
+	if len(sent3) < 2 {
+		t.Fatalf("expected multiple chunks, got %d", len(sent3))
+	}
+	for i, m := range sent3 {
+		last := i == len(sent3)-1
+		if last && m.Keyboard == nil {
+			t.Errorf("last chunk missing keyboard: %+v", m)
+		}
+		if !last && m.Keyboard != nil {
+			t.Errorf("chunk %d should not carry keyboard", i)
+		}
+	}
+
+	// Text + keyboard without button support stays plain text with keyboard dropped.
+	d4, fa4 := newTestDispatcher(Capabilities{Markdown: true, Buttons: false, MaxTextLen: 1000}, DispatcherOptions{})
+	if _, err := d4.Send(ctx, Outbound{Scope: ScopeC2C, PeerID: "U1", Kind: OutKindText, Text: "q", Keyboard: kb}); err != nil {
+		t.Fatalf("send text: %v", err)
+	}
+	sent4 := fa4.snapshot()
+	if len(sent4) != 1 || sent4[0].Kind != OutKindText || sent4[0].Keyboard != nil {
+		t.Fatalf("text without button caps = %+v", sent4)
+	}
+}

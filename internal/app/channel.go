@@ -22,6 +22,7 @@ type channelRuntime struct {
 	cfg        config.ChannelConfig
 	adapter    channel.Adapter
 	dispatcher *channel.Dispatcher
+	access     *pipeline.Access
 	chain      *pipeline.Chain
 
 	// Guarded by App.chMu.
@@ -190,6 +191,26 @@ func (a *App) handleEvent(ctx context.Context, cr *channelRuntime, ev channel.Ev
 	if ev.ReplyRef.Valid() {
 		cr.dispatcher.Remember(ev.Scope, ev.PeerID, *ev.ReplyRef)
 	}
+	if ev.Kind == channel.KindInteraction {
+		if a.prompts != nil && cr.access != nil && cr.access.Allows(ev.Scope, ev.PeerID) {
+			if a.interceptSeen(ev.ID) {
+				return
+			}
+			a.prompts.HandleInteraction(ev, isOwner(cr.cfg.Owners, ev.SenderID))
+		}
+		return
+	}
+	if ev.Kind == channel.KindMessage && a.prompts != nil && cr.access != nil && cr.access.Allows(ev.Scope, ev.PeerID) {
+		text := strings.TrimSpace(ev.Text)
+		if text != "" && !strings.HasPrefix(text, "/") {
+			if a.interceptSeen(ev.ID) {
+				return
+			}
+			if a.prompts.HandleText(ev) {
+				return
+			}
+		}
+	}
 	msg := &pipeline.Message{Ev: ev, ReceivedAt: ev.ReceivedAt}
 	if msg.ReceivedAt.IsZero() {
 		msg.ReceivedAt = time.Now()
@@ -325,6 +346,35 @@ func (a *App) RecordGroupMessage(ctx context.Context, m *pipeline.Message) error
 }
 
 // Deliver implements agent.Deliverer for tool-produced outbound messages.
+// SupportsButtons reports whether the channel adapter can render QQ inline
+// keyboards. Unsupported channels fail approval closed.
+func (a *App) interceptSeen(id string) bool {
+	if id == "" || a.interceptDedup == nil {
+		return false
+	}
+	return a.interceptDedup.Seen(id)
+}
+
+func (a *App) SupportsButtons(channelID string) bool {
+	cr := a.channelByID(channelID)
+	if cr == nil {
+		return false
+	}
+	return cr.dispatcher.Capabilities().Buttons
+}
+
+func isOwner(owners []string, senderID string) bool {
+	if senderID == "" {
+		return false
+	}
+	for _, o := range owners {
+		if o != "" && o == senderID {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) Deliver(ctx context.Context, channelID string, out channel.Outbound) error {
 	cr := a.channelByID(channelID)
 	if cr == nil {

@@ -3,6 +3,8 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -106,7 +108,7 @@ func TestFileLocksDBAtLoad(t *testing.T) {
 	m, err := Load([]byte(baseYAML), Options{
 		Env: envMap(map[string]string{"TEST_API_KEY": "k"}),
 		DB: map[string]json.RawMessage{
-			"llm.default_model": json.RawMessage(`"from-db"`),
+			"llm.default_model":   json.RawMessage(`"from-db"`),
 			"rules.sticker_level": json.RawMessage(`"active"`),
 		},
 	})
@@ -262,5 +264,43 @@ channels:
 	}
 	if !found {
 		t.Errorf("expected owners warning, got %v", m.Warnings())
+	}
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "configs", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("read example config: %v", err)
+	}
+	env := envMap(map[string]string{
+		"DEEPSEEK_API_KEY":  "sk-test",
+		"QQ_BOT_APP_ID":     "1001",
+		"QQ_BOT_APP_SECRET": "secret",
+	})
+	m, err := Load(data, Options{Env: env})
+	if err != nil {
+		t.Fatalf("Load example: %v", err)
+	}
+	cfg := m.Current().Config()
+	if cfg.Server.Listen != "127.0.0.1:8787" || cfg.LLM.DefaultProvider != "deepseek" || cfg.LLM.DefaultModel != "deepseek-chat" {
+		t.Fatalf("unexpected core config: %+v", cfg.Server)
+	}
+	if len(cfg.Channels) != 1 || cfg.Channels[0].ID != "qq-main" || cfg.Channels[0].AppID != "1001" {
+		t.Fatalf("channels = %+v", cfg.Channels)
+	}
+	if cfg.Rules.StickerLevel != "normal" || cfg.Stickers.Dir != "data/stickers" {
+		t.Fatalf("sticker config: level=%q dir=%q", cfg.Rules.StickerLevel, cfg.Stickers.Dir)
+	}
+	if cfg.Memory.Embedder.Type != "none" || !cfg.Memory.Enabled {
+		t.Fatalf("memory config = %+v", cfg.Memory)
+	}
+	foundOwnerWarn := false
+	for _, w := range m.Warnings() {
+		if strings.Contains(w, "owners is empty") {
+			foundOwnerWarn = true
+		}
+	}
+	if !foundOwnerWarn {
+		t.Fatalf("expected owners empty warning, got %v", m.Warnings())
 	}
 }

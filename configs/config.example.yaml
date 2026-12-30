@@ -1,0 +1,104 @@
+# peanuts 示例配置（复制到 <data>/config.yaml，或用 --config 指定路径）
+# 支持环境变量展开（VAR 与 VAR:-default 两种占位写法）；config.yaml 为只读启动基线，
+# 管理台动态配置写入 SQLite settings 表（优先级：默认值 < SQLite settings < 文件/env）。
+
+server:
+  listen: 127.0.0.1:8787
+  # admin_token 留空则首次启动自动生成并写入 <data>/admin.token（0600）。
+  # 也可在这里显式填写（或用环境变量展开注入，此时不再生成文件）。
+  # admin_token: ""
+
+log:
+  level: info          # debug | info | warn | error
+  format: text         # text | json
+
+llm:
+  default_provider: deepseek
+  default_model: deepseek-chat
+  providers:
+    deepseek:
+      type: openai-compatible
+      base_url: https://api.deepseek.com/v1
+      api_key: ${DEEPSEEK_API_KEY}
+      models: [deepseek-chat, deepseek-reasoner]
+
+agent:
+  max_tool_iterations: 8
+  processing_timeout: 30m
+  max_queue: 20
+  history_limit: 10
+  stream_throttle_ms: 1500
+  context:
+    compress_at_ratio: 0.75
+    keep_recent: 20
+
+channels:
+  - id: qq-main
+    kind: qqofficial
+    enabled: true
+    app_id: ${QQ_BOT_APP_ID}
+    app_secret: ${QQ_BOT_APP_SECRET}
+    streaming: true
+    text_chunk_limit: 4500
+    access:
+      # 访问控制按会话对端判定：c2c 为用户 openid，群为 group_openid。
+      # c2c_mode / group_mode 可选 open | allowlist | disabled；默认 allowlist。
+      c2c_mode: allowlist
+      c2c_allow: []
+      c2c_deny: []
+      group_mode: allowlist
+      group_allow: []
+      group_deny: []
+    owners: []            # 主人 openid 列表；为空时启动日志强警告（任何工具都不会以 owner 档暴露）
+
+rules:
+  wake:
+    enabled: true
+    strong: []
+    weak: []
+    excludes: []
+  quiet_window:
+    idle_ms: 8000
+    empty_shell_ms: 20000
+    max_wait_ms: 30000
+    max_fragments: 4
+  sticker_level: normal   # off | quiet | normal | active（梗图积极度，唯一配置位置）
+
+persona:
+  direct_file: persona/direct.md
+  group_file: persona/group.md
+  lessons_dir: persona/lessons
+
+memory:
+  enabled: true
+  embedder:
+    type: none              # none = 纯 FTS5 关键词档，零外部依赖；配好 embedding 后改 openai-compatible
+    base_url: ${EMBED_BASE_URL:-}
+    api_key: ${EMBED_API_KEY:-}
+    model: ${EMBED_MODEL:-}
+    dims: 1024
+  retrieval:
+    top_k: 6
+    rrf_k: 60
+  consolidate:
+    enabled: true
+    schedule: "0 4 * * *"   # 凌晨 4 点
+
+media:
+  max_mb: 200
+  ttl_hours: 24
+  vision:
+    enabled: false
+    provider: deepseek
+    model: ""
+
+stickers:
+  dir: data/stickers        # 仅梗图目录；档位见 rules.sticker_level
+
+tools:
+  send_file:
+    restrict_paths: true
+    extra_roots: []
+
+schedule:
+  enabled: false

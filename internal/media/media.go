@@ -32,6 +32,7 @@ var (
 	ErrStoreMissing = errors.New("media: ledger store unavailable")
 	ErrFetch        = errors.New("media: download failed")
 	ErrQuota        = errors.New("media: daily download quota exceeded")
+	ErrUnsafePath   = errors.New("media: refusing to remove file outside media root")
 )
 
 // Request describes one inbound attachment to cache.
@@ -72,6 +73,24 @@ type Store interface {
 	PutMedia(ctx context.Context, entry Entry) error
 	DeleteMedia(ctx context.Context, id int64) error
 	ExpiredMedia(ctx context.Context, now time.Time) ([]Entry, error)
+}
+
+// EntryLookup is an optional Store extension used by the admin API to remove a
+// single ledger entry by id.
+type EntryLookup interface {
+	GetMedia(ctx context.Context, id int64) (Entry, bool, error)
+}
+
+// CleanupResult reports what a cleanup pass removed.
+type CleanupResult struct {
+	Removed    int
+	FreedBytes int64
+}
+
+// RemoveResult reports a single-entry removal.
+type RemoveResult struct {
+	Entry       Entry
+	FileRemoved bool
 }
 
 // Options configures a Manager. MaxMB <= 0 falls back to 200. TTLHours <= 0
@@ -559,31 +578,91 @@ func entryExpired(entry Entry, now time.Time) bool {
 // Cleanup removes expired ledger rows and their files. TTLHours <= 0 disables
 // expiry entirely.
 func (m *Manager) Cleanup(ctx context.Context) (int, error) {
+	res, err := m.CleanupDetails(ctx)
+	return res.Removed, err
+}
+
+// CleanupDetails is Cleanup plus the number of file bytes actually freed.
+func (m *Manager) CleanupDetails(ctx context.Context) (CleanupResult, error) {
+	var res CleanupResult
 	if m == nil || m.store == nil || m.ttlHours <= 0 {
-		return 0, nil
+		return res, nil
 	}
 	entries, err := m.store.ExpiredMedia(ctx, m.now())
 	if err != nil {
-		return 0, fmt.Errorf("media: list expired entries: %w", err)
+		return res, fmt.Errorf("media: list expired entries: %w", err)
 	}
-	cleaned := 0
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return cleaned, err
+			return res, err
 		}
-		if entry.Path != "" {
-			if rerr := os.Remove(entry.Path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				m.log.Warn("remove expired media file failed", "path", entry.Path, "err", rerr)
-				continue
-			}
+		removed, rerr := m.removeFile(entry.Path)
+		if rerr != nil {
+			m.log.Warn("remove expired media file failed", "path", entry.Path, "err", rerr)
+			continue
 		}
 		if derr := m.store.DeleteMedia(ctx, entry.ID); derr != nil {
 			m.log.Warn("delete expired media ledger row failed", "id", entry.ID, "err", derr)
 			continue
 		}
-		cleaned++
+		res.Removed++
+		if removed {
+			res.FreedBytes += entry.Size
+		}
 	}
-	return cleaned, nil
+	return res, nil
+}
+
+// Remove deletes one ledger entry and its cached file. found is false when the
+// ledger row does not exist.
+func (m *Manager) Remove(ctx context.Context, id int64) (RemoveResult, bool, error) {
+	if m == nil || m.store == nil {
+		return RemoveResult{}, false, ErrStoreMissing
+	}
+	lookup, ok := m.store.(EntryLookup)
+	if !ok {
+		return RemoveResult{}, false, ErrStoreMissing
+	}
+	entry, found, err := lookup.GetMedia(ctx, id)
+	if err != nil {
+		return RemoveResult{}, false, fmt.Errorf("media: get ledger entry: %w", err)
+	}
+	if !found {
+		return RemoveResult{}, false, nil
+	}
+	removed, err := m.removeFile(entry.Path)
+	if err != nil {
+		return RemoveResult{}, true, err
+	}
+	if err := m.store.DeleteMedia(ctx, entry.ID); err != nil {
+		return RemoveResult{}, true, fmt.Errorf("media: delete ledger entry: %w", err)
+	}
+	return RemoveResult{Entry: entry, FileRemoved: removed}, true, nil
+}
+
+func (m *Manager) removeFile(path string) (bool, error) {
+	if strings.TrimSpace(path) == "" {
+		return false, nil
+	}
+	absRoot, err := filepath.Abs(m.root)
+	if err != nil {
+		return false, fmt.Errorf("media: resolve media root: %w", err)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false, fmt.Errorf("media: resolve media path: %w", err)
+	}
+	rel, err := filepath.Rel(absRoot, absPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false, fmt.Errorf("%w: %s", ErrUnsafePath, path)
+	}
+	if err := os.Remove(absPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("media: remove file: %w", err)
+	}
+	return true, nil
 }
 
 // CleanupLoop runs Cleanup once immediately and then on every interval tick

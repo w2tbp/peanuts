@@ -48,6 +48,17 @@ func (s *memStore) PutMedia(ctx context.Context, entry media.Entry) error {
 	return nil
 }
 
+func (s *memStore) GetMedia(ctx context.Context, id int64) (media.Entry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.rows {
+		if e.ID == id {
+			return e, true, nil
+		}
+	}
+	return media.Entry{}, false, nil
+}
+
 func (s *memStore) DeleteMedia(ctx context.Context, id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -371,14 +382,15 @@ func TestManagerCleanupLoopStopsOnCancel(t *testing.T) {
 	past := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
 	st := newMemStore()
-	oldPath := filepath.Join(t.TempDir(), "old.png")
+	root := t.TempDir()
+	oldPath := filepath.Join(root, "old.png")
 	if err := os.WriteFile(oldPath, []byte("old"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if err := st.PutMedia(ctx, media.Entry{ChannelID: "qq-main", URLHash: "expired", Path: oldPath, Size: 3, CreatedAt: past, ExpiresAt: past.Add(time.Hour)}); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	mgr := media.New(media.Options{Root: t.TempDir(), MaxMB: 1, TTLHours: 1, Store: st, Fetcher: &fakeFetcher{}, Now: func() time.Time { return now }})
+	mgr := media.New(media.Options{Root: root, MaxMB: 1, TTLHours: 1, Store: st, Fetcher: &fakeFetcher{}, Now: func() time.Time { return now }})
 	loopCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -442,5 +454,80 @@ func TestHTTPFetcherSecurityAndRedirect(t *testing.T) {
 		if _, err := strict.Get(ctx, target); err == nil || !strings.Contains(err.Error(), "blocked") {
 			t.Errorf("strict Get(%s) err = %v, want blocked", target, err)
 		}
+	}
+}
+
+func TestManagerCleanupDetailsAndRemove(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	st := newMemStore()
+	mgr := media.New(media.Options{Root: root, MaxMB: 1, TTLHours: 1, Store: st, Fetcher: &fakeFetcher{}, Now: func() time.Time { return now }})
+
+	writeFile := func(name string, data []byte) string {
+		t.Helper()
+		p := filepath.Join(root, name)
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+	expiredPath := writeFile("expired.png", []byte("old-data"))
+	freshPath := writeFile("fresh.png", []byte("fresh-data"))
+	if err := st.PutMedia(ctx, media.Entry{ChannelID: "qq-main", URLHash: "old", Path: expiredPath, Size: 8, MIME: "image/png", CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Hour)}); err != nil {
+		t.Fatalf("put expired: %v", err)
+	}
+	if err := st.PutMedia(ctx, media.Entry{ChannelID: "qq-main", URLHash: "new", Path: freshPath, Size: 10, MIME: "image/png", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatalf("put fresh: %v", err)
+	}
+	oldEntry, _, _ := st.FindMedia(ctx, "qq-main", "old")
+	freshEntry, _, _ := st.FindMedia(ctx, "qq-main", "new")
+
+	res, err := mgr.CleanupDetails(ctx)
+	if err != nil || res.Removed != 1 || res.FreedBytes != 8 {
+		t.Fatalf("CleanupDetails = %+v, %v", res, err)
+	}
+	if _, err := os.Stat(expiredPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expired file still present: %v", err)
+	}
+	// A missing file still allows the ledger row to be removed.
+	if err := st.PutMedia(ctx, media.Entry{ChannelID: "qq-main", URLHash: "gone", Path: filepath.Join(root, "missing.png"), Size: 5, CreatedAt: now, ExpiresAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatalf("put gone: %v", err)
+	}
+	if res, err = mgr.CleanupDetails(ctx); err != nil || res.Removed != 1 || res.FreedBytes != 0 {
+		t.Fatalf("CleanupDetails missing file = %+v, %v", res, err)
+	}
+	if oldEntry.ID == 0 || freshEntry.ID == 0 {
+		t.Fatalf("IDs missing: old=%+v fresh=%+v", oldEntry, freshEntry)
+	}
+
+	rm, found, err := mgr.Remove(ctx, freshEntry.ID)
+	if err != nil || !found || !rm.FileRemoved || rm.Entry.URLHash != "new" {
+		t.Fatalf("Remove = %+v found=%v err=%v", rm, found, err)
+	}
+	if _, err := os.Stat(freshPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("removed file still present: %v", err)
+	}
+	if _, found, err := mgr.Remove(ctx, freshEntry.ID); err != nil || found {
+		t.Fatalf("Remove again found=%v err=%v", found, err)
+	}
+
+	// Ledger paths outside the media root must never be deleted.
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := st.PutMedia(ctx, media.Entry{ChannelID: "qq-main", URLHash: "evil", Path: outside, Size: 4, CreatedAt: now}); err != nil {
+		t.Fatalf("put evil: %v", err)
+	}
+	evil, _, _ := st.FindMedia(ctx, "qq-main", "evil")
+	if _, found, err := mgr.Remove(ctx, evil.ID); !found || !errors.Is(err, media.ErrUnsafePath) {
+		t.Fatalf("Remove outside found=%v err=%v", found, err)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside file was touched: %v", err)
+	}
+	if _, ok, _ := st.FindMedia(ctx, "qq-main", "evil"); !ok {
+		t.Fatal("unsafe entry should stay in ledger when removal fails")
 	}
 }

@@ -31,7 +31,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   const headers = new Headers(init.headers)
   const token = getToken()
   if (token) headers.set('Authorization', `Bearer ${token}`)
-  if (init.body !== undefined && !headers.has('Content-Type')) {
+  if (init.body !== undefined && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
   let res: Response
@@ -72,4 +72,36 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     throw new ApiError(res.status, message, lockedBy, key)
   }
   return data as T
+}
+
+
+export async function apiFetchBlob(path: string): Promise<Blob> {
+  const headers = new Headers()
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  let res: Response
+  try {
+    res = await fetch(path, { headers })
+  } catch {
+    throw new ApiError(0, '无法连接到服务端')
+  }
+  if (res.status === 401) {
+    clearToken()
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+    throw new ApiError(401, '登录已失效，请重新输入 admin token')
+  }
+  if (!res.ok) {
+    let message = `请求失败（HTTP ${res.status}）`
+    try {
+      const text = await res.text()
+      if (text) {
+        const data = JSON.parse(text) as { error?: unknown }
+        if (data && typeof data === 'object' && data.error) message = String(data.error)
+      }
+    } catch {
+      // keep generic message
+    }
+    throw new ApiError(res.status, message)
+  }
+  return res.blob()
 }

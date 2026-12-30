@@ -309,6 +309,111 @@ type ToolAdmin interface {
 	Tools() []ToolView
 }
 
+// StickerItemView is one sticker shown on the admin media page.
+type StickerItemView struct {
+	Index        int        `json:"index"`
+	Category     string     `json:"category"`
+	Name         string     `json:"name"`
+	File         string     `json:"file"`
+	Tags         []string   `json:"tags"`
+	ExplicitTags []string   `json:"explicit_tags"`
+	Size         int64      `json:"size"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+}
+
+// StickerCategoryView is a category name with its sticker count.
+type StickerCategoryView struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// StickerView is returned by GET /stickers.
+type StickerView struct {
+	Level       string                `json:"level"`
+	LevelSource string                `json:"level_source"`
+	LevelLocked string                `json:"level_locked,omitempty"`
+	Levels      []string              `json:"levels"`
+	Total       int                   `json:"total"`
+	Categories  []StickerCategoryView `json:"categories"`
+	Stickers    []StickerItemView     `json:"stickers"`
+}
+
+// StickerUpload is the parsed multipart body of POST /stickers/upload.
+type StickerUpload struct {
+	Category string
+	Filename string
+	Tags     []string
+	Data     []byte
+}
+
+// StickerTagsUpdate is the PUT /stickers/tags request body.
+type StickerTagsUpdate struct {
+	Category string   `json:"category"`
+	File     string   `json:"file"`
+	Tags     []string `json:"tags"`
+}
+
+// StickerAdmin lists, uploads and edits the sticker library.
+type StickerAdmin interface {
+	Stickers(ctx context.Context) (StickerView, error)
+	UploadSticker(ctx context.Context, in StickerUpload) (StickerItemView, error)
+	UpdateStickerTags(ctx context.Context, category, file string, tags []string) (StickerItemView, error)
+	DeleteSticker(ctx context.Context, category, file string) error
+	ReadSticker(ctx context.Context, category, file string) ([]byte, string, error)
+}
+
+// MediaUsageView summarizes the media ledger.
+type MediaUsageView struct {
+	TotalFiles   int64 `json:"total_files"`
+	TotalBytes   int64 `json:"total_bytes"`
+	ExpiredFiles int64 `json:"expired_files"`
+	ExpiredBytes int64 `json:"expired_bytes"`
+}
+
+// MediaChannelUsageView aggregates media usage for one channel.
+type MediaChannelUsageView struct {
+	ChannelID string `json:"channel_id"`
+	Files     int64  `json:"files"`
+	Bytes     int64  `json:"bytes"`
+}
+
+// MediaEntryView is one cached media file. File is the base name only; server
+// paths are never exposed.
+type MediaEntryView struct {
+	ID        int64      `json:"id"`
+	ChannelID string     `json:"channel_id"`
+	File      string     `json:"file"`
+	Size      int64      `json:"size"`
+	MIME      string     `json:"mime"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Expired   bool       `json:"expired"`
+}
+
+// MediaView is returned by GET /media.
+type MediaView struct {
+	Enabled    bool                    `json:"enabled"`
+	MaxMB      int                     `json:"max_mb"`
+	TTLHours   int                     `json:"ttl_hours"`
+	DailyLimit int                     `json:"daily_limit"`
+	Usage      MediaUsageView          `json:"usage"`
+	Channels   []MediaChannelUsageView `json:"channels"`
+	Entries    []MediaEntryView        `json:"entries"`
+}
+
+// MediaCleanupView is returned by POST /media/cleanup.
+type MediaCleanupView struct {
+	Removed    int   `json:"removed"`
+	FreedBytes int64 `json:"freed_bytes"`
+}
+
+// MediaAdmin inspects cached media and removes files.
+type MediaAdmin interface {
+	MediaView(ctx context.Context) (MediaView, error)
+	RemoveMedia(ctx context.Context, id int64) (bool, error)
+	CleanupMedia(ctx context.Context) (MediaCleanupView, error)
+}
+
 func (s *Server) adminUnavailable(w http.ResponseWriter) {
 	writeJSON(w, http.StatusNotImplemented, errorBody{Error: "admin api unavailable"})
 }

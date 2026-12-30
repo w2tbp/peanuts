@@ -16,6 +16,7 @@ const navs = [
   { name: 'rules', path: '/rules', label: '群规则' },
   { name: 'persona', path: '/persona', label: '人格' },
   { name: 'memory', path: '/memory', label: '记忆' },
+  { name: 'stickers', path: '/stickers', label: '梗图/媒体' },
   { name: 'sessions', path: '/sessions', label: '会话' },
   { name: 'tools', path: '/tools', label: '工具' },
   { name: 'settings', path: '/settings', label: '设置' },

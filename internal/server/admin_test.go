@@ -1,10 +1,13 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -24,6 +27,11 @@ type fakeAdmin struct {
 	memoryQuery  server.MemorySearchQuery
 	peerDelete   [4]string
 	tools        []server.ToolView
+	uploadReq    server.StickerUpload
+	tagsUpdate   server.StickerTagsUpdate
+	stickerDel   [2]string
+	mediaRemoved []int64
+	mediaClean   server.MediaCleanupView
 }
 
 func (f *fakeAdmin) Config() server.ConfigView {
@@ -130,6 +138,60 @@ func (f *fakeAdmin) DeleteMemoryPeer(_ context.Context, peerID, mode, channelID,
 
 func (f *fakeAdmin) Tools() []server.ToolView { return f.tools }
 
+func (f *fakeAdmin) Stickers(context.Context) (server.StickerView, error) {
+	return server.StickerView{Level: "normal", LevelSource: "default", Levels: []string{"off", "quiet", "normal", "active"}}, nil
+}
+
+func (f *fakeAdmin) UploadSticker(_ context.Context, in server.StickerUpload) (server.StickerItemView, error) {
+	f.uploadReq = in
+	if in.Filename == "empty.png" {
+		return server.StickerItemView{}, server.NewBadRequest("梗图参数无效：文件为空")
+	}
+	return server.StickerItemView{Index: 1, Category: in.Category, File: in.Filename, Tags: in.Tags, ExplicitTags: in.Tags, Size: int64(len(in.Data))}, nil
+}
+
+func (f *fakeAdmin) UpdateStickerTags(_ context.Context, category, file string, tags []string) (server.StickerItemView, error) {
+	f.tagsUpdate = server.StickerTagsUpdate{Category: category, File: file, Tags: tags}
+	if file == "missing.png" {
+		return server.StickerItemView{}, server.NewNotFound("not found")
+	}
+	return server.StickerItemView{Index: 1, Category: category, File: file, ExplicitTags: tags, Tags: tags}, nil
+}
+
+func (f *fakeAdmin) DeleteSticker(_ context.Context, category, file string) error {
+	f.stickerDel = [2]string{category, file}
+	if file == "missing.png" {
+		return server.NewNotFound("not found")
+	}
+	return nil
+}
+
+func (f *fakeAdmin) ReadSticker(_ context.Context, category, file string) ([]byte, string, error) {
+	if file == "大笑.png" {
+		return []byte("PNGDATA"), "image/png", nil
+	}
+	return nil, "", server.NewNotFound("not found")
+}
+
+func (f *fakeAdmin) MediaView(context.Context) (server.MediaView, error) {
+	return server.MediaView{
+		Enabled: true, MaxMB: 200, TTLHours: 24, DailyLimit: 200,
+		Usage: server.MediaUsageView{TotalFiles: 1, TotalBytes: 5},
+	}, nil
+}
+
+func (f *fakeAdmin) RemoveMedia(_ context.Context, id int64) (bool, error) {
+	f.mediaRemoved = append(f.mediaRemoved, id)
+	if id == 999 {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (f *fakeAdmin) CleanupMedia(context.Context) (server.MediaCleanupView, error) {
+	return f.mediaClean, nil
+}
+
 func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 	t.Helper()
 	return newTestServer(t, func(o *server.Options) {
@@ -139,6 +201,8 @@ func adminServer(t *testing.T, admin *fakeAdmin) http.Handler {
 		o.PersonaAdmin = admin
 		o.MemoryAdmin = admin
 		o.ToolAdmin = admin
+		o.StickerAdmin = admin
+		o.MediaAdmin = admin
 	}).Handler()
 }
 
@@ -163,6 +227,14 @@ func TestAdminRoutesRequireAuthAndReturn501WhenUnavailable(t *testing.T) {
 		{http.MethodGet, "/api/v1/memory/stats"},
 		{http.MethodDelete, "/api/v1/memory/peer/u1"},
 		{http.MethodGet, "/api/v1/tools"},
+		{http.MethodGet, "/api/v1/stickers"},
+		{http.MethodPost, "/api/v1/stickers/upload"},
+		{http.MethodGet, "/api/v1/stickers/file?category=cat&file=x.png"},
+		{http.MethodPut, "/api/v1/stickers/tags"},
+		{http.MethodDelete, "/api/v1/stickers?category=cat&file=x.png"},
+		{http.MethodGet, "/api/v1/media"},
+		{http.MethodPost, "/api/v1/media/cleanup"},
+		{http.MethodDelete, "/api/v1/media/1"},
 	}
 	for _, rt := range routes {
 		rec := doJSON(t, h, rt.method, rt.path, "", nil)
@@ -404,5 +476,151 @@ func TestAdminSessionsPersonaMemoryTools(t *testing.T) {
 	}
 	if !strings.Contains(body, `"scopes":[]`) {
 		t.Errorf("nil scopes not normalized: %s", body)
+	}
+}
+
+func doMultipart(t *testing.T, h http.Handler, path, token, category, tags string, data []byte, filename string) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if category != "" {
+		if err := mw.WriteField("category", category); err != nil {
+			t.Fatalf("write category: %v", err)
+		}
+	}
+	if tags != "" {
+		if err := mw.WriteField("tags", tags); err != nil {
+			t.Fatalf("write tags: %v", err)
+		}
+	}
+	if filename != "" {
+		fw, err := mw.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatalf("create file field: %v", err)
+		}
+		if _, err := fw.Write(data); err != nil {
+			t.Fatalf("write file field: %v", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAdminStickers(t *testing.T) {
+	admin := &fakeAdmin{}
+	h := adminServer(t, admin)
+
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/stickers", testToken, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"stickers":[]`) || !strings.Contains(rec.Body.String(), `"categories":[]`) {
+		t.Fatalf("stickers = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doMultipart(t, h, "/api/v1/stickers/upload", testToken, "开心", "笑死, 开心", []byte("PNGDATA"), "大笑.png")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload = %d %s", rec.Code, rec.Body.String())
+	}
+	if admin.uploadReq.Category != "开心" || admin.uploadReq.Filename != "大笑.png" || len(admin.uploadReq.Data) != 7 {
+		t.Errorf("upload req = %+v", admin.uploadReq)
+	}
+	if len(admin.uploadReq.Tags) != 1 || admin.uploadReq.Tags[0] != "笑死, 开心" {
+		t.Errorf("upload tags = %v", admin.uploadReq.Tags)
+	}
+	if rec = doMultipart(t, h, "/api/v1/stickers/upload", testToken, "", "", []byte("PNGDATA"), "大笑.png"); rec.Code != http.StatusBadRequest {
+		t.Errorf("upload no category = %d", rec.Code)
+	}
+	if rec = doMultipart(t, h, "/api/v1/stickers/upload", testToken, "开心", "", []byte("PNGDATA"), ""); rec.Code != http.StatusBadRequest {
+		t.Errorf("upload no file = %d", rec.Code)
+	}
+	admin.uploadReq = server.StickerUpload{}
+	if rec = doMultipart(t, h, "/api/v1/stickers/upload", testToken, "开心", "", []byte("PNGDATA"), "empty.png"); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "梗图参数无效") {
+		t.Errorf("upload domain error = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(t, h, http.MethodGet, "/api/v1/stickers/file?category="+"%E5%BC%80%E5%BF%83&file="+"%E5%A4%A7%E7%AC%91.png", testToken, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != "PNGDATA" {
+		t.Fatalf("sticker file = %d %q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Content-Type") != "image/png" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("sticker file headers = %v", rec.Header())
+	}
+	if rec = doJSON(t, h, http.MethodGet, "/api/v1/stickers/file?category=cat", testToken, nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("sticker file missing params = %d", rec.Code)
+	}
+	if rec = doJSON(t, h, http.MethodGet, "/api/v1/stickers/file?category=cat&file=nope.png", testToken, nil); rec.Code != http.StatusNotFound {
+		t.Errorf("sticker file not found = %d", rec.Code)
+	}
+
+	rec = doJSON(t, h, http.MethodPut, "/api/v1/stickers/tags", testToken, map[string]any{
+		"category": "开心", "file": "大笑.png", "tags": []string{"爆笑"},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"explicit_tags":["爆笑"]`) {
+		t.Fatalf("update tags = %d %s", rec.Code, rec.Body.String())
+	}
+	if admin.tagsUpdate.File != "大笑.png" || len(admin.tagsUpdate.Tags) != 1 {
+		t.Errorf("tags update = %+v", admin.tagsUpdate)
+	}
+	if rec = doJSON(t, h, http.MethodPut, "/api/v1/stickers/tags", testToken, map[string]any{
+		"category": "开心", "file": "大笑.png", "tags": []string{"x"}, "extra": 1,
+	}); rec.Code != http.StatusBadRequest {
+		t.Errorf("update tags strict = %d", rec.Code)
+	}
+	if rec = doJSON(t, h, http.MethodPut, "/api/v1/stickers/tags", testToken, map[string]any{
+		"category": "开心", "file": "missing.png", "tags": []string{"x"},
+	}); rec.Code != http.StatusNotFound {
+		t.Errorf("update tags missing = %d", rec.Code)
+	}
+
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/stickers?category=cat&file=x.png", testToken, nil)
+	if rec.Code != http.StatusOK || admin.stickerDel != [2]string{"cat", "x.png"} {
+		t.Fatalf("delete sticker = %d %v", rec.Code, admin.stickerDel)
+	}
+	if rec = doJSON(t, h, http.MethodDelete, "/api/v1/stickers?category=cat&file=missing.png", testToken, nil); rec.Code != http.StatusNotFound {
+		t.Errorf("delete missing sticker = %d", rec.Code)
+	}
+	if rec = doJSON(t, h, http.MethodDelete, "/api/v1/stickers?category=cat", testToken, nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("delete sticker missing file = %d", rec.Code)
+	}
+}
+
+func TestAdminMedia(t *testing.T) {
+	admin := &fakeAdmin{mediaClean: server.MediaCleanupView{Removed: 2, FreedBytes: 1024}}
+	h := adminServer(t, admin)
+
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/media", testToken, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"entries":[]`) || !strings.Contains(rec.Body.String(), `"channels":[]`) {
+		t.Fatalf("media view = %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"total_bytes":5`) {
+		t.Errorf("media usage missing: %s", rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/media/cleanup", testToken, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"removed":2`) || !strings.Contains(rec.Body.String(), `"freed_bytes":1024`) {
+		t.Fatalf("media cleanup = %d %s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{
+		{"abc", http.StatusBadRequest},
+		{"0", http.StatusBadRequest},
+		{"999", http.StatusNotFound},
+		{"5", http.StatusOK},
+	} {
+		rec = doJSON(t, h, http.MethodDelete, "/api/v1/media/"+tc.id, testToken, nil)
+		if rec.Code != tc.want {
+			t.Errorf("delete media %s = %d, want %d", tc.id, rec.Code, tc.want)
+		}
+	}
+	if len(admin.mediaRemoved) != 2 || admin.mediaRemoved[0] != 999 || admin.mediaRemoved[1] != 5 {
+		t.Errorf("removed ids = %v", admin.mediaRemoved)
 	}
 }

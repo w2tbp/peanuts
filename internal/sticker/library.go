@@ -11,25 +11,35 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 var (
-	ErrEmpty       = errors.New("梗图库为空，无法发送")
-	ErrNotFound    = errors.New("没有找到匹配的梗图")
-	ErrOutOfRange  = errors.New("梗图序号不存在")
-	ErrAmbiguous   = errors.New("匹配到多张梗图")
-	ErrInvalidArgs = errors.New("需要提供梗图序号 index 或标签 tag")
+	ErrEmpty        = errors.New("梗图库为空，无法发送")
+	ErrNotFound     = errors.New("没有找到匹配的梗图")
+	ErrOutOfRange   = errors.New("梗图序号不存在")
+	ErrAmbiguous    = errors.New("匹配到多张梗图")
+	ErrInvalidArgs  = errors.New("需要提供梗图序号 index 或标签 tag")
+	ErrInvalidInput = errors.New("梗图参数无效")
+	ErrUnsupported  = errors.New("不支持的图片格式")
+	ErrTooLarge     = errors.New("梗图文件过大")
 )
+
+// MaxBytes is the largest sticker upload accepted by the admin API.
+const MaxBytes = 8 << 20
 
 // Item is one indexed sticker. Index is 1-based over the sorted gallery order
 // (category name, then file name).
 type Item struct {
-	Index    int
-	Category string
-	Name     string // file name without extension
-	File     string // file name with extension
-	Path     string // absolute or root-joined path for sending
-	Tags     []string
+	Index        int
+	Category     string
+	Name         string // file name without extension
+	File         string // file name with extension
+	Path         string // absolute or root-joined path for sending
+	Tags         []string
+	ExplicitTags []string // tags stored in the sidecar file, editable from the admin
+	Size         int64
+	UpdatedAt    time.Time
 }
 
 // AmbiguousError reports a tag query matching more than one sticker.
@@ -101,13 +111,17 @@ func (l *Library) List() []Item {
 				continue
 			}
 			stem := strings.TrimSuffix(fname, filepath.Ext(fname))
+			explicit := sidecarTags(catPath, fname, stem)
 			items = append(items, Item{
-				Index:    len(items) + 1,
-				Category: name,
-				Name:     stem,
-				File:     fname,
-				Path:     filepath.Join(catPath, fname),
-				Tags:     collectTags(catPath, fname, stem, name),
+				Index:        len(items) + 1,
+				Category:     name,
+				Name:         stem,
+				File:         fname,
+				Path:         filepath.Join(catPath, fname),
+				Tags:         collectTags(explicit, stem, name),
+				ExplicitTags: explicit,
+				Size:         info.Size(),
+				UpdatedAt:    info.ModTime(),
 			})
 		}
 	}
@@ -203,7 +217,7 @@ func (l *Library) Overview() string {
 	return b.String()
 }
 
-func collectTags(catPath, fname, stem, category string) []string {
+func collectTags(explicit []string, stem, category string) []string {
 	var tags []string
 	seen := make(map[string]bool)
 	add := func(t string) {
@@ -218,10 +232,8 @@ func collectTags(catPath, fname, stem, category string) []string {
 		seen[key] = true
 		tags = append(tags, t)
 	}
-	for _, raw := range readSidecars(catPath, fname, stem) {
-		for _, t := range splitTags(raw) {
-			add(t)
-		}
+	for _, t := range explicit {
+		add(t)
 	}
 	add(stem)
 	add(category)
@@ -231,7 +243,7 @@ func collectTags(catPath, fname, stem, category string) []string {
 	return tags
 }
 
-func readSidecars(dir, fname, stem string) []string {
+func sidecarTags(dir, fname, stem string) []string {
 	candidates := []string{
 		filepath.Join(dir, stem+".tags"),
 		filepath.Join(dir, fname+".tags"),
@@ -241,11 +253,29 @@ func readSidecars(dir, fname, stem string) []string {
 		if err != nil {
 			continue
 		}
-		if s := strings.TrimSpace(string(data)); s != "" {
-			return []string{s}
+		if tags := parseRawTags(string(data)); len(tags) > 0 {
+			return tags
 		}
 	}
 	return nil
+}
+
+func parseRawTags(s string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, t := range splitTags(s) {
+		t = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(t), "#"))
+		if t == "" {
+			continue
+		}
+		key := strings.ToLower(t)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, t)
+	}
+	return out
 }
 
 func splitTags(text string) []string {

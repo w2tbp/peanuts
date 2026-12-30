@@ -246,3 +246,69 @@ export interface ToolView {
   min_tier: string
   scopes: string[]
 }
+
+
+export interface StickerItemView {
+  index: number
+  category: string
+  name: string
+  file: string
+  tags: string[]
+  explicit_tags: string[]
+  size: number
+  updated_at?: string
+}
+
+export interface StickerCategoryView {
+  name: string
+  count: number
+}
+
+export interface StickerView {
+  level: string
+  level_source: string
+  level_locked?: string
+  levels: string[]
+  total: number
+  categories: StickerCategoryView[]
+  stickers: StickerItemView[]
+}
+
+export interface MediaUsageView {
+  total_files: number
+  total_bytes: number
+  expired_files: number
+  expired_bytes: number
+}
+
+export interface MediaChannelUsageView {
+  channel_id: string
+  files: number
+  bytes: number
+}
+
+export interface MediaEntryView {
+  id: number
+  channel_id: string
+  file: string
+  size: number
+  mime: string
+  created_at: string
+  expires_at?: string
+  expired: boolean
+}
+
+export interface MediaView {
+  enabled: boolean
+  max_mb: number
+  ttl_hours: number
+  daily_limit: number
+  usage: MediaUsageView
+  channels: MediaChannelUsageView[]
+  entries: MediaEntryView[]
+}
+
+export interface MediaCleanupView {
+  removed: number
+  freed_bytes: number
+}

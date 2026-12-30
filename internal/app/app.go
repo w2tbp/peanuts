@@ -73,6 +73,7 @@ type App struct {
 	memoryMgr      *memory.Service
 	prompts        *interaction.Manager
 	tools          *tool.MemoryRegistry
+	stickers       *sticker.Library
 	persona        *persona.FileLoader
 	personaFiles   personaPaths
 	interceptDedup *pipeline.Dedup
@@ -250,7 +251,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Log:               log,
 	})
 	a.persona = personaLoader
-	stickerLib := sticker.New(resolveStickerDir(opts.DataDir, cfg.Stickers.Dir))
+	a.stickers = sticker.New(resolveStickerDir(opts.DataDir, cfg.Stickers.Dir))
 	// The memory service is always built so memory.enabled can be toggled from
 	// the admin console without a restart; disabled turns are no-ops.
 	var embedder memory.Embedder
@@ -290,7 +291,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	})
 	tools.Register(tool.AskQuestion{Asker: a.prompts})
 	tools.Register(tool.Approval{Approver: a.prompts})
-	tools.Register(tool.StickerSend{Catalog: stickerLib})
+	tools.Register(tool.StickerSend{Catalog: a.stickers})
 	tools.Register(tool.Recall{Recaller: a.memoryMgr})
 	if visionDescriber != nil {
 		tools.Register(tool.DescribeImage{
@@ -313,7 +314,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Sessions:     db,
 		Tools:        tools,
 		Persona:      personaLoader,
-		Stickers:     stickerLib,
+		Stickers:     a.stickers,
 		StickerLevel: func() string {
 			return a.cfgMgr.Current().Config().Rules.StickerLevel
 		},
@@ -389,6 +390,8 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		PersonaAdmin: a,
 		MemoryAdmin:  a,
 		ToolAdmin:    a,
+		StickerAdmin: a,
+		MediaAdmin:   a,
 		Static:       web.Dist(),
 		Logger:       log,
 		StartedAt:    a.startedAt,

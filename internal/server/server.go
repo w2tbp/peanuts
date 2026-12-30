@@ -92,6 +92,8 @@ type Options struct {
 	PersonaAdmin PersonaAdmin
 	MemoryAdmin  MemoryAdmin
 	ToolAdmin    ToolAdmin
+	StickerAdmin StickerAdmin
+	MediaAdmin   MediaAdmin
 	Static       fs.FS // web/dist; nil disables the console
 	Logger       *slog.Logger
 	StartedAt    time.Time
@@ -168,6 +170,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/memory/stats", s.withAuth(s.handleMemoryStats))
 	mux.HandleFunc("DELETE /api/v1/memory/peer/{id}", s.withAuth(s.handleMemoryPeerDelete))
 	mux.HandleFunc("GET /api/v1/tools", s.withAuth(s.handleToolsList))
+	mux.HandleFunc("GET /api/v1/stickers", s.withAuth(s.handleStickersList))
+	mux.HandleFunc("POST /api/v1/stickers/upload", s.withAuth(s.handleStickerUpload))
+	mux.HandleFunc("GET /api/v1/stickers/file", s.withAuth(s.handleStickerFile))
+	mux.HandleFunc("PUT /api/v1/stickers/tags", s.withAuth(s.handleStickerTags))
+	mux.HandleFunc("DELETE /api/v1/stickers", s.withAuth(s.handleStickerDelete))
+	mux.HandleFunc("GET /api/v1/media", s.withAuth(s.handleMediaView))
+	mux.HandleFunc("POST /api/v1/media/cleanup", s.withAuth(s.handleMediaCleanup))
+	mux.HandleFunc("DELETE /api/v1/media/{id}", s.withAuth(s.handleMediaDelete))
 	mux.Handle("/", s.staticHandler())
 	return mux
 }

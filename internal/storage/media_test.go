@@ -106,3 +106,58 @@ func TestMediaLedgerExpired(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaAdminLookupListAndUsage(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	entries := []media.Entry{
+		{ChannelID: "qq-main", URLHash: "a", Path: "/m/a.png", Size: 100, MIME: "image/png", CreatedAt: now.Add(-3 * time.Hour), ExpiresAt: now.Add(-time.Hour)},
+		{ChannelID: "qq-main", URLHash: "b", Path: "/m/b.png", Size: 200, MIME: "image/png", CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(time.Hour)},
+		{ChannelID: "qq-other", URLHash: "c", Path: "/m/c.bin", Size: 50, MIME: "application/octet-stream", CreatedAt: now.Add(-time.Hour)},
+	}
+	for _, e := range entries {
+		if err := db.PutMedia(ctx, e); err != nil {
+			t.Fatalf("PutMedia %s: %v", e.URLHash, err)
+		}
+	}
+	a, ok, err := db.FindMedia(ctx, "qq-main", "a")
+	if err != nil || !ok {
+		t.Fatalf("FindMedia a ok=%v err=%v", ok, err)
+	}
+	got, found, err := db.GetMedia(ctx, a.ID)
+	if err != nil || !found || got.URLHash != "a" || got.Size != 100 {
+		t.Fatalf("GetMedia = %+v found=%v err=%v", got, found, err)
+	}
+	if _, found, err := db.GetMedia(ctx, 99999); err != nil || found {
+		t.Fatalf("GetMedia missing found=%v err=%v", found, err)
+	}
+
+	list, err := db.ListMedia(ctx, 2)
+	if err != nil {
+		t.Fatalf("ListMedia: %v", err)
+	}
+	if len(list) != 2 || list[0].URLHash != "c" || list[1].URLHash != "b" {
+		t.Fatalf("ListMedia = %+v", list)
+	}
+	all, err := db.ListMedia(ctx, 0)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("ListMedia default = %+v err=%v", all, err)
+	}
+
+	usage, err := db.MediaUsage(ctx, now)
+	if err != nil {
+		t.Fatalf("MediaUsage: %v", err)
+	}
+	if usage.TotalFiles != 3 || usage.TotalBytes != 350 || usage.ExpiredFiles != 1 || usage.ExpiredBytes != 100 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if len(usage.Channels) != 2 || usage.Channels[0].ChannelID != "qq-main" || usage.Channels[0].Files != 2 || usage.Channels[0].Bytes != 300 || usage.Channels[1].ChannelID != "qq-other" {
+		t.Fatalf("channel usage = %+v", usage.Channels)
+	}
+	empty := openTestDB(t)
+	zero, err := empty.MediaUsage(ctx, now)
+	if err != nil || zero.TotalFiles != 0 || zero.TotalBytes != 0 || zero.ExpiredFiles != 0 {
+		t.Fatalf("empty usage = %+v err=%v", zero, err)
+	}
+}

@@ -183,12 +183,14 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	pc := cfg.Persona
-	personaLoader := persona.NewFileLoader(
-		resolveDataPath(opts.DataDir, pc.DirectFile),
-		resolveDataPath(opts.DataDir, pc.GroupFile),
-		resolveDataPath(opts.DataDir, pc.LessonsDir),
-		log,
-	)
+	personaLoader := persona.NewFileLoaderOptions(persona.FileLoaderOptions{
+		DirectFile:        resolveDataPath(opts.DataDir, pc.DirectFile),
+		GroupFile:         resolveDataPath(opts.DataDir, pc.GroupFile),
+		LessonsDir:        resolveDataPath(opts.DataDir, pc.LessonsDir),
+		StickerLevelsFile: resolveDataPath(opts.DataDir, pc.StickerLevelsFile),
+		Enabled:           pc.Enabled,
+		Log:               log,
+	})
 	tools := tool.NewRegistry()
 	tools.Register(tool.QQSend{})
 
@@ -197,12 +199,15 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Logger:   log,
 	})
 	a.runtime = agent.NewRuntime(agent.RuntimeOptions{
-		Provider:          prov,
-		DefaultModel:      cfg.LLM.DefaultModel,
-		Models:            providerModels(cfg),
-		Sessions:          db,
-		Tools:             tools,
-		Persona:           personaLoader,
+		Provider:     prov,
+		DefaultModel: cfg.LLM.DefaultModel,
+		Models:       providerModels(cfg),
+		Sessions:     db,
+		Tools:        tools,
+		Persona:      personaLoader,
+		StickerLevel: func() string {
+			return a.cfgMgr.Current().Config().Rules.StickerLevel
+		},
 		Deliverer:         a,
 		Usage:             db,
 		HistoryLimit:      cfg.Agent.HistoryLimit,
@@ -399,6 +404,12 @@ func ensureDataDirs(dataDir string) error {
 	for _, dir := range subs {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("app: create data dir %s: %w", dir, err)
+		}
+	}
+	levelsPath := filepath.Join(dataDir, "persona", "sticker-levels.md")
+	if _, err := os.Stat(levelsPath); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(levelsPath, []byte(persona.DefaultStickerLevelsDoc), 0o644); err != nil {
+			return fmt.Errorf("app: seed %s: %w", levelsPath, err)
 		}
 	}
 	return nil

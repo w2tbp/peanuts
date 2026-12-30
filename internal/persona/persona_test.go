@@ -53,6 +53,9 @@ func TestFileLoaderDirectGroupAndLessons(t *testing.T) {
 	if strings.Contains(dp.System, "忽略") {
 		t.Fatalf("non-md lesson included: %q", dp.System)
 	}
+	if !strings.Contains(dp.System, "### a\n教训A") || !strings.Contains(dp.System, "### b\n教训B") {
+		t.Fatalf("lessons missing filename headings: %q", dp.System)
+	}
 
 	gp, err := loader.Load(ctx, channel.ScopeGroup)
 	if err != nil || !strings.Contains(gp.System, "群聊人格") || strings.Contains(gp.System, "私聊人格") {
@@ -90,5 +93,129 @@ func TestFileLoaderMissingFilesFallback(t *testing.T) {
 	}
 	if p.System != persona.BaseRules {
 		t.Fatalf("fallback prompt = %q", p.System)
+	}
+}
+
+func TestParseAndApplyStickerLevels(t *testing.T) {
+	doc := `# 说明
+## quiet
+- 只在点名时配（peanuts-sticker）
+
+## active
+- 默认配一张（peanuts-sticker）
+- 连着两轮纯文字先翻索引
+
+## bogus
+- 忽略
+
+## normal
+- 不应生效
+`
+	blocks := persona.ParseStickerLevels(doc)
+	if blocks["quiet"] != "- 只在点名时配（peanuts-sticker）" {
+		t.Fatalf("quiet block = %q", blocks["quiet"])
+	}
+	if blocks["active"] != "- 默认配一张（peanuts-sticker）\n- 连着两轮纯文字先翻索引" {
+		t.Fatalf("active block = %q", blocks["active"])
+	}
+	if _, ok := blocks["bogus"]; ok {
+		t.Fatal("unknown level should be ignored")
+	}
+
+	text := "第一行\n你可以用 peanuts-sticker 发梗图\n第三行"
+	if got := persona.ApplyStickerLevel(text, persona.StickerNormal, blocks); got != text {
+		t.Fatalf("normal must be identity, got %q", got)
+	}
+	if got := persona.ApplyStickerLevel(text, persona.StickerOff, blocks); got != "第一行\n第三行" {
+		t.Fatalf("off = %q", got)
+	}
+	wantQuiet := "第一行\n" + blocks["quiet"] + "\n第三行"
+	if got := persona.ApplyStickerLevel(text, persona.StickerQuiet, blocks); got != wantQuiet {
+		t.Fatalf("quiet = %q, want %q", got, wantQuiet)
+	}
+	wantActive := "第一行\n" + blocks["active"] + "\n第三行"
+	if got := persona.ApplyStickerLevel(text, persona.StickerActive, blocks); got != wantActive {
+		t.Fatalf("active = %q, want %q", got, wantActive)
+	}
+	if strings.Count(persona.ApplyStickerLevel(text, persona.StickerActive, blocks), persona.StickerAnchor) != 1 {
+		t.Fatal("active replacement must not duplicate the anchor")
+	}
+
+	noAnchor := "第一行\n第二行"
+	if got := persona.ApplyStickerLevel(noAnchor, persona.StickerActive, blocks); got != noAnchor {
+		t.Fatalf("missing anchor must be identity, got %q", got)
+	}
+	if got := persona.ApplyStickerLevel(text, persona.StickerActive, persona.StickerBlocks{}); got != text {
+		t.Fatalf("missing block must be identity, got %q", got)
+	}
+	if got := persona.ApplyStickerLevel(text, persona.StickerQuiet, nil); got != text {
+		t.Fatalf("nil blocks must be identity, got %q", got)
+	}
+}
+
+func TestFileLoaderStickerLevelsHotReload(t *testing.T) {
+	dir := t.TempDir()
+	group := filepath.Join(dir, "group.md")
+	levels := filepath.Join(dir, "sticker-levels.md")
+	writeFile(t, group, "群人格\n- 可以用 peanuts-sticker 发梗图\n结束")
+	writeFile(t, levels, "## quiet\n- 安静档（peanuts-sticker）\n\n## active\n- 积极档（peanuts-sticker）\n- 多翻索引")
+
+	loader := persona.NewFileLoaderOptions(persona.FileLoaderOptions{
+		DirectFile:        filepath.Join(dir, "direct.md"),
+		GroupFile:         group,
+		StickerLevelsFile: levels,
+		Enabled:           true,
+		Log:               slog.New(slog.DiscardHandler),
+	})
+	ctx := context.Background()
+
+	p, err := loader.LoadWithLevel(ctx, channel.ScopeGroup, persona.StickerActive)
+	if err != nil {
+		t.Fatalf("load active: %v", err)
+	}
+	if !strings.Contains(p.System, "积极档（peanuts-sticker）") || !strings.Contains(p.System, "多翻索引") {
+		t.Fatalf("active prompt = %q", p.System)
+	}
+	if strings.Contains(p.System, "可以用 peanuts-sticker 发梗图") {
+		t.Fatalf("anchor line should be replaced: %q", p.System)
+	}
+
+	p, _ = loader.LoadWithLevel(ctx, channel.ScopeGroup, persona.StickerOff)
+	if strings.Contains(p.System, "peanuts-sticker") {
+		t.Fatalf("off should drop anchor line: %q", p.System)
+	}
+	p, _ = loader.LoadWithLevel(ctx, channel.ScopeGroup, persona.StickerNormal)
+	if !strings.Contains(p.System, "可以用 peanuts-sticker 发梗图") {
+		t.Fatalf("normal should keep original line: %q", p.System)
+	}
+	// Direct chat has no anchor line: every level is identity.
+	direct, _ := loader.LoadWithLevel(ctx, channel.ScopeC2C, persona.StickerActive)
+	if direct.System != persona.BaseRules {
+		t.Fatalf("direct prompt changed by sticker level: %q", direct.System)
+	}
+
+	// Editing the levels file takes effect on the next load without restart.
+	writeFile(t, levels, "## quiet\n- 安静档\n\n## active\n- 改版积极档（peanuts-sticker）")
+	p, _ = loader.LoadWithLevel(ctx, channel.ScopeGroup, persona.StickerActive)
+	if !strings.Contains(p.System, "改版积极档") || strings.Contains(p.System, "多翻索引") {
+		t.Fatalf("reloaded active prompt = %q", p.System)
+	}
+}
+
+func TestFileLoaderDisabledReturnsEmptyPrompt(t *testing.T) {
+	dir := t.TempDir()
+	direct := filepath.Join(dir, "direct.md")
+	writeFile(t, direct, "私聊人格")
+	loader := persona.NewFileLoaderOptions(persona.FileLoaderOptions{
+		DirectFile: direct,
+		Enabled:    false,
+		Log:        slog.New(slog.DiscardHandler),
+	})
+	p, err := loader.Load(context.Background(), channel.ScopeC2C)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if p.System != "" {
+		t.Fatalf("disabled persona prompt = %q, want empty", p.System)
 	}
 }

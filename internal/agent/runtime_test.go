@@ -628,3 +628,62 @@ func TestRuntimeModelOverrideAndToolIterationLimit(t *testing.T) {
 		}
 	})
 }
+
+type stickerPersona struct {
+	level string
+	scope channel.Scope
+}
+
+func (p *stickerPersona) Load(ctx context.Context, scope channel.Scope) (persona.Prompt, error) {
+	return p.LoadWithLevel(ctx, scope, persona.StickerNormal)
+}
+
+func (p *stickerPersona) LoadWithLevel(ctx context.Context, scope channel.Scope, level string) (persona.Prompt, error) {
+	p.level = level
+	p.scope = scope
+	return persona.Prompt{System: "人格档位=" + level}, nil
+}
+
+func TestRuntimePassesStickerLevelToPersona(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, err := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeGroup, "g1")
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	p := &fakeProvider{name: "fake", script: []chatFunc{reply(
+		agent.Chunk{DeltaText: "好"},
+		agent.Chunk{Done: true, Finish: "stop"},
+	)}}
+	pp := &stickerPersona{}
+	level := persona.StickerQuiet
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "deepseek-chat", Sessions: db, Persona: pp,
+		StickerLevel: func() string { return level },
+		HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+	if _, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Text: "在吗"}, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if pp.level != persona.StickerQuiet || pp.scope != channel.ScopeGroup {
+		t.Fatalf("persona call = level %q scope %q", pp.level, pp.scope)
+	}
+	reqs := p.requests()
+	if len(reqs) != 1 || !strings.Contains(reqs[0].Messages[0].Content, "人格档位=quiet") {
+		t.Fatalf("system prompt not rewritten: %+v", reqs)
+	}
+
+	// The level getter is consulted per turn, so changes apply immediately.
+	level = persona.StickerActive
+	p.script = append(p.script, reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}))
+	if _, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Text: "再来"}, nil); err != nil {
+		t.Fatalf("Run 2: %v", err)
+	}
+	if pp.level != persona.StickerActive {
+		t.Fatalf("level after change = %q, want active", pp.level)
+	}
+	reqs = p.requests()
+	if len(reqs) != 2 || !strings.Contains(reqs[1].Messages[0].Content, "人格档位=active") {
+		t.Fatalf("second turn system prompt not updated: %+v", reqs)
+	}
+}

@@ -67,9 +67,11 @@ rules:
   sticker_level: normal   # off | quiet | normal | active（梗图积极度，唯一配置位置）
 
 persona:
+  enabled: true
   direct_file: persona/direct.md
   group_file: persona/group.md
   lessons_dir: persona/lessons
+  sticker_levels_file: persona/sticker-levels.md  # quiet/active 档位改写文案（首次启动自动生成）
 
 memory:
   enabled: true

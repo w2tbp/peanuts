@@ -41,12 +41,12 @@ type ProviderConfig struct {
 }
 
 type AgentConfig struct {
-	MaxToolIterations int             `yaml:"max_tool_iterations"`
-	ProcessingTimeout Duration        `yaml:"processing_timeout"`
-	MaxQueue          int             `yaml:"max_queue"`
-	HistoryLimit      int             `yaml:"history_limit"`
-	StreamThrottleMS  int             `yaml:"stream_throttle_ms"`
-	Context           ContextConfig   `yaml:"context"`
+	MaxToolIterations int           `yaml:"max_tool_iterations"`
+	ProcessingTimeout Duration      `yaml:"processing_timeout"`
+	MaxQueue          int           `yaml:"max_queue"`
+	HistoryLimit      int           `yaml:"history_limit"`
+	StreamThrottleMS  int           `yaml:"stream_throttle_ms"`
+	Context           ContextConfig `yaml:"context"`
 }
 
 type ContextConfig struct {
@@ -76,9 +76,9 @@ type AccessConfig struct {
 }
 
 type RulesConfig struct {
-	Wake         WakeConfig         `yaml:"wake"`
-	QuietWindow  QuietWindowConfig  `yaml:"quiet_window"`
-	StickerLevel string             `yaml:"sticker_level"`
+	Wake         WakeConfig        `yaml:"wake"`
+	QuietWindow  QuietWindowConfig `yaml:"quiet_window"`
+	StickerLevel string            `yaml:"sticker_level"`
 }
 
 type WakeConfig struct {
@@ -96,9 +96,11 @@ type QuietWindowConfig struct {
 }
 
 type PersonaConfig struct {
-	DirectFile string `yaml:"direct_file"`
-	GroupFile  string `yaml:"group_file"`
-	LessonsDir string `yaml:"lessons_dir"`
+	Enabled           bool   `yaml:"enabled"`
+	DirectFile        string `yaml:"direct_file"`
+	GroupFile         string `yaml:"group_file"`
+	LessonsDir        string `yaml:"lessons_dir"`
+	StickerLevelsFile string `yaml:"sticker_levels_file"`
 }
 
 type MemoryConfig struct {
@@ -179,9 +181,11 @@ func Defaults() Config {
 			StickerLevel: "normal",
 		},
 		Persona: PersonaConfig{
-			DirectFile: "persona/direct.md",
-			GroupFile:  "persona/group.md",
-			LessonsDir: "persona/lessons",
+			Enabled:           true,
+			DirectFile:        "persona/direct.md",
+			GroupFile:         "persona/group.md",
+			LessonsDir:        "persona/lessons",
+			StickerLevelsFile: "persona/sticker-levels.md",
 		},
 		Memory: MemoryConfig{
 			Enabled:     true,
@@ -189,9 +193,9 @@ func Defaults() Config {
 			Retrieval:   RetrievalConfig{TopK: 6, RRFK: 60},
 			Consolidate: MemoryConsolidateConfig{Enabled: true, Schedule: "0 4 * * *"},
 		},
-		Media: MediaConfig{MaxMB: 200, TTLHours: 24, Vision: VisionConfig{Enabled: false}},
+		Media:    MediaConfig{MaxMB: 200, TTLHours: 24, Vision: VisionConfig{Enabled: false}},
 		Stickers: StickersConfig{Dir: "data/stickers"},
-		Tools: ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}}},
+		Tools:    ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}}},
 		Schedule: ScheduleConfig{Enabled: false},
 	}
 }

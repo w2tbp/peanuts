@@ -22,6 +22,38 @@ const BaseRules = `你是 peanuts，运行在 QQ 上的 AI 助手。
 - 不编造事实；不确定时直接说明。
 - 拒绝违法、有害或侵犯他人隐私的请求。`
 
+// Sticker activity levels (rules.sticker_level). They rewrite the single
+// persona line containing StickerAnchor; normal leaves the persona untouched.
+const (
+	StickerOff    = "off"
+	StickerQuiet  = "quiet"
+	StickerNormal = "normal"
+	StickerActive = "active"
+
+	// StickerAnchor is the token that marks the sticker hint line in a
+	// persona file. Quiet/active replace that line in place; off deletes it.
+	StickerAnchor = "peanuts-sticker"
+)
+
+// DefaultStickerLevelsDoc is seeded into <data>/persona/sticker-levels.md on
+// first start. It holds the quiet/active replacement wording; normal is the
+// identity level and off removes the anchor line, so neither needs text here.
+const DefaultStickerLevelsDoc = `# 梗图积极度文案（rules.sticker_level 四档中的两档）
+
+本文件只放 quiet 与 active 两档要替换的文案，作用对象是人格文件里含 peanuts-sticker
+这个锚点 token 的那一行：原地替换、不动上下文。normal 是恒等档（人格文件原样生效），
+off 是删掉锚点行，都不需要写文案。修改本文件保存即生效，无需重启。
+
+## quiet
+
+- 手里有梗图库（peanuts-sticker）。只在群友点名要图、或他说的正好是库里某张图的字幕时才配，其余时候交纯文字就行；不用主动翻索引。
+
+## active
+
+- 手里有梗图库（peanuts-sticker）。吐槽、认怂、看戏、无语这类文字接不住的情绪，默认配一张，不用等点名——配错一张好收，该配没配才难补。
+- 什么时候去翻索引（stickers/INDEX.md，就几十行）：这一轮想到了图，或者发现自己连着两轮只交了纯文字，那下一轮先读一遍索引再开口，对着「什么时候用」那列挑。报错、事故、安全、数据丢了、对方真在难受的轮次不配。
+`
+
 // Prompt is the assembled system prompt for one turn.
 type Prompt struct {
 	System string
@@ -32,42 +64,90 @@ type Loader interface {
 	Load(ctx context.Context, scope channel.Scope) (Prompt, error)
 }
 
+// StickerLoader is implemented by loaders that can rewrite the sticker hint
+// line according to rules.sticker_level on every turn.
+type StickerLoader interface {
+	LoadWithLevel(ctx context.Context, scope channel.Scope, level string) (Prompt, error)
+}
+
+// StickerBlocks maps a level name (quiet/active) to its replacement text.
+type StickerBlocks map[string]string
+
 type cachedFile struct {
 	mtime   time.Time
 	size    int64
 	content string
 }
 
-// FileLoader reads direct/group persona files and lessons/*.md, hot-reloading
-// when mtime or size changes.
+// FileLoader reads direct/group persona files, lessons/*.md and
+// sticker-levels.md, hot-reloading when mtime or size changes.
 type FileLoader struct {
-	directFile string
-	groupFile  string
-	lessonsDir string
-	log        *slog.Logger
+	directFile        string
+	groupFile         string
+	lessonsDir        string
+	stickerLevelsFile string
+	enabled           bool
+	log               *slog.Logger
 
 	mu    sync.Mutex
 	cache map[string]cachedFile
 }
 
-func NewFileLoader(directFile, groupFile, lessonsDir string, log *slog.Logger) *FileLoader {
-	if log == nil {
-		log = slog.Default()
+// FileLoaderOptions configures FileLoader.
+type FileLoaderOptions struct {
+	DirectFile        string
+	GroupFile         string
+	LessonsDir        string
+	StickerLevelsFile string
+	Enabled           bool
+	Log               *slog.Logger
+}
+
+func NewFileLoaderOptions(opts FileLoaderOptions) *FileLoader {
+	if opts.Log == nil {
+		opts.Log = slog.Default()
 	}
 	return &FileLoader{
-		directFile: directFile,
-		groupFile:  groupFile,
-		lessonsDir: lessonsDir,
-		log:        log,
-		cache:      make(map[string]cachedFile),
+		directFile:        opts.DirectFile,
+		groupFile:         opts.GroupFile,
+		lessonsDir:        opts.LessonsDir,
+		stickerLevelsFile: opts.StickerLevelsFile,
+		enabled:           opts.Enabled,
+		log:               opts.Log,
+		cache:             make(map[string]cachedFile),
 	}
 }
 
-var _ Loader = (*FileLoader)(nil)
+// NewFileLoader keeps the original constructor (persona enabled, no sticker
+// levels file) for callers that do not need the sticker activity rewrite.
+func NewFileLoader(directFile, groupFile, lessonsDir string, log *slog.Logger) *FileLoader {
+	return NewFileLoaderOptions(FileLoaderOptions{
+		DirectFile: directFile,
+		GroupFile:  groupFile,
+		LessonsDir: lessonsDir,
+		Enabled:    true,
+		Log:        log,
+	})
+}
+
+var (
+	_ Loader        = (*FileLoader)(nil)
+	_ StickerLoader = (*FileLoader)(nil)
+)
 
 func (l *FileLoader) Load(ctx context.Context, scope channel.Scope) (Prompt, error) {
+	return l.LoadWithLevel(ctx, scope, StickerNormal)
+}
+
+// LoadWithLevel assembles BaseRules + scope persona + lessons and rewrites the
+// sticker anchor line for level. A disabled loader returns an empty prompt so
+// the runtime falls back to BaseRules alone (generic assistant).
+func (l *FileLoader) LoadWithLevel(ctx context.Context, scope channel.Scope, level string) (Prompt, error) {
 	if err := ctx.Err(); err != nil {
 		return Prompt{}, err
+	}
+	if !l.enabled {
+		return Prompt{}, nil
 	}
 	var b strings.Builder
 	b.WriteString(BaseRules)
@@ -98,7 +178,118 @@ func (l *FileLoader) Load(ctx context.Context, scope channel.Scope) (Prompt, err
 			b.WriteString(text)
 		}
 	}
-	return Prompt{System: b.String()}, nil
+	out := ApplyStickerLevel(b.String(), level, l.stickerLevels())
+	return Prompt{System: out}, nil
+}
+
+// ParseStickerLevels parses "## <level>" sections from a sticker-levels file.
+// Headings outside the four valid levels are ignored, as are empty blocks.
+func ParseStickerLevels(text string) StickerBlocks {
+	blocks := StickerBlocks{}
+	var current string
+	var lines []string
+	flush := func() {
+		if current == "" {
+			return
+		}
+		if s := strings.TrimSpace(strings.Join(lines, "\n")); s != "" {
+			blocks[current] = s
+		}
+	}
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if name, ok := parseStickerHeading(line); ok {
+			flush()
+			lines = lines[:0]
+			if validStickerLevel(name) {
+				current = name
+			} else {
+				current = ""
+			}
+			continue
+		}
+		if current != "" {
+			lines = append(lines, line)
+		}
+	}
+	flush()
+	return blocks
+}
+
+func parseStickerHeading(line string) (string, bool) {
+	if !strings.HasPrefix(line, "##") {
+		return "", false
+	}
+	rest := line[2:]
+	if rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+		return "", false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) != 1 {
+		return "", false
+	}
+	return fields[0], true
+}
+
+func validStickerLevel(name string) bool {
+	switch name {
+	case StickerOff, StickerQuiet, StickerNormal, StickerActive:
+		return true
+	default:
+		return false
+	}
+}
+
+// ApplyStickerLevel rewrites the persona line containing StickerAnchor:
+//   - normal: identity, the anchor is not even scanned
+//   - off: drop every anchor line
+//   - quiet/active: replace the anchor line in place with the level's block
+//
+// A missing anchor or missing block returns the text unchanged.
+func ApplyStickerLevel(text, level string, blocks StickerBlocks) string {
+	if level == "" || level == StickerNormal || !strings.Contains(text, StickerAnchor) {
+		return text
+	}
+	if level == StickerOff {
+		lines := strings.Split(text, "\n")
+		kept := make([]string, 0, len(lines))
+		for _, line := range lines {
+			if !strings.Contains(line, StickerAnchor) {
+				kept = append(kept, line)
+			}
+		}
+		return strings.TrimSpace(strings.Join(kept, "\n"))
+	}
+	block := blocks[level]
+	if strings.TrimSpace(block) == "" {
+		return text
+	}
+	replacement := strings.Split(block, "\n")
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines)+len(replacement))
+	for _, line := range lines {
+		if strings.Contains(line, StickerAnchor) {
+			out = append(out, replacement...)
+		} else {
+			out = append(out, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func (l *FileLoader) stickerLevels() StickerBlocks {
+	if l.stickerLevelsFile == "" {
+		return nil
+	}
+	text, err := l.read(l.stickerLevelsFile)
+	if err != nil {
+		l.log.Warn("sticker levels load failed", "path", l.stickerLevelsFile, "err", err)
+		return nil
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return ParseStickerLevels(text)
 }
 
 func (l *FileLoader) lessons() ([]string, error) {
@@ -124,17 +315,20 @@ func (l *FileLoader) lessons() ([]string, error) {
 	for _, name := range names {
 		content, err := l.read(filepath.Join(l.lessonsDir, name))
 		if err != nil {
-			return nil, err
+			l.log.Warn("lesson load failed", "name", name, "err", err)
+			continue
 		}
 		if s := strings.TrimSpace(content); s != "" {
-			out = append(out, s)
+			title := strings.TrimSuffix(name, filepath.Ext(name))
+			out = append(out, "### "+title+"\n"+s)
 		}
 	}
 	return out, nil
 }
 
 // read returns the file content, re-reading only when mtime or size changed.
-// A missing file yields an empty string and evicts any stale cache entry.
+// A missing file or directory yields an empty string and evicts any stale
+// cache entry.
 func (l *FileLoader) read(path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -145,6 +339,12 @@ func (l *FileLoader) read(path string) (string, error) {
 			return "", nil
 		}
 		return "", err
+	}
+	if info.IsDir() {
+		l.mu.Lock()
+		delete(l.cache, path)
+		l.mu.Unlock()
+		return "", nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()

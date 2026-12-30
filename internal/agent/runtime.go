@@ -73,12 +73,15 @@ type Deliverer interface {
 }
 
 type RuntimeOptions struct {
-	Provider          Provider
-	DefaultModel      string
-	Models            []string
-	Sessions          session.Store
-	Tools             tool.Registry
-	Persona           persona.Loader
+	Provider     Provider
+	DefaultModel string
+	Models       []string
+	Sessions     session.Store
+	Tools        tool.Registry
+	Persona      persona.Loader
+	// StickerLevel returns the current rules.sticker_level (off|quiet|normal|
+	// active); it is read per turn so admin changes apply without restart.
+	StickerLevel      func() string
 	Deliverer         Deliverer
 	Usage             usage.Store
 	HistoryLimit      int
@@ -108,6 +111,7 @@ type Runtime struct {
 	sessions     session.Store
 	tools        tool.Registry
 	persona      persona.Loader
+	stickerLevel func() string
 	deliverer    Deliverer
 	usage        usage.Store
 	historyLimit int
@@ -144,6 +148,7 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		sessions:     opts.Sessions,
 		tools:        opts.Tools,
 		persona:      opts.Persona,
+		stickerLevel: opts.StickerLevel,
 		deliverer:    opts.Deliverer,
 		usage:        opts.Usage,
 		historyLimit: opts.HistoryLimit,
@@ -556,7 +561,20 @@ func (r *Runtime) loadHistory(ctx context.Context, req RunRequest, messages *[]M
 func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time) string {
 	base := persona.BaseRules
 	if r.persona != nil {
-		if p, err := r.persona.Load(ctx, req.Session.Scope); err != nil {
+		var (
+			p   persona.Prompt
+			err error
+		)
+		if sl, ok := r.persona.(persona.StickerLoader); ok {
+			level := persona.StickerNormal
+			if r.stickerLevel != nil {
+				level = r.stickerLevel()
+			}
+			p, err = sl.LoadWithLevel(ctx, req.Session.Scope, level)
+		} else {
+			p, err = r.persona.Load(ctx, req.Session.Scope)
+		}
+		if err != nil {
 			r.log.Warn("persona load failed", "err", err)
 		} else if strings.TrimSpace(p.System) != "" {
 			base = p.System

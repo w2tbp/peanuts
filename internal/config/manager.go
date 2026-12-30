@@ -1,0 +1,483 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"gopkg.in/yaml.v3"
+)
+
+var (
+	ErrNotDynamic = errors.New("key is not a dynamic setting")
+)
+
+type LockedError struct {
+	Key string
+	By  string // "file" | "env"
+}
+
+func (e *LockedError) Error() string {
+	return fmt.Sprintf("setting %s is locked by %s", e.Key, e.By)
+}
+
+func (e *LockedError) Unwrap() error { return ErrNotDynamic }
+
+var dynamicExact = map[string]bool{
+	"llm.default_provider":            true,
+	"llm.default_model":               true,
+	"agent.max_tool_iterations":       true,
+	"agent.processing_timeout":        true,
+	"agent.max_queue":                 true,
+	"agent.history_limit":             true,
+	"agent.stream_throttle_ms":        true,
+	"agent.context.compress_at_ratio": true,
+	"agent.context.keep_recent":       true,
+	"rules.wake.enabled":              true,
+	"rules.wake.strong":               true,
+	"rules.wake.weak":                 true,
+	"rules.wake.excludes":             true,
+	"rules.quiet_window.idle_ms":      true,
+	"rules.quiet_window.empty_shell_ms": true,
+	"rules.quiet_window.max_wait_ms":    true,
+	"rules.quiet_window.max_fragments":  true,
+	"rules.sticker_level":             true,
+}
+
+var dynamicChannelRe = regexp.MustCompile(
+	`^channels\.\d+\.(streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny))$`,
+)
+
+func isDynamicKey(key string) bool {
+	return dynamicExact[key] || dynamicChannelRe.MatchString(key)
+}
+
+type Options struct {
+	Env func(string) (string, bool) // nil defaults to os.LookupEnv
+	DB  map[string]json.RawMessage  // dynamic overrides loaded from SQLite settings
+}
+
+type Snapshot struct {
+	cfg     Config
+	sources map[string]string // dotted path -> default | db | file | env
+}
+
+// Config returns the effective config. Callers must treat it as read-only.
+func (s *Snapshot) Config() *Config { return &s.cfg }
+
+// Source reports where the value of a dotted key came from.
+func (s *Snapshot) Source(key string) string {
+	if s == nil {
+		return "default"
+	}
+	if src, ok := s.sources[key]; ok {
+		return src
+	}
+	return "default"
+}
+
+type Manager struct {
+	mu          sync.RWMutex
+	base        map[string]any // defaults merged with config.yaml
+	fileSources map[string]string
+	db          map[string]json.RawMessage
+	snap        atomic.Pointer[Snapshot]
+	warnings    []string
+}
+
+// Load parses the baseline YAML, expands ${ENV}, validates it, and applies
+// allowed SQLite overrides. Precedence is default < db < file/env: a key
+// explicitly present in config.yaml (including via ${ENV}) is locked at the
+// highest priority and cannot be overridden by the DB.
+func Load(file []byte, opts Options) (*Manager, error) {
+	lookup := opts.Env
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+
+	var rawMap map[string]any
+	if len(bytes.TrimSpace(file)) > 0 {
+		if err := yaml.Unmarshal(file, &rawMap); err != nil {
+			return nil, fmt.Errorf("config: parse yaml: %w", err)
+		}
+	}
+	envPaths := map[string]bool{}
+	walkLeaves(rawMap, "", func(path string, val any) {
+		if s, ok := val.(string); ok && strings.Contains(s, "${") {
+			envPaths[path] = true
+		}
+	})
+
+	expanded, err := expandEnv(file, lookup)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+
+	// Strict decode catches unknown fields and scalar type errors early.
+	if len(bytes.TrimSpace(expanded)) > 0 {
+		dec := yaml.NewDecoder(bytes.NewReader(expanded))
+		dec.KnownFields(true)
+		var strict Config
+		if err := dec.Decode(&strict); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("config: %w", err)
+		}
+	}
+
+	var fileMap map[string]any
+	if err := yaml.Unmarshal(expanded, &fileMap); err != nil {
+		return nil, fmt.Errorf("config: parse yaml: %w", err)
+	}
+	if fileMap == nil {
+		fileMap = map[string]any{}
+	}
+
+	fileSources := map[string]string{}
+	walkLeaves(fileMap, "", func(path string, _ any) {
+		if envPaths[path] {
+			fileSources[path] = "env"
+		} else {
+			fileSources[path] = "file"
+		}
+	})
+
+	defaultMap, err := structToMap(Defaults())
+	if err != nil {
+		return nil, err
+	}
+	base := cloneMap(defaultMap)
+	mergeMaps(base, fileMap)
+
+	m := &Manager{
+		base:        base,
+		fileSources: fileSources,
+		db:          map[string]json.RawMessage{},
+	}
+	for _, k := range sortedRawKeys(opts.DB) {
+		if msg := m.dbRejectReason(k); msg != "" {
+			m.warnings = append(m.warnings, msg)
+			continue
+		}
+		m.db[k] = append(json.RawMessage(nil), opts.DB[k]...)
+	}
+
+	snap, warn, err := m.resolve(m.db)
+	if err != nil {
+		return nil, err
+	}
+	m.snap.Store(snap)
+	m.warnings = append(m.warnings, warn...)
+	return m, nil
+}
+
+func (m *Manager) dbRejectReason(key string) string {
+	if !isDynamicKey(key) {
+		return fmt.Sprintf("settings key %q ignored: not a dynamic setting", key)
+	}
+	if by := m.fileSources[key]; by != "" {
+		return fmt.Sprintf("settings key %q ignored: locked by %s", key, by)
+	}
+	return ""
+}
+
+func (m *Manager) Current() *Snapshot {
+	return m.snap.Load()
+}
+
+func (m *Manager) Warnings() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.warnings...)
+}
+
+// CanSet checks whether a dynamic key may be written via PATCH /settings.
+func (m *Manager) CanSet(key string) error {
+	if !isDynamicKey(key) {
+		return fmt.Errorf("%w: %s", ErrNotDynamic, key)
+	}
+	if by := m.fileSources[key]; by != "" {
+		return &LockedError{Key: key, By: by}
+	}
+	return nil
+}
+
+// SetDynamic validates and applies an in-memory override. Persistence is the
+// caller's responsibility (storage settings repo) and should happen before
+// calling this method.
+func (m *Manager) SetDynamic(key string, value json.RawMessage) error {
+	if err := m.CanSet(key); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := make(map[string]json.RawMessage, len(m.db)+1)
+	for k, v := range m.db {
+		next[k] = v
+	}
+	next[key] = append(json.RawMessage(nil), value...)
+	snap, _, err := m.resolve(next)
+	if err != nil {
+		return err
+	}
+	m.db = next
+	m.snap.Store(snap)
+	return nil
+}
+
+func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, []string, error) {
+	merged := cloneMap(m.base)
+	var warnings []string
+	applied := map[string]bool{}
+
+	for _, key := range sortedRawKeys(db) {
+		if !isDynamicKey(key) {
+			continue
+		}
+		var val any
+		if err := yaml.Unmarshal(db[key], &val); err != nil {
+			return nil, nil, fmt.Errorf("settings key %s: %w", key, err)
+		}
+		if err := setPath(merged, key, val); err != nil {
+			return nil, nil, fmt.Errorf("settings key %s: %w", key, err)
+		}
+		applied[key] = true
+	}
+
+	normalizeChannels(merged)
+
+	out, err := yaml.Marshal(merged)
+	if err != nil {
+		return nil, nil, fmt.Errorf("config: marshal merged: %w", err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(out, &cfg); err != nil {
+		return nil, nil, fmt.Errorf("config: decode merged: %w", err)
+	}
+	warn, err := validate(&cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	warnings = append(warnings, warn...)
+
+	sources := make(map[string]string, len(m.fileSources)+len(applied))
+	for k, v := range m.fileSources {
+		sources[k] = v
+	}
+	for k := range applied {
+		sources[k] = "db"
+	}
+	return &Snapshot{cfg: cfg, sources: sources}, warnings, nil
+}
+
+// normalizeChannels fills per-channel defaults that cannot come from the
+// top-level defaults struct (used when a channel entry omits keys).
+func normalizeChannels(merged map[string]any) {
+	arr, ok := merged["channels"].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range arr {
+		ch, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := ch["enabled"]; !ok {
+			ch["enabled"] = true
+		}
+		if _, ok := ch["streaming"]; !ok {
+			ch["streaming"] = true
+		}
+		if _, ok := ch["text_chunk_limit"]; !ok {
+			ch["text_chunk_limit"] = 4500
+		}
+		if _, ok := ch["owners"]; !ok {
+			ch["owners"] = []any{}
+		}
+		access, ok := ch["access"].(map[string]any)
+		if !ok {
+			access = map[string]any{}
+			ch["access"] = access
+		}
+		for _, k := range []string{"c2c_mode", "group_mode"} {
+			if _, ok := access[k]; !ok {
+				access[k] = "allowlist"
+			}
+		}
+		for _, k := range []string{"c2c_allow", "c2c_deny", "group_allow", "group_deny"} {
+			if _, ok := access[k]; !ok {
+				access[k] = []any{}
+			}
+		}
+	}
+}
+
+func structToMap(v any) (map[string]any, error) {
+	b, err := yaml.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("config: marshal defaults: %w", err)
+	}
+	var m map[string]any
+	if err := yaml.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("config: decode defaults: %w", err)
+	}
+	return m, nil
+}
+
+func sortedRawKeys(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func validAccessMode(m string) bool {
+	return m == "open" || m == "allowlist" || m == "disabled"
+}
+
+func validate(c *Config) (warnings []string, err error) {
+	if strings.TrimSpace(c.Server.Listen) == "" {
+		return nil, fmt.Errorf("config: server.listen must not be empty")
+	}
+	switch c.Log.Level {
+	case "debug", "info", "warn", "error":
+	default:
+		return nil, fmt.Errorf("config: log.level %q must be debug|info|warn|error", c.Log.Level)
+	}
+	if c.Log.Format != "text" && c.Log.Format != "json" {
+		return nil, fmt.Errorf("config: log.format %q must be text|json", c.Log.Format)
+	}
+
+	if c.LLM.DefaultProvider == "" {
+		return nil, fmt.Errorf("config: llm.default_provider is required")
+	}
+	prov, ok := c.LLM.Providers[c.LLM.DefaultProvider]
+	if !ok {
+		return nil, fmt.Errorf("config: llm.default_provider %q is not defined in llm.providers", c.LLM.DefaultProvider)
+	}
+	for name, p := range c.LLM.Providers {
+		if p.Type != "openai-compatible" {
+			return nil, fmt.Errorf("config: llm.providers.%s.type %q is unsupported (only openai-compatible)", name, p.Type)
+		}
+		if strings.TrimSpace(p.BaseURL) == "" {
+			return nil, fmt.Errorf("config: llm.providers.%s.base_url is required", name)
+		}
+		if p.APIKey == "" {
+			warnings = append(warnings, fmt.Sprintf("llm.providers.%s.api_key is empty", name))
+		}
+	}
+	if strings.TrimSpace(c.LLM.DefaultModel) == "" {
+		return nil, fmt.Errorf("config: llm.default_model is required")
+	}
+	if strings.TrimSpace(prov.BaseURL) == "" {
+		return nil, fmt.Errorf("config: llm.providers.%s.base_url is required", c.LLM.DefaultProvider)
+	}
+
+	seen := map[string]bool{}
+	for i, ch := range c.Channels {
+		prefix := fmt.Sprintf("config: channels[%d]", i)
+		if strings.TrimSpace(ch.ID) == "" {
+			return nil, fmt.Errorf("%s.id is required", prefix)
+		}
+		if seen[ch.ID] {
+			return nil, fmt.Errorf("%s.id %q is duplicated", prefix, ch.ID)
+		}
+		seen[ch.ID] = true
+		if ch.Kind != "qqofficial" {
+			return nil, fmt.Errorf("%s.kind %q is unsupported (only qqofficial)", prefix, ch.Kind)
+		}
+		if ch.Enabled && (ch.AppID == "" || ch.AppSecret == "") {
+			return nil, fmt.Errorf("%s: enabled qqofficial channel requires app_id and app_secret", prefix)
+		}
+		if !validAccessMode(ch.Access.C2CMode) {
+			return nil, fmt.Errorf("%s.access.c2c_mode %q is invalid", prefix, ch.Access.C2CMode)
+		}
+		if !validAccessMode(ch.Access.GroupMode) {
+			return nil, fmt.Errorf("%s.access.group_mode %q is invalid", prefix, ch.Access.GroupMode)
+		}
+		if ch.TextChunkLimit <= 0 {
+			return nil, fmt.Errorf("%s.text_chunk_limit must be > 0", prefix)
+		}
+		if ch.Enabled && len(ch.Owners) == 0 {
+			warnings = append(warnings, fmt.Sprintf("channels[%d] (%s): owners is empty — no one will get owner tier or owner-only tools", i, ch.ID))
+		}
+	}
+
+	if c.Agent.MaxToolIterations < 1 {
+		return nil, fmt.Errorf("config: agent.max_tool_iterations must be >= 1")
+	}
+	if c.Agent.MaxQueue < 1 {
+		return nil, fmt.Errorf("config: agent.max_queue must be >= 1")
+	}
+	if c.Agent.HistoryLimit < 0 {
+		return nil, fmt.Errorf("config: agent.history_limit must be >= 0")
+	}
+	if c.Agent.ProcessingTimeout.D() <= 0 {
+		return nil, fmt.Errorf("config: agent.processing_timeout must be > 0")
+	}
+	if c.Agent.StreamThrottleMS < 0 {
+		return nil, fmt.Errorf("config: agent.stream_throttle_ms must be >= 0")
+	}
+	if c.Agent.Context.CompressAtRatio <= 0 || c.Agent.Context.CompressAtRatio > 1 {
+		return nil, fmt.Errorf("config: agent.context.compress_at_ratio must be in (0, 1]")
+	}
+	if c.Agent.Context.KeepRecent < 1 {
+		return nil, fmt.Errorf("config: agent.context.keep_recent must be >= 1")
+	}
+
+	switch c.Rules.StickerLevel {
+	case "off", "quiet", "normal", "active":
+	default:
+		return nil, fmt.Errorf("config: rules.sticker_level %q must be off|quiet|normal|active", c.Rules.StickerLevel)
+	}
+	qw := c.Rules.QuietWindow
+	if qw.IdleMS < 0 || qw.EmptyShellMS < 0 || qw.MaxWaitMS < 0 {
+		return nil, fmt.Errorf("config: rules.quiet_window durations must be >= 0")
+	}
+	if qw.MaxFragments < 1 {
+		return nil, fmt.Errorf("config: rules.quiet_window.max_fragments must be >= 1")
+	}
+	if qw.IdleMS > 0 && qw.MaxWaitMS <= 0 {
+		return nil, fmt.Errorf("config: rules.quiet_window.max_wait_ms must be > 0 when idle_ms is enabled")
+	}
+
+	switch c.Memory.Embedder.Type {
+	case "none":
+	case "openai-compatible":
+		if c.Memory.Embedder.BaseURL == "" || c.Memory.Embedder.Model == "" || c.Memory.Embedder.Dims <= 0 {
+			return nil, fmt.Errorf("config: memory.embedder with type openai-compatible requires base_url, model and dims > 0")
+		}
+	default:
+		return nil, fmt.Errorf("config: memory.embedder.type %q must be none|openai-compatible", c.Memory.Embedder.Type)
+	}
+	if c.Memory.Retrieval.TopK < 1 || c.Memory.Retrieval.TopK > 50 {
+		return nil, fmt.Errorf("config: memory.retrieval.top_k must be in [1, 50]")
+	}
+	if c.Memory.Retrieval.RRFK < 1 {
+		return nil, fmt.Errorf("config: memory.retrieval.rrf_k must be >= 1")
+	}
+
+	if c.Media.MaxMB <= 0 {
+		return nil, fmt.Errorf("config: media.max_mb must be > 0")
+	}
+	if c.Media.TTLHours < 0 {
+		return nil, fmt.Errorf("config: media.ttl_hours must be >= 0")
+	}
+	if c.Media.Vision.Enabled {
+		if c.Media.Vision.Model == "" {
+			return nil, fmt.Errorf("config: media.vision.model is required when vision is enabled")
+		}
+		if _, ok := c.LLM.Providers[c.Media.Vision.Provider]; !ok {
+			return nil, fmt.Errorf("config: media.vision.provider %q is not defined in llm.providers", c.Media.Vision.Provider)
+		}
+	}
+	return warnings, nil
+}

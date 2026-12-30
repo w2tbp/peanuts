@@ -1,0 +1,197 @@
+package config
+
+import "time"
+
+type Config struct {
+	Server   ServerConfig    `yaml:"server"`
+	Log      LogConfig       `yaml:"log"`
+	LLM      LLMConfig       `yaml:"llm"`
+	Agent    AgentConfig     `yaml:"agent"`
+	Channels []ChannelConfig `yaml:"channels"`
+	Rules    RulesConfig     `yaml:"rules"`
+	Persona  PersonaConfig   `yaml:"persona"`
+	Memory   MemoryConfig    `yaml:"memory"`
+	Media    MediaConfig     `yaml:"media"`
+	Stickers StickersConfig  `yaml:"stickers"`
+	Tools    ToolsConfig     `yaml:"tools"`
+	Schedule ScheduleConfig  `yaml:"schedule"`
+}
+
+type ServerConfig struct {
+	Listen     string `yaml:"listen"`
+	AdminToken string `yaml:"admin_token"`
+}
+
+type LogConfig struct {
+	Level  string `yaml:"level"`
+	Format string `yaml:"format"`
+}
+
+type LLMConfig struct {
+	DefaultProvider string                    `yaml:"default_provider"`
+	DefaultModel    string                    `yaml:"default_model"`
+	Providers       map[string]ProviderConfig `yaml:"providers"`
+}
+
+type ProviderConfig struct {
+	Type    string   `yaml:"type"`
+	BaseURL string   `yaml:"base_url"`
+	APIKey  string   `yaml:"api_key"`
+	Models  []string `yaml:"models"`
+}
+
+type AgentConfig struct {
+	MaxToolIterations int             `yaml:"max_tool_iterations"`
+	ProcessingTimeout Duration        `yaml:"processing_timeout"`
+	MaxQueue          int             `yaml:"max_queue"`
+	HistoryLimit      int             `yaml:"history_limit"`
+	StreamThrottleMS  int             `yaml:"stream_throttle_ms"`
+	Context           ContextConfig   `yaml:"context"`
+}
+
+type ContextConfig struct {
+	CompressAtRatio float64 `yaml:"compress_at_ratio"`
+	KeepRecent      int     `yaml:"keep_recent"`
+}
+
+type ChannelConfig struct {
+	ID             string       `yaml:"id"`
+	Kind           string       `yaml:"kind"`
+	Enabled        bool         `yaml:"enabled"`
+	AppID          string       `yaml:"app_id"`
+	AppSecret      string       `yaml:"app_secret"`
+	Streaming      bool         `yaml:"streaming"`
+	TextChunkLimit int          `yaml:"text_chunk_limit"`
+	Access         AccessConfig `yaml:"access"`
+	Owners         []string     `yaml:"owners"`
+}
+
+type AccessConfig struct {
+	C2CMode    string   `yaml:"c2c_mode"`
+	C2CAllow   []string `yaml:"c2c_allow"`
+	C2CDeny    []string `yaml:"c2c_deny"`
+	GroupMode  string   `yaml:"group_mode"`
+	GroupAllow []string `yaml:"group_allow"`
+	GroupDeny  []string `yaml:"group_deny"`
+}
+
+type RulesConfig struct {
+	Wake         WakeConfig         `yaml:"wake"`
+	QuietWindow  QuietWindowConfig  `yaml:"quiet_window"`
+	StickerLevel string             `yaml:"sticker_level"`
+}
+
+type WakeConfig struct {
+	Enabled  bool     `yaml:"enabled"`
+	Strong   []string `yaml:"strong"`
+	Weak     []string `yaml:"weak"`
+	Excludes []string `yaml:"excludes"`
+}
+
+type QuietWindowConfig struct {
+	IdleMS       int `yaml:"idle_ms"`
+	EmptyShellMS int `yaml:"empty_shell_ms"`
+	MaxWaitMS    int `yaml:"max_wait_ms"`
+	MaxFragments int `yaml:"max_fragments"`
+}
+
+type PersonaConfig struct {
+	DirectFile string `yaml:"direct_file"`
+	GroupFile  string `yaml:"group_file"`
+	LessonsDir string `yaml:"lessons_dir"`
+}
+
+type MemoryConfig struct {
+	Enabled     bool                    `yaml:"enabled"`
+	Embedder    EmbedderConfig          `yaml:"embedder"`
+	Retrieval   RetrievalConfig         `yaml:"retrieval"`
+	Consolidate MemoryConsolidateConfig `yaml:"consolidate"`
+}
+
+type EmbedderConfig struct {
+	Type    string `yaml:"type"`
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	Dims    int    `yaml:"dims"`
+}
+
+type RetrievalConfig struct {
+	TopK int `yaml:"top_k"`
+	RRFK int `yaml:"rrf_k"`
+}
+
+type MemoryConsolidateConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	Schedule string `yaml:"schedule"`
+}
+
+type MediaConfig struct {
+	MaxMB    int          `yaml:"max_mb"`
+	TTLHours int          `yaml:"ttl_hours"`
+	Vision   VisionConfig `yaml:"vision"`
+}
+
+type VisionConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+}
+
+type StickersConfig struct {
+	Dir string `yaml:"dir"`
+}
+
+type ToolsConfig struct {
+	SendFile SendFileConfig `yaml:"send_file"`
+}
+
+type SendFileConfig struct {
+	RestrictPaths bool     `yaml:"restrict_paths"`
+	ExtraRoots    []string `yaml:"extra_roots"`
+}
+
+type ScheduleConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+// Defaults returns the built-in default configuration. Slices/maps are non-nil
+// so that merging YAML maps over defaults never has to special-case nulls.
+func Defaults() Config {
+	return Config{
+		Server: ServerConfig{Listen: "127.0.0.1:8787"},
+		Log:    LogConfig{Level: "info", Format: "text"},
+		LLM: LLMConfig{
+			Providers: map[string]ProviderConfig{},
+		},
+		Agent: AgentConfig{
+			MaxToolIterations: 8,
+			ProcessingTimeout: Duration(30 * time.Minute),
+			MaxQueue:          20,
+			HistoryLimit:      10,
+			StreamThrottleMS:  1500,
+			Context:           ContextConfig{CompressAtRatio: 0.75, KeepRecent: 20},
+		},
+		Channels: []ChannelConfig{},
+		Rules: RulesConfig{
+			Wake:         WakeConfig{Enabled: true, Strong: []string{}, Weak: []string{}, Excludes: []string{}},
+			QuietWindow:  QuietWindowConfig{IdleMS: 8000, EmptyShellMS: 20000, MaxWaitMS: 30000, MaxFragments: 4},
+			StickerLevel: "normal",
+		},
+		Persona: PersonaConfig{
+			DirectFile: "persona/direct.md",
+			GroupFile:  "persona/group.md",
+			LessonsDir: "persona/lessons",
+		},
+		Memory: MemoryConfig{
+			Enabled:     true,
+			Embedder:    EmbedderConfig{Type: "none", Dims: 1024},
+			Retrieval:   RetrievalConfig{TopK: 6, RRFK: 60},
+			Consolidate: MemoryConsolidateConfig{Enabled: true, Schedule: "0 4 * * *"},
+		},
+		Media: MediaConfig{MaxMB: 200, TTLHours: 24, Vision: VisionConfig{Enabled: false}},
+		Stickers: StickersConfig{Dir: "data/stickers"},
+		Tools: ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}}},
+		Schedule: ScheduleConfig{Enabled: false},
+	}
+}

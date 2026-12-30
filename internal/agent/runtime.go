@@ -91,6 +91,7 @@ type RuntimeOptions struct {
 	Context           ContextOptions
 	HistoryLimit      int
 	MaxToolIterations int
+	MaxToolFiles      int
 	ProcessingTimeout time.Duration
 	Logger            *slog.Logger
 	Now               func() time.Time
@@ -130,6 +131,7 @@ type Runtime struct {
 	usage         usage.Store
 	historyLimit  int
 	maxToolIter   int
+	maxToolFiles  int
 	timeout       time.Duration
 	contextWindow int
 	compressRatio float64
@@ -153,6 +155,9 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 	}
 	if opts.MaxToolIterations <= 0 {
 		opts.MaxToolIterations = 8
+	}
+	if opts.MaxToolFiles <= 0 {
+		opts.MaxToolFiles = 4
 	}
 	ctxOpts := opts.Context
 	if ctxOpts.WindowTokens <= 0 {
@@ -182,6 +187,7 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		usage:         opts.Usage,
 		historyLimit:  opts.HistoryLimit,
 		maxToolIter:   opts.MaxToolIterations,
+		maxToolFiles:  opts.MaxToolFiles,
 		timeout:       opts.ProcessingTimeout,
 		contextWindow: ctxOpts.WindowTokens,
 		compressRatio: ctxOpts.CompressAtRatio,
@@ -316,6 +322,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 		iterations int
 		toolRounds int
 		stopped    bool
+		mediaSent  int
 	)
 
 	for {
@@ -422,7 +429,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 				if runCtx.Err() != nil {
 					break
 				}
-				result := r.execTool(runCtx, req, call, preset, hasPreset)
+				result := r.execTool(runCtx, req, call, preset, hasPreset, &mediaSent)
 				messages = append(messages, Message{
 					Role:       "tool",
 					ToolCallID: call.ID,
@@ -519,7 +526,7 @@ func orderedToolCalls(calls map[int]*callAcc) []ToolCall {
 	return out
 }
 
-func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, preset Preset, hasPreset bool) string {
+func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, preset Preset, hasPreset bool, mediaSent *int) string {
 	if r.tools == nil {
 		return "tool error: no tools are available"
 	}
@@ -545,10 +552,23 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 		return fmt.Sprintf("tool error: %v", err)
 	}
 	if r.deliverer != nil {
+		mediaCount := 0
+		for _, out := range res.Deliver {
+			if out.Kind == channel.OutKindMedia && out.Media != nil {
+				mediaCount++
+			}
+		}
+		if mediaCount > 0 && r.maxToolFiles > 0 && mediaSent != nil && *mediaSent+mediaCount > r.maxToolFiles {
+			r.log.Warn("tool media delivery limit reached", "tool", call.Name, "limit", r.maxToolFiles)
+			return fmt.Sprintf("tool error: 单轮最多发送 %d 个文件，已达上限", r.maxToolFiles)
+		}
 		for _, out := range res.Deliver {
 			if err := r.deliverer.Deliver(ctx, sess.ChannelID, out); err != nil {
 				r.log.Warn("tool deliver failed", "tool", call.Name, "err", err)
 				return fmt.Sprintf("tool deliver failed: %v", err)
+			}
+			if out.Kind == channel.OutKindMedia && out.Media != nil && mediaSent != nil {
+				*mediaSent++
 			}
 		}
 	}

@@ -194,6 +194,11 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	})
 	tools := tool.NewRegistry()
 	tools.Register(tool.QQSend{})
+	tools.Register(tool.SendFile{
+		MediaRoot:    filepath.Join(opts.DataDir, "media"),
+		ExtraRoots:   resolveDataPaths(opts.DataDir, cfg.Tools.SendFile.ExtraRoots),
+		AllowAnyPath: !cfg.Tools.SendFile.RestrictPaths,
+	})
 
 	a.sessions = session.NewManager(baseCtx, db, session.Options{
 		MaxQueue: cfg.Agent.MaxQueue,
@@ -220,6 +225,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Usage:             db,
 		HistoryLimit:      cfg.Agent.HistoryLimit,
 		MaxToolIterations: cfg.Agent.MaxToolIterations,
+		MaxToolFiles:      cfg.Tools.SendFile.MaxFiles,
 		ProcessingTimeout: cfg.Agent.ProcessingTimeout.D(),
 		Logger:            log,
 	})
@@ -484,6 +490,16 @@ func resolveDataPath(dataDir, p string) string {
 		return p
 	}
 	return filepath.Join(dataDir, p)
+}
+
+func resolveDataPaths(dataDir string, paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, resolveDataPath(dataDir, p))
+		}
+	}
+	return out
 }
 
 func newLogger(cfg config.LogConfig, ring *kernel.LogRing) (*slog.Logger, error) {

@@ -153,6 +153,7 @@ type ToolsConfig struct {
 type SendFileConfig struct {
 	RestrictPaths bool     `yaml:"restrict_paths"`
 	ExtraRoots    []string `yaml:"extra_roots"`
+	MaxFiles      int      `yaml:"max_files"`
 }
 
 type ScheduleConfig struct {
@@ -203,7 +204,7 @@ func Defaults() Config {
 		},
 		Media:    MediaConfig{MaxMB: 200, TTLHours: 24, Vision: VisionConfig{Enabled: false}},
 		Stickers: StickersConfig{Dir: "data/stickers"},
-		Tools:    ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}}},
+		Tools:    ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}, MaxFiles: 4}},
 		Schedule: ScheduleConfig{Enabled: false},
 		Presets:  map[string]PresetConfig{},
 	}

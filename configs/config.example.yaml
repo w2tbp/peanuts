@@ -115,6 +115,7 @@ tools:
   send_file:
     restrict_paths: true
     extra_roots: []
+    max_files: 4
 
 schedule:
   enabled: false

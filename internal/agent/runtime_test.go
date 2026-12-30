@@ -985,3 +985,55 @@ func TestRuntimeContextUsage(t *testing.T) {
 		t.Fatalf("empty epoch used = %d, want 0", used)
 	}
 }
+
+func TestRuntimeToolMediaFileLimit(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	reg := tool.NewRegistry()
+	reg.Register(&fakeTool{
+		name: "send_media", minTier: auth.TierMember, scopes: []string{"both"},
+		res: tool.Result{
+			Text: "sent",
+			Deliver: []channel.Outbound{{
+				Scope: channel.ScopeC2C, PeerID: "u1", Kind: channel.OutKindMedia,
+				Media: &channel.OutMedia{Kind: "file", Path: "f.txt", Filename: "f.txt"},
+			}},
+		},
+	})
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "c1", Name: "send_media", Arguments: `{}`}},
+			agent.Chunk{Done: true, Finish: "tool_calls"},
+		),
+		reply(
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "c2", Name: "send_media", Arguments: `{}`}},
+			agent.Chunk{Done: true, Finish: "tool_calls"},
+		),
+		reply(agent.Chunk{DeltaText: "done"}, agent.Chunk{Done: true}),
+	}}
+	d := &fakeDeliverer{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Deliverer: d,
+		MaxToolFiles: 1, MaxToolIterations: 5, Logger: discard(),
+	})
+	if _, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "发两个"}, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(d.sent) != 1 {
+		t.Fatalf("delivered media = %d, want 1 (limit MaxToolFiles=1): %+v", len(d.sent), d.sent)
+	}
+	reqs := p.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	var limitMsg string
+	for _, m := range reqs[2].Messages {
+		if m.Role == "tool" && m.ToolCallID == "c2" {
+			limitMsg = m.Content
+		}
+	}
+	if !strings.Contains(limitMsg, "单轮最多发送 1 个文件") {
+		t.Fatalf("second tool result = %q", limitMsg)
+	}
+}

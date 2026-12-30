@@ -52,6 +52,9 @@ func TestLoadDefaultsAndSources(t *testing.T) {
 	if cfg.Memory.Embedder.Type != "none" || !cfg.Memory.Enabled {
 		t.Errorf("memory defaults: %+v", cfg.Memory)
 	}
+	if !cfg.Tools.SendFile.RestrictPaths || cfg.Tools.SendFile.MaxFiles != 4 {
+		t.Errorf("send_file defaults: %+v", cfg.Tools.SendFile)
+	}
 
 	snap := m.Current()
 	if got := snap.Source("llm.providers.main.api_key"); got != "env" {

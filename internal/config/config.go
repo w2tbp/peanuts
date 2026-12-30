@@ -131,9 +131,11 @@ type MemoryConsolidateConfig struct {
 }
 
 type MediaConfig struct {
-	MaxMB    int          `yaml:"max_mb"`
-	TTLHours int          `yaml:"ttl_hours"`
-	Vision   VisionConfig `yaml:"vision"`
+	Enabled    bool         `yaml:"enabled"`
+	MaxMB      int          `yaml:"max_mb"`
+	TTLHours   int          `yaml:"ttl_hours"`
+	DailyLimit int          `yaml:"daily_limit"`
+	Vision     VisionConfig `yaml:"vision"`
 }
 
 type VisionConfig struct {
@@ -202,7 +204,7 @@ func Defaults() Config {
 			Retrieval:   RetrievalConfig{TopK: 6, RRFK: 60},
 			Consolidate: MemoryConsolidateConfig{Enabled: true, Schedule: "0 4 * * *"},
 		},
-		Media:    MediaConfig{MaxMB: 200, TTLHours: 24, Vision: VisionConfig{Enabled: false}},
+		Media:    MediaConfig{Enabled: true, MaxMB: 200, TTLHours: 24, DailyLimit: 200, Vision: VisionConfig{Enabled: false}},
 		Stickers: StickersConfig{Dir: "data/stickers"},
 		Tools:    ToolsConfig{SendFile: SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}, MaxFiles: 4}},
 		Schedule: ScheduleConfig{Enabled: false},

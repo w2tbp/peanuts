@@ -52,6 +52,9 @@ type RunRequest struct {
 	Tier       auth.Tier
 	Text       string
 	MsgID      string
+	// Attachments are the current message attachments, enriched by the
+	// pipeline attachment stage with cached LocalPath values.
+	Attachments []channel.Attachment
 	// Stream enables incremental sink callbacks; RunResult.Text is complete
 	// either way.
 	Stream bool
@@ -918,6 +921,11 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 	fmt.Fprintf(&b, "范围：%s\n", scopeLabel)
 	fmt.Fprintf(&b, "发送者：%s（身份：%s）\n", sender, tierLabel(req.Tier))
 	fmt.Fprintf(&b, "时间：%s\n", now.Format("2006-01-02 15:04:05"))
+	if block := buildAttachmentsBlock(req.Attachments); block != "" {
+		b.WriteString("\n")
+		b.WriteString(block)
+		b.WriteString("\n")
+	}
 	return b.String()
 }
 

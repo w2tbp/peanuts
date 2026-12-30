@@ -54,12 +54,13 @@ type Mention struct {
 }
 
 type Attachment struct {
-	Kind     string // image | file | audio | video | voice
-	URL      string
-	Filename string
-	Size     int64
-	MIME     string
-	ASRText  string
+	Kind      string // image | file | audio | video | voice
+	URL       string
+	Filename  string
+	Size      int64
+	MIME      string
+	ASRText   string
+	LocalPath string // cached local path set by the attachment pipeline stage
 }
 
 // ReplyRef is the passive-reply anchor. Seq (msg_seq) is assigned exclusively

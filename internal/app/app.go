@@ -24,6 +24,7 @@ import (
 	"peanuts/internal/command"
 	"peanuts/internal/config"
 	"peanuts/internal/kernel"
+	"peanuts/internal/media"
 	"peanuts/internal/persona"
 	"peanuts/internal/pipeline"
 	"peanuts/internal/server"
@@ -42,6 +43,8 @@ type Options struct {
 	AdapterFactory func(cfg config.ChannelConfig, log *slog.Logger) (channel.Adapter, error)
 	// QRConnect overrides the QQ QR binding client (used by tests).
 	QRConnect *qqofficial.QRConnect
+	// MediaFetcher overrides the inbound attachment downloader (used by tests).
+	MediaFetcher media.Fetcher
 }
 
 // sharedMiddlewares are channel-independent pipeline stages built once.
@@ -50,6 +53,7 @@ type sharedMiddlewares struct {
 	history       *pipeline.History
 	command       pipeline.Middleware
 	wake          pipeline.Middleware
+	attachment    pipeline.Middleware
 	quiet         *pipeline.QuietWindow
 	fragmentMerge pipeline.Middleware
 	trigger       pipeline.Middleware
@@ -62,6 +66,7 @@ type App struct {
 	db          *storage.DB
 	cfgMgr      *config.Manager
 	provider    *agent.OpenAI
+	mediaMgr    *media.Manager
 	sessions    *session.Manager
 	runtime     *agent.Runtime
 	commands    *command.Router
@@ -165,6 +170,15 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		baseCtx:     baseCtx,
 		baseCancel:  baseCancel,
 	}
+	a.mediaMgr = media.New(media.Options{
+		Root:       filepath.Join(opts.DataDir, "media"),
+		MaxMB:      cfg.Media.MaxMB,
+		TTLHours:   cfg.Media.TTLHours,
+		DailyLimit: cfg.Media.DailyLimit,
+		Store:      db,
+		Fetcher:    opts.MediaFetcher,
+		Logger:     log,
+	})
 	for _, w := range a.Warnings() {
 		log.Warn("config warning", "warning", w)
 	}
@@ -338,6 +352,11 @@ func (a *App) setupChannels(cfg *config.Config) error {
 		Logger:  a.log,
 	})
 	history := pipeline.NewHistory(pipeline.HistoryOptions{Limit: cfg.Agent.HistoryLimit, Sink: a, Log: a.log})
+	attachment := pipeline.NewAttachment(pipeline.AttachmentOptions{
+		Fetcher: a.mediaMgr,
+		Enabled: func() bool { return a.cfgMgr.Current().Config().Media.Enabled },
+		Log:     a.log,
+	})
 	a.mw = sharedMiddlewares{
 		dedup:   pipeline.NewDedup(10*time.Minute, 0),
 		history: history,
@@ -364,6 +383,7 @@ func (a *App) setupChannels(cfg *config.Config) error {
 				a.log.Debug("group wake word hit", "channel", channelID, "word", hit.Word, "tier", string(hit.Tier), "sender", ev.SenderID)
 			},
 		}),
+		attachment:    attachment,
 		quiet:         quiet,
 		fragmentMerge: fragmentMerge,
 		trigger:       trigger,
@@ -425,6 +445,7 @@ func (a *App) buildChannelRuntime(cc config.ChannelConfig) (*channelRuntime, err
 		a.mw.command,
 		a.mw.history,
 		a.mw.wake,
+		a.mw.attachment,
 		a.mw.quiet,
 		a.mw.fragmentMerge,
 		a.mw.trigger,
@@ -589,12 +610,16 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	a.chMu.Unlock()
 
-	a.wg.Add(1)
+	a.wg.Add(2)
 	go func() {
 		defer a.wg.Done()
 		if err := a.server.Run(runCtx); err != nil {
 			a.fail(fmt.Errorf("admin server: %w", err))
 		}
+	}()
+	go func() {
+		defer a.wg.Done()
+		a.mediaMgr.CleanupLoop(runCtx, time.Hour)
 	}()
 
 	<-runCtx.Done()

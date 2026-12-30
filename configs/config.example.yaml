@@ -101,8 +101,10 @@ memory:
     schedule: "0 4 * * *"   # 凌晨 4 点
 
 media:
+  enabled: true
   max_mb: 200
   ttl_hours: 24
+  daily_limit: 200         # 每通道每日最多下载附件数；0 为不限制
   vision:
     enabled: false
     provider: deepseek

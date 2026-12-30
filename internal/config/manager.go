@@ -557,6 +557,9 @@ func validate(c *Config) (warnings []string, err error) {
 	if c.Media.TTLHours < 0 {
 		return nil, fmt.Errorf("config: media.ttl_hours must be >= 0")
 	}
+	if c.Media.DailyLimit < 0 {
+		return nil, fmt.Errorf("config: media.daily_limit must be >= 0")
+	}
 	if c.Media.Vision.Enabled {
 		if c.Media.Vision.Model == "" {
 			return nil, fmt.Errorf("config: media.vision.model is required when vision is enabled")

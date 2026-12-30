@@ -457,6 +457,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	if cfg.Rules.StickerLevel != "normal" || cfg.Stickers.Dir != "data/stickers" {
 		t.Fatalf("sticker config: level=%q dir=%q", cfg.Rules.StickerLevel, cfg.Stickers.Dir)
 	}
+	if !cfg.Media.Enabled || cfg.Media.MaxMB != 200 || cfg.Media.TTLHours != 24 || cfg.Media.DailyLimit != 200 {
+		t.Fatalf("media config = %+v", cfg.Media)
+	}
 	if cfg.Memory.Embedder.Type != "none" || !cfg.Memory.Enabled {
 		t.Fatalf("memory config = %+v", cfg.Memory)
 	}

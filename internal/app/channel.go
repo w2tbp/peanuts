@@ -234,12 +234,13 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			return err
 		}
 		res, err := a.runtime.Run(jobCtx, agent.RunRequest{
-			Session:    cur,
-			SenderID:   ev.SenderID,
-			SenderName: ev.SenderName,
-			Tier:       msg.SenderTier,
-			Text:       msg.TriggerText,
-			MsgID:      msgID,
+			Session:     cur,
+			SenderID:    ev.SenderID,
+			SenderName:  ev.SenderName,
+			Tier:        msg.SenderTier,
+			Text:        msg.TriggerText,
+			MsgID:       msgID,
+			Attachments: ev.Attachments,
 		}, nil)
 		if err != nil {
 			if jobCtx.Err() != nil || ctx.Err() != nil {

@@ -17,6 +17,7 @@ import (
 
 	"peanuts/internal/channel"
 	"peanuts/internal/config"
+	"peanuts/internal/media"
 	"peanuts/internal/session"
 )
 
@@ -235,14 +236,20 @@ rules:
 }
 
 type testEnv struct {
-	t       *testing.T
-	dir     string
-	app     *App
-	adapter *fakeAdapter
-	llm     *fakeLLM
+	t            *testing.T
+	dir          string
+	app          *App
+	adapter      *fakeAdapter
+	llm          *fakeLLM
+	mediaFetcher media.Fetcher
 }
 
 func newTestEnv(t *testing.T, customize func(llmURL string) string) *testEnv {
+	t.Helper()
+	return newTestEnvWithMediaFetcher(t, customize, nil)
+}
+
+func newTestEnvWithMediaFetcher(t *testing.T, customize func(llmURL string) string, fetcher media.Fetcher) *testEnv {
 	t.Helper()
 	llm := newFakeLLM(t)
 	dir := t.TempDir()
@@ -253,7 +260,7 @@ func newTestEnv(t *testing.T, customize func(llmURL string) string) *testEnv {
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfgYAML), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	env := &testEnv{t: t, dir: dir, llm: llm}
+	env := &testEnv{t: t, dir: dir, llm: llm, mediaFetcher: fetcher}
 	env.open()
 	return env
 }
@@ -261,8 +268,9 @@ func newTestEnv(t *testing.T, customize func(llmURL string) string) *testEnv {
 func (e *testEnv) open() {
 	e.t.Helper()
 	a, err := New(context.Background(), Options{
-		DataDir: e.dir,
-		Version: "test",
+		DataDir:      e.dir,
+		Version:      "test",
+		MediaFetcher: e.mediaFetcher,
 		AdapterFactory: func(cc config.ChannelConfig, log *slog.Logger) (channel.Adapter, error) {
 			e.adapter = newFakeAdapter(cc.ID)
 			return e.adapter, nil

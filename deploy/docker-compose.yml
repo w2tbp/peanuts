@@ -1,0 +1,36 @@
+# peanuts 单机部署（在 deploy/ 目录下执行）：
+#   cp peanuts.env.example peanuts.env    # 填入 DEEPSEEK_API_KEY / QQ_BOT_APP_ID / QQ_BOT_APP_SECRET
+#   mkdir -p data && cp ../configs/config.example.yaml data/config.yaml
+#   sudo chown -R 65532:65532 data        # 运行镜像用户为 distroless nonroot（uid 65532）
+#   docker compose up -d --build
+#
+# 注意：容器内需监听 0.0.0.0:8787（默认 127.0.0.1:8787 只对容器回环生效，端口映射无法访问），
+# 请把 data/config.yaml 的 server.listen 改为 0.0.0.0:8787；对外只发布到宿主机 127.0.0.1，
+# 由宿主机反向代理（Caddy/Nginx）或 SSH 隧道访问管理台。
+
+services:
+  peanuts:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        VERSION: ${PEANUTS_VERSION:-dev}
+    image: peanuts:${PEANUTS_VERSION:-dev}
+    container_name: peanuts
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    env_file:
+      - ./peanuts.env
+    volumes:
+      - ./data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 256m
+    memswap_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

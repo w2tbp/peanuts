@@ -1,0 +1,49 @@
+# peanuts systemd 单元
+#
+# 安装步骤（假设二进制与数据都在 /opt/peanuts）：
+#   sudo useradd --system --home /opt/peanuts --shell /usr/sbin/nologin peanuts
+#   sudo mkdir -p /opt/peanuts/data
+#   sudo cp peanuts /opt/peanuts/peanuts
+#   sudo cp configs/config.example.yaml /opt/peanuts/data/config.yaml
+#   sudo cp deploy/peanuts.env.example /opt/peanuts/peanuts.env   # 填入真实密钥
+#   sudo chown -R peanuts:peanuts /opt/peanuts/data
+#   sudo chmod 600 /opt/peanuts/peanuts.env
+#   sudo cp deploy/peanuts.service /etc/systemd/system/peanuts.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now peanuts
+#   journalctl -u peanuts -f
+
+[Unit]
+Description=peanuts QQ bot platform
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=peanuts
+Group=peanuts
+WorkingDirectory=/opt/peanuts
+ExecStart=/opt/peanuts/peanuts serve --data /opt/peanuts/data
+EnvironmentFile=/opt/peanuts/peanuts.env
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# 资源预算：空闲目标 30-60MB、正常对话 60-120MB，256M 为硬上限（见 docs/DESIGN.md §9）
+MemoryMax=256M
+
+# 安全加固：只读根文件系统，仅数据目录可写
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+ReadWritePaths=/opt/peanuts/data
+
+[Install]
+WantedBy=multi-user.target

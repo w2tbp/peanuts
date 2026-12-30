@@ -23,3 +23,7 @@ web/dist/*
 .DS_Store
 .idea/
 .vscode/
+
+# deploy
+deploy/peanuts.env
+deploy/data/

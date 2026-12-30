@@ -1037,3 +1037,60 @@ func TestRuntimeToolMediaFileLimit(t *testing.T) {
 		t.Fatalf("second tool result = %q", limitMsg)
 	}
 }
+
+type fakeStickerCatalog struct {
+	overview string
+}
+
+func (f fakeStickerCatalog) Overview() string { return f.overview }
+
+func TestRuntimeStickerOverviewFollowsLevel(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, err := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeGroup, "g1")
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+		reply(agent.Chunk{DeltaText: "好"}, agent.Chunk{Done: true, Finish: "stop"}),
+	}}
+	level := persona.StickerNormal
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "deepseek-chat", Sessions: db,
+		Stickers:     fakeStickerCatalog{overview: "分类概览：开心（2 张）\n选图方式：用 sticker_send"},
+		StickerLevel: func() string { return level },
+		HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+	runTurn := func(sess session.Session) string {
+		t.Helper()
+		if _, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Text: "在吗"}, nil); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		reqs := p.requests()
+		return reqs[len(reqs)-1].Messages[0].Content
+	}
+
+	sys := runTurn(sess)
+	if !strings.Contains(sys, "[梗图库]\n分类概览：开心（2 张）") {
+		t.Fatalf("normal system prompt missing sticker overview: %q", sys)
+	}
+	if strings.Index(sys, "[梗图库]") > strings.Index(sys, "[当前会话]") {
+		t.Fatalf("sticker overview must precede current-session block: %q", sys)
+	}
+
+	// off suppresses the overview and the persona rewrite still receives off.
+	level = persona.StickerOff
+	sys = runTurn(sess)
+	if strings.Contains(sys, "[梗图库]") || strings.Contains(sys, "分类概览") {
+		t.Fatalf("off must hide sticker overview: %q", sys)
+	}
+
+	// active brings it back on the next turn without restart.
+	level = persona.StickerActive
+	sys = runTurn(sess)
+	if !strings.Contains(sys, "[梗图库]\n分类概览：开心（2 张）") {
+		t.Fatalf("active system prompt missing sticker overview: %q", sys)
+	}
+}

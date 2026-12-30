@@ -72,6 +72,12 @@ type Deliverer interface {
 	Deliver(ctx context.Context, channelID string, out channel.Outbound) error
 }
 
+// StickerCatalog supplies the sticker gallery usage hint and category
+// overview appended to the system prompt.
+type StickerCatalog interface {
+	Overview() string
+}
+
 type RuntimeOptions struct {
 	Provider     Provider
 	DefaultModel string
@@ -79,6 +85,7 @@ type RuntimeOptions struct {
 	Sessions     session.Store
 	Tools        tool.Registry
 	Persona      persona.Loader
+	Stickers     StickerCatalog
 	// StickerLevel returns the current rules.sticker_level (off|quiet|normal|
 	// active); it is read per turn so admin changes apply without restart.
 	StickerLevel func() string
@@ -124,6 +131,7 @@ type Runtime struct {
 	sessions      session.Store
 	tools         tool.Registry
 	persona       persona.Loader
+	stickers      StickerCatalog
 	stickerLevel  func() string
 	presets       map[string]Preset
 	defaultPreset string
@@ -180,6 +188,7 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		sessions:      opts.Sessions,
 		tools:         opts.Tools,
 		persona:       opts.Persona,
+		stickers:      opts.Stickers,
 		stickerLevel:  opts.StickerLevel,
 		presets:       opts.Presets,
 		defaultPreset: opts.DefaultPreset,
@@ -866,16 +875,16 @@ func (r *Runtime) ContextUsage(ctx context.Context, sess session.Session) (int, 
 
 func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time) string {
 	base := persona.BaseRules
+	level := persona.StickerNormal
+	if r.stickerLevel != nil {
+		level = r.stickerLevel()
+	}
 	if r.persona != nil {
 		var (
 			p   persona.Prompt
 			err error
 		)
 		if sl, ok := r.persona.(persona.StickerLoader); ok {
-			level := persona.StickerNormal
-			if r.stickerLevel != nil {
-				level = r.stickerLevel()
-			}
 			p, err = sl.LoadWithLevel(ctx, req.Session.Scope, level)
 		} else {
 			p, err = r.persona.Load(ctx, req.Session.Scope)
@@ -899,6 +908,12 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 	}
 	var b strings.Builder
 	b.WriteString(strings.TrimRight(base, "\n"))
+	if r.stickers != nil && level != persona.StickerOff {
+		if ov := strings.TrimSpace(r.stickers.Overview()); ov != "" {
+			b.WriteString("\n\n[梗图库]\n")
+			b.WriteString(ov)
+		}
+	}
 	b.WriteString("\n\n[当前会话]\n")
 	fmt.Fprintf(&b, "范围：%s\n", scopeLabel)
 	fmt.Fprintf(&b, "发送者：%s（身份：%s）\n", sender, tierLabel(req.Tier))

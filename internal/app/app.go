@@ -28,6 +28,7 @@ import (
 	"peanuts/internal/pipeline"
 	"peanuts/internal/server"
 	"peanuts/internal/session"
+	"peanuts/internal/sticker"
 	"peanuts/internal/storage"
 	"peanuts/internal/tool"
 	"peanuts/web"
@@ -192,6 +193,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Enabled:           pc.Enabled,
 		Log:               log,
 	})
+	stickerLib := sticker.New(resolveStickerDir(opts.DataDir, cfg.Stickers.Dir))
 	tools := tool.NewRegistry()
 	tools.Register(tool.QQSend{})
 	tools.Register(tool.SendFile{
@@ -199,6 +201,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		ExtraRoots:   resolveDataPaths(opts.DataDir, cfg.Tools.SendFile.ExtraRoots),
 		AllowAnyPath: !cfg.Tools.SendFile.RestrictPaths,
 	})
+	tools.Register(tool.StickerSend{Catalog: stickerLib})
 
 	a.sessions = session.NewManager(baseCtx, db, session.Options{
 		MaxQueue: cfg.Agent.MaxQueue,
@@ -211,6 +214,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Sessions:     db,
 		Tools:        tools,
 		Persona:      personaLoader,
+		Stickers:     stickerLib,
 		StickerLevel: func() string {
 			return a.cfgMgr.Current().Config().Rules.StickerLevel
 		},
@@ -490,6 +494,29 @@ func resolveDataPath(dataDir, p string) string {
 		return p
 	}
 	return filepath.Join(dataDir, p)
+}
+
+// resolveStickerDir resolves stickers.dir relative to the data directory. The
+// shipped default "data/stickers" spells out the default data dir prefix; that
+// leading "data/" is treated as the data directory placeholder so a custom
+// --data directory keeps its stickers inside it.
+func resolveStickerDir(dataDir, dir string) string {
+	p := strings.TrimSpace(dir)
+	if p == "" {
+		return filepath.Join(dataDir, "stickers")
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	clean := filepath.Clean(p)
+	if clean == "data" {
+		return dataDir
+	}
+	prefix := "data" + string(filepath.Separator)
+	if strings.HasPrefix(clean, prefix) {
+		return filepath.Join(dataDir, strings.TrimPrefix(clean, prefix))
+	}
+	return filepath.Join(dataDir, clean)
 }
 
 func resolveDataPaths(dataDir string, paths []string) []string {

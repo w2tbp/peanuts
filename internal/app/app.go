@@ -72,6 +72,9 @@ type App struct {
 	mediaMgr       *media.Manager
 	memoryMgr      *memory.Service
 	prompts        *interaction.Manager
+	tools          *tool.MemoryRegistry
+	persona        *persona.FileLoader
+	personaFiles   personaPaths
 	interceptDedup *pipeline.Dedup
 	sessions       *session.Manager
 	runtime        *agent.Runtime
@@ -232,38 +235,45 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	pc := cfg.Persona
+	a.personaFiles = personaPaths{
+		direct:        resolveDataPath(opts.DataDir, pc.DirectFile),
+		group:         resolveDataPath(opts.DataDir, pc.GroupFile),
+		lessons:       resolveDataPath(opts.DataDir, pc.LessonsDir),
+		stickerLevels: resolveDataPath(opts.DataDir, pc.StickerLevelsFile),
+	}
 	personaLoader := persona.NewFileLoaderOptions(persona.FileLoaderOptions{
-		DirectFile:        resolveDataPath(opts.DataDir, pc.DirectFile),
-		GroupFile:         resolveDataPath(opts.DataDir, pc.GroupFile),
-		LessonsDir:        resolveDataPath(opts.DataDir, pc.LessonsDir),
-		StickerLevelsFile: resolveDataPath(opts.DataDir, pc.StickerLevelsFile),
+		DirectFile:        a.personaFiles.direct,
+		GroupFile:         a.personaFiles.group,
+		LessonsDir:        a.personaFiles.lessons,
+		StickerLevelsFile: a.personaFiles.stickerLevels,
 		Enabled:           pc.Enabled,
 		Log:               log,
 	})
+	a.persona = personaLoader
 	stickerLib := sticker.New(resolveStickerDir(opts.DataDir, cfg.Stickers.Dir))
-	if cfg.Memory.Enabled {
-		var embedder memory.Embedder
-		if ec := cfg.Memory.Embedder; ec.Type == "openai-compatible" {
-			embedder = memory.NewOpenAIEmbedder(memory.EmbedderOptions{
-				BaseURL: ec.BaseURL,
-				APIKey:  ec.APIKey,
-				Model:   ec.Model,
-				Dims:    ec.Dims,
-				Logger:  log,
-			})
-		}
-		a.memoryMgr = memory.NewService(memory.Options{
-			Store:    db,
-			Sessions: db,
-			Embedder: embedder,
-			TopK:     cfg.Memory.Retrieval.TopK,
-			RRFK:     cfg.Memory.Retrieval.RRFK,
-			Enabled: func() bool {
-				return a.cfgMgr.Current().Config().Memory.Enabled
-			},
-			Logger: log,
+	// The memory service is always built so memory.enabled can be toggled from
+	// the admin console without a restart; disabled turns are no-ops.
+	var embedder memory.Embedder
+	if ec := cfg.Memory.Embedder; ec.Type == "openai-compatible" {
+		embedder = memory.NewOpenAIEmbedder(memory.EmbedderOptions{
+			BaseURL: ec.BaseURL,
+			APIKey:  ec.APIKey,
+			Model:   ec.Model,
+			Dims:    ec.Dims,
+			Logger:  log,
 		})
 	}
+	a.memoryMgr = memory.NewService(memory.Options{
+		Store:    db,
+		Sessions: db,
+		Embedder: embedder,
+		TopK:     cfg.Memory.Retrieval.TopK,
+		RRFK:     cfg.Memory.Retrieval.RRFK,
+		Enabled: func() bool {
+			return a.cfgMgr.Current().Config().Memory.Enabled
+		},
+		Logger: log,
+	})
 	a.prompts = interaction.NewManager(interaction.Options{
 		Sender:          a,
 		QuestionTimeout: cfg.Tools.AskQuestion.Timeout.D(),
@@ -271,6 +281,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Logger:          log,
 	})
 	tools := tool.NewRegistry()
+	a.tools = tools
 	tools.Register(tool.QQSend{})
 	tools.Register(tool.SendFile{
 		MediaRoot:    filepath.Join(opts.DataDir, "media"),
@@ -280,9 +291,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	tools.Register(tool.AskQuestion{Asker: a.prompts})
 	tools.Register(tool.Approval{Approver: a.prompts})
 	tools.Register(tool.StickerSend{Catalog: stickerLib})
-	if a.memoryMgr != nil {
-		tools.Register(tool.Recall{Recaller: a.memoryMgr})
-	}
+	tools.Register(tool.Recall{Recaller: a.memoryMgr})
 	if visionDescriber != nil {
 		tools.Register(tool.DescribeImage{
 			MediaRoot: filepath.Join(opts.DataDir, "media"),
@@ -320,9 +329,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		ProcessingTimeout: cfg.Agent.ProcessingTimeout.D(),
 		Logger:            log,
 	}
-	if a.memoryMgr != nil {
-		rtOpts.Memory = a.memoryMgr
-	}
+	rtOpts.Memory = a.memoryMgr
 	a.runtime = agent.NewRuntime(rtOpts)
 
 	a.commands = command.NewRouter(command.Options{
@@ -349,17 +356,23 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	a.server = server.New(server.Options{
-		Addr:       cfg.Server.Listen,
-		Token:      token,
-		Version:    opts.Version,
-		Ring:       ring,
-		Channels:   a.channelStatuses,
-		WarningsFn: a.currentWarnings,
-		Binder:     a,
-		Debug:      a,
-		Static:     web.Dist(),
-		Logger:     log,
-		StartedAt:  a.startedAt,
+		Addr:         cfg.Server.Listen,
+		Token:        token,
+		Version:      opts.Version,
+		Ring:         ring,
+		Channels:     a.channelStatuses,
+		WarningsFn:   a.currentWarnings,
+		Binder:       a,
+		Debug:        a,
+		ConfigAdmin:  a,
+		ChannelAdmin: a,
+		SessionAdmin: a,
+		PersonaAdmin: a,
+		MemoryAdmin:  a,
+		ToolAdmin:    a,
+		Static:       web.Dist(),
+		Logger:       log,
+		StartedAt:    a.startedAt,
 	})
 
 	success = true

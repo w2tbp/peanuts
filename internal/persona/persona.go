@@ -135,6 +135,13 @@ var (
 	_ StickerLoader = (*FileLoader)(nil)
 )
 
+// ClearCache drops cached file contents so the next Load re-reads from disk.
+func (l *FileLoader) ClearCache() {
+	l.mu.Lock()
+	l.cache = make(map[string]cachedFile)
+	l.mu.Unlock()
+}
+
 func (l *FileLoader) Load(ctx context.Context, scope channel.Scope) (Prompt, error) {
 	return l.LoadWithLevel(ctx, scope, StickerNormal)
 }

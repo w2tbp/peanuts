@@ -223,9 +223,20 @@ func TestMemoryDisabledByConfig(t *testing.T) {
 	env := newTestEnv(t, func(u string) string {
 		return baseConfigYAML(u) + "memory:\n  enabled: false\n"
 	})
-	if env.app.memoryMgr != nil {
-		t.Fatal("memory service should be nil when disabled")
+	if env.app.memoryMgr == nil {
+		t.Fatal("memory service should still be built so memory.enabled can be toggled at runtime")
 	}
+	recallArgs, _ := json.Marshal(map[string]any{"query": "草莓蛋糕"})
+	env.llm.mu.Lock()
+	env.llm.toolHook = func(call llmCall) (fakeToolCall, bool) {
+		for _, m := range call.Messages {
+			if m.Role == "tool" {
+				return fakeToolCall{}, false
+			}
+		}
+		return fakeToolCall{Name: "recall", Args: string(recallArgs)}, true
+	}
+	env.llm.mu.Unlock()
 	cancel, errc := env.start()
 	defer env.stop(cancel, errc)
 	ctx := t.Context()
@@ -235,11 +246,20 @@ func TestMemoryDisabledByConfig(t *testing.T) {
 		t.Fatalf("reply = %q", out.Text)
 	}
 	calls := env.llm.callsCopy()
-	if len(calls) != 1 {
-		t.Fatalf("llm calls = %d", len(calls))
+	if len(calls) != 2 {
+		t.Fatalf("llm calls = %d, want 2", len(calls))
 	}
-	if strings.Contains(string(calls[0].Tools), `"recall"`) {
-		t.Errorf("recall tool should not be registered when memory disabled: %s", calls[0].Tools)
+	if !strings.Contains(string(calls[0].Tools), `"recall"`) {
+		t.Errorf("recall tool should stay registered when memory disabled: %s", calls[0].Tools)
+	}
+	var lastTool string
+	for _, m := range calls[len(calls)-1].Messages {
+		if m.Role == "tool" {
+			lastTool = m.text()
+		}
+	}
+	if !strings.Contains(lastTool, "记忆功能未开启") {
+		t.Errorf("disabled recall tool result = %q, want 记忆功能未开启", lastTool)
 	}
 	sess, err := env.app.db.FindSession(ctx, "qq-main", channel.ScopeC2C, "u1")
 	if err != nil {

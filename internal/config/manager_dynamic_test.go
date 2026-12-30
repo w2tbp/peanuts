@@ -1,0 +1,142 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"sort"
+	"testing"
+)
+
+func TestCheckAndApplyDynamic(t *testing.T) {
+	m, err := Load([]byte(baseYAML), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	before := m.Current()
+	set := map[string]json.RawMessage{
+		"rules.sticker_level": json.RawMessage(`"active"`),
+		"memory.enabled":      json.RawMessage(`false`),
+	}
+	if err := m.CheckDynamic(set, nil); err != nil {
+		t.Fatalf("CheckDynamic: %v", err)
+	}
+	if m.Current() != before {
+		t.Fatal("CheckDynamic must not publish a new snapshot")
+	}
+
+	if err := m.ApplyDynamic(set, nil); err != nil {
+		t.Fatalf("ApplyDynamic: %v", err)
+	}
+	snap := m.Current()
+	cfg := snap.Config()
+	if cfg.Rules.StickerLevel != "active" || cfg.Memory.Enabled {
+		t.Fatalf("after apply: sticker=%q memory=%v", cfg.Rules.StickerLevel, cfg.Memory.Enabled)
+	}
+	if snap.Source("rules.sticker_level") != "db" || snap.Source("memory.enabled") != "db" {
+		t.Errorf("sources = %q / %q", snap.Source("rules.sticker_level"), snap.Source("memory.enabled"))
+	}
+	raw := snap.Map()
+	if raw["memory"].(map[string]any)["enabled"] != false {
+		t.Errorf("Map not updated: %v", raw["memory"])
+	}
+
+	// Unset restores the default.
+	if err := m.ApplyDynamic(nil, []string{"memory.enabled"}); err != nil {
+		t.Fatalf("ApplyDynamic unset: %v", err)
+	}
+	if !m.Current().Config().Memory.Enabled {
+		t.Error("memory.enabled should fall back to default true")
+	}
+	if m.Current().Source("memory.enabled") != "default" {
+		t.Errorf("source after unset = %q", m.Current().Source("memory.enabled"))
+	}
+}
+
+func TestCheckDynamicRejectsLockedAndInvalid(t *testing.T) {
+	m, err := Load([]byte(baseYAML), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	var le *LockedError
+	err = m.CheckDynamic(map[string]json.RawMessage{"channels.0.app_id": json.RawMessage(`"999"`)}, nil)
+	if !errors.As(err, &le) || le.By != "file" || le.Key != "channels.0.app_id" {
+		t.Fatalf("CheckDynamic locked = %v", err)
+	}
+	err = m.CheckDynamic(map[string]json.RawMessage{"server.listen": json.RawMessage(`"x"`)}, nil)
+	if err == nil {
+		t.Fatal("CheckDynamic must reject non-dynamic key")
+	}
+	err = m.CheckDynamic(map[string]json.RawMessage{"rules.sticker_level": json.RawMessage(`"bogus"`)}, nil)
+	if err == nil {
+		t.Fatal("CheckDynamic must validate values")
+	}
+
+	before := m.Current()
+	if err := m.ApplyDynamic(map[string]json.RawMessage{"rules.sticker_level": json.RawMessage(`"bogus"`)}, nil); err == nil {
+		t.Fatal("ApplyDynamic invalid value should fail")
+	}
+	if m.Current() != before {
+		t.Fatal("failed ApplyDynamic must not publish")
+	}
+	// Atomic: a locked key rejects the whole batch.
+	if err := m.ApplyDynamic(map[string]json.RawMessage{
+		"rules.sticker_level":   json.RawMessage(`"quiet"`),
+		"channels.0.app_secret": json.RawMessage(`"x"`),
+	}, nil); err == nil {
+		t.Fatal("expected locked error")
+	}
+	if m.Current().Config().Rules.StickerLevel != "normal" {
+		t.Errorf("sticker_level changed after rejected batch")
+	}
+}
+
+func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
+	m, err := Load([]byte(baseYAML), Options{Env: envMap(map[string]string{"TEST_API_KEY": "k"})})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	keys := DynamicKeys(1)
+	want := []string{
+		"channels.0.access.c2c_allow",
+		"channels.0.access.c2c_deny",
+		"channels.0.access.c2c_mode",
+		"channels.0.access.group_allow",
+		"channels.0.access.group_deny",
+		"channels.0.access.group_mode",
+		"channels.0.app_id",
+		"channels.0.app_secret",
+		"channels.0.enabled",
+		"channels.0.owners",
+		"channels.0.streaming",
+		"channels.0.text_chunk_limit",
+		"memory.enabled",
+		"media.enabled",
+	}
+	has := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		has[k] = true
+	}
+	for _, k := range want {
+		if !has[k] {
+			t.Errorf("DynamicKeys missing %q", k)
+		}
+	}
+	if !sort.StringsAreSorted(keys) {
+		t.Errorf("DynamicKeys should be sorted")
+	}
+	if len(keys) != len(DynamicKeys(0))+12 {
+		t.Errorf("per-channel dynamic key count = %d, want 12", len(keys)-len(DynamicKeys(0)))
+	}
+
+	snap := m.Current()
+	raw := snap.Map()
+	raw["rules"].(map[string]any)["sticker_level"] = "mutated"
+	if snap.Config().Rules.StickerLevel != "normal" {
+		t.Error("Map must return a deep copy")
+	}
+	srcs := snap.Sources()
+	srcs["llm.default_model"] = "mutated"
+	if snap.Source("llm.default_model") != "file" {
+		t.Error("Sources must return a copy")
+	}
+}

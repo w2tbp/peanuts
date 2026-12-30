@@ -291,3 +291,197 @@ func (db *DB) UpdateChunkVector(ctx context.Context, id int64, vector []float32,
 	}
 	return nil
 }
+
+// AdminSearchFilter narrows an admin memory search. Empty fields match all.
+type AdminSearchFilter struct {
+	ChannelID string
+	Scope     channel.Scope
+	PeerID    string
+}
+
+// AdminSearchChunks searches active chunks across peers using AND-ed LIKE
+// terms. It is an admin-only read path and is not used by runtime recall.
+func (db *DB) AdminSearchChunks(ctx context.Context, terms []string, filter AdminSearchFilter, limit int) ([]memory.Chunk, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	seen := make(map[string]bool, len(terms))
+	var clean []string
+	for _, t := range terms {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		clean = append(clean, t)
+	}
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	where := []string{`c.status = 'active'`}
+	args := make([]any, 0, len(clean)+4)
+	if filter.ChannelID != "" {
+		where = append(where, `c.channel_id = ?`)
+		args = append(args, filter.ChannelID)
+	}
+	if filter.Scope != "" {
+		where = append(where, `c.scope = ?`)
+		args = append(args, string(filter.Scope))
+	}
+	if filter.PeerID != "" {
+		where = append(where, `c.peer_id = ?`)
+		args = append(args, filter.PeerID)
+	}
+	for _, t := range clean {
+		where = append(where, `c.text LIKE ? ESCAPE '\'`)
+		args = append(args, likePattern(t))
+	}
+	args = append(args, limit)
+	rows, err := db.sql.QueryContext(ctx,
+		`SELECT `+chunkCols+` FROM mem_chunks c WHERE `+strings.Join(where, " AND ")+` ORDER BY c.id DESC LIMIT ?`,
+		args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: admin search chunks: %w", err)
+	}
+	defer rows.Close()
+	var out []memory.Chunk
+	for rows.Next() {
+		c, err := scanMemoryChunk(rows, false)
+		if err != nil {
+			return nil, fmt.Errorf("storage: scan admin chunk: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: admin search chunks rows: %w", err)
+	}
+	return out, nil
+}
+
+// PeerMemoryStats aggregates chunk counts for one peer.
+type PeerMemoryStats struct {
+	ChannelID string
+	Scope     channel.Scope
+	PeerID    string
+	Chunks    int64
+	Active    int64
+	Embedded  int64
+	LastAt    time.Time
+}
+
+// MemoryStats is the aggregate overview returned by the admin memory page.
+type MemoryStats struct {
+	Total           int64
+	Active          int64
+	Archived        int64
+	Unattributed    int64
+	Embedded        int64
+	PendingVectors  int64
+	LatestCreatedAt time.Time
+	Peers           []PeerMemoryStats
+}
+
+// MemoryStats aggregates mem_chunks counts. When model/dims describe a
+// configured embedder, pending vectors also count chunks whose model or
+// dimension does not match it.
+func (db *DB) MemoryStats(ctx context.Context, model string, dims int) (MemoryStats, error) {
+	var out MemoryStats
+	var latest int64
+	err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*),
+		        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN status = 'unattributed' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN status = 'active' AND vector IS NOT NULL AND dims IS NOT NULL THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN status = 'active' AND text <> '' AND ? > 0 AND (vector IS NULL OR dims IS NULL OR dims <> ? OR COALESCE(embed_model, '') <> ?) THEN 1 ELSE 0 END), 0),
+		        COALESCE(MAX(created_at), 0)
+		 FROM mem_chunks`, dims, dims, model).
+		Scan(&out.Total, &out.Active, &out.Archived, &out.Unattributed, &out.Embedded, &out.PendingVectors, &latest)
+	if err != nil {
+		return MemoryStats{}, fmt.Errorf("storage: memory stats: %w", err)
+	}
+	if latest > 0 {
+		out.LatestCreatedAt = unixTime(latest)
+	}
+	rows, err := db.sql.QueryContext(ctx,
+		`SELECT channel_id, scope, peer_id, COUNT(*),
+		        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END),
+		        SUM(CASE WHEN status = 'active' AND vector IS NOT NULL AND dims IS NOT NULL THEN 1 ELSE 0 END),
+		        MAX(created_at)
+		 FROM mem_chunks
+		 WHERE channel_id <> '' AND scope <> '' AND peer_id <> ''
+		 GROUP BY channel_id, scope, peer_id
+		 ORDER BY COUNT(*) DESC, peer_id ASC
+		 LIMIT 100`)
+	if err != nil {
+		return MemoryStats{}, fmt.Errorf("storage: memory peer stats: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			p      PeerMemoryStats
+			scope  string
+			lastAt int64
+		)
+		if err := rows.Scan(&p.ChannelID, &scope, &p.PeerID, &p.Chunks, &p.Active, &p.Embedded, &lastAt); err != nil {
+			return MemoryStats{}, fmt.Errorf("storage: scan memory peer stats: %w", err)
+		}
+		p.Scope = channel.Scope(scope)
+		if lastAt > 0 {
+			p.LastAt = unixTime(lastAt)
+		}
+		out.Peers = append(out.Peers, p)
+	}
+	if err := rows.Err(); err != nil {
+		return MemoryStats{}, fmt.Errorf("storage: memory peer stats rows: %w", err)
+	}
+	return out, nil
+}
+
+func peerChunkWhere(channelID string, scope channel.Scope, peerID string) (string, []any) {
+	where := []string{`peer_id = ?`}
+	args := []any{peerID}
+	if channelID != "" {
+		where = append(where, `channel_id = ?`)
+		args = append(args, channelID)
+	}
+	if scope != "" {
+		where = append(where, `scope = ?`)
+		args = append(args, string(scope))
+	}
+	return strings.Join(where, " AND "), args
+}
+
+// ArchiveChunksByPeer marks a peer's chunks archived (hidden from recall but
+// retained in storage).
+func (db *DB) ArchiveChunksByPeer(ctx context.Context, channelID string, scope channel.Scope, peerID string) (int64, error) {
+	if strings.TrimSpace(peerID) == "" {
+		return 0, fmt.Errorf("storage: archive chunks: empty peer id")
+	}
+	where, args := peerChunkWhere(channelID, scope, peerID)
+	args = append([]any{time.Now().Unix()}, args...)
+	res, err := db.sql.ExecContext(ctx,
+		`UPDATE mem_chunks SET status = 'archived', updated_at = ? WHERE `+where, args...)
+	if err != nil {
+		return 0, fmt.Errorf("storage: archive chunks by peer: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// DeleteChunksByPeer permanently deletes all chunks belonging to a peer.
+func (db *DB) DeleteChunksByPeer(ctx context.Context, channelID string, scope channel.Scope, peerID string) (int64, error) {
+	if strings.TrimSpace(peerID) == "" {
+		return 0, fmt.Errorf("storage: delete chunks: empty peer id")
+	}
+	where, args := peerChunkWhere(channelID, scope, peerID)
+	res, err := db.sql.ExecContext(ctx, `DELETE FROM mem_chunks WHERE `+where, args...)
+	if err != nil {
+		return 0, fmt.Errorf("storage: delete chunks by peer: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}

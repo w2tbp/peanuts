@@ -80,6 +80,18 @@ func (r *MemoryRegistry) Register(t Tool) {
 	r.mu.Unlock()
 }
 
+// All returns every registered tool sorted by name.
+func (r *MemoryRegistry) All() []Tool {
+	r.mu.RLock()
+	out := make([]Tool, 0, len(r.tools))
+	for _, t := range r.tools {
+		out = append(out, t)
+	}
+	r.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
+	return out
+}
+
 // ForTier returns the tools visible to tier in scope, sorted by name.
 func (r *MemoryRegistry) ForTier(tier auth.Tier, scope channel.Scope) []Tool {
 	r.mu.RLock()

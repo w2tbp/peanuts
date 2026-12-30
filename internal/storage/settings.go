@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -67,6 +68,44 @@ func (db *DB) SetMeta(ctx context.Context, key, value string) error {
 		key, value)
 	if err != nil {
 		return fmt.Errorf("storage: set meta %q: %w", key, err)
+	}
+	return nil
+}
+
+// UpdateSettings atomically persists a batch of setting upserts and deletes.
+func (db *DB) UpdateSettings(ctx context.Context, set map[string]json.RawMessage, unset []string) error {
+	if len(set) == 0 && len(unset) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(set))
+	for k, v := range set {
+		if !json.Valid(v) {
+			return fmt.Errorf("storage: setting %q: invalid json", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: update settings: %w", err)
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	for _, k := range keys {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+			k, string(set[k]), now); err != nil {
+			return fmt.Errorf("storage: update setting %q: %w", k, err)
+		}
+	}
+	for _, k := range unset {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, k); err != nil {
+			return fmt.Errorf("storage: delete setting %q: %w", k, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: update settings commit: %w", err)
 	}
 	return nil
 }

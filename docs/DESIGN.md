@@ -487,7 +487,7 @@ type Manager interface {
 - **只读约束**：`PATCH /settings` 只接受「动态键白名单 ∩ 未被文件/env 锁定」的键，其余返回 400 并注明来源（`locked_by: file|env`）。
 - 校验失败启动即退出，错误信息定位到字段路径（`channels[0].access.c2c_mode: ...`）。
 - 默认值集中在 `config/defaults.go`，与示例配置 `configs/config.example.yaml` 保持同步。
-- 可热加载范围（P1 起）：全部动态配置键（模型、唤醒词、静默窗口、梗图档位、黑白名单、群节奏等）；基础设施项（监听地址、通道凭据）需重启，管理台显示「需重启生效」。
+- 可热加载范围（P1 起）：全部动态配置键（模型、唤醒词、静默窗口、梗图档位、黑白名单、群节奏、`memory.enabled`/`media.enabled`、`channels.N.enabled` 等）；通道凭据默认存 SQLite 并热启停，仅当 `config.yaml`/env 显式填写时锁定只读；基础设施项（监听地址、日志格式等）需重启。
 
 配置结构草案见 §8。
 
@@ -808,13 +808,13 @@ CREATE TABLE jobs (
   - `GET /status` 运行状态、通道健康、版本、内存【P0】
   - `GET /logs?level=&limit=`（内存环形缓冲最近 N 条）【P0】、`POST /events/ticket`【P0】、`GET /events?ticket=`（SSE：状态、日志、消息摘要、用量）【P0】
   - `POST /debug/chat`（不经过 QQ 直接跑一轮会话，自测用）【P0】
-  - `GET /config`（生效配置 + 每个字段的来源标记 `default|file|env|db`，密钥脱敏 `****`）、`PATCH /settings`（只写 SQLite 动态键，白名单校验；文件/env 来源字段返回 400）
-  - `GET /channels` / `POST /channels` / `PATCH /channels/:id` / `DELETE`，`POST /channels/:id/restart`
-  - `GET /sessions`、`GET /sessions/:id/messages`、`POST /sessions/:id/reset`、`POST /sessions/:id/stop`
-  - `GET/PUT /persona`（文件列表 + 读写 + 预览组装后的提示词）
-  - `GET /rules`（规则视图，读自生效配置）/ `PATCH /settings`（唤醒词、静默窗口、黑白名单、梗图档位、节奏档均走动态配置键）
-  - `GET /memory/search?q=&peer=`、`GET /memory/stats`、`DELETE /memory/peer/:id?mode=`
-  - `GET /tools`、`PUT /tools/:name`（MinTier、开关）
+  - `GET /config`（生效配置 + 来源标记 `Sources`/`Locked`/`Dynamic` + 启动警告，密钥脱敏 `****`）、`PATCH /settings`（body `{set:{key:rawJSON},unset:[key]}`；白名单校验后单事务写 SQLite settings 并原子热发布；`"****"` 忽略、JSON null 等同 unset；文件/env 锁定键返回 400 + `locked_by`/`key`；修改 `channels.N.*` 时自动热启停/重启对应通道）
+  - `GET /channels`（运行态 + 通道相对 `sources`/`locked`）、`PATCH /channels/:id`（`enabled/app_id/app_secret/streaming/text_chunk_limit/owners/access.*`，严格 JSON，`app_secret="****"` 忽略）、`POST /channels/:id/restart`（`POST/DELETE /channels` 暂缓）
+  - `GET /sessions`（含 pending/running/busy）、`GET /sessions/:id/messages?limit=`、`POST /sessions/:id/reset`、`POST /sessions/:id/stop`
+  - `GET /persona`（文件清单 + C2C/群组装预览）、`GET /persona/file?path=`、`PUT /persona`（`{path,content}`，≤512KB，仅接受 `direct.md`/`group.md`/`sticker-levels.md`/`lessons/<name>.md`）、`DELETE /persona/file?path=`（仅 lessons）
+  - `GET /rules`（规则视图 + 各通道 owners/access 与来源标记，规则修改统一走 `PATCH /settings`）
+  - `GET /memory/search?q=&peer=&channel=&scope=&limit=`（active 分块 AND 关键词检索）、`GET /memory/stats`、`DELETE /memory/peer/:id?mode=archive|delete&channel=&scope=`
+  - `GET /tools`（已注册工具、MinTier、Scopes；`PUT /tools/:name` 随 P2 扩展管理补齐）
   - `GET /stickers`、`POST /stickers/upload`
   - `GET/POST/PATCH/DELETE /jobs`
 - 前端：`web/` 用 Vite 构建到 `web/dist`，通过 `//go:embed` 嵌进 `internal/server/static.go`；开发模式 `vite dev` 代理 `/api` 到 Go 服务。
@@ -1009,7 +1009,7 @@ schedule:
 
 验收：列一张「akane 特性 → peanuts 对应配置/工具/命令」对照表逐项勾选；核心中间件（wake/quietwindow/fragmentmerge/access）在 fake Channel 上跑端到端用例。
 
-> 已提前实现：QQ 扫码绑定（`internal/channel/qqofficial/qrconnect.go`、`internal/app/bind.go`、`/api/v1/bind/qq*`、管理台「接入绑定」页，详见 §5.2）。
+> 已提前实现：QQ 扫码绑定（`internal/channel/qqofficial/qrconnect.go`、`internal/app/bind.go`、`/api/v1/bind/qq*`、管理台「接入绑定」页，详见 §5.2）；P1 管理端 REST 后端（配置/设置/规则/通道/会话/人格/记忆/工具，`internal/server/admin.go` + `internal/app/admin.go`）。
 
 ### P2 — 对齐 dsh-roost 关键能力
 

@@ -85,12 +85,19 @@ type Options struct {
 	WarningsFn func() []string
 	Binder     Binder
 	Debug      DebugChatter
-	Static     fs.FS // web/dist; nil disables the console
-	Logger     *slog.Logger
-	StartedAt  time.Time
-	Now        func() time.Time
-	TicketTTL  time.Duration
-	Heartbeat  time.Duration
+	// Admin interfaces for the P1 console pages; nil disables the group.
+	ConfigAdmin  ConfigAdmin
+	ChannelAdmin ChannelAdmin
+	SessionAdmin SessionAdmin
+	PersonaAdmin PersonaAdmin
+	MemoryAdmin  MemoryAdmin
+	ToolAdmin    ToolAdmin
+	Static       fs.FS // web/dist; nil disables the console
+	Logger       *slog.Logger
+	StartedAt    time.Time
+	Now          func() time.Time
+	TicketTTL    time.Duration
+	Heartbeat    time.Duration
 }
 
 type Server struct {
@@ -143,6 +150,24 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/bind/qq/start", s.withAuth(s.handleBindStart))
 	mux.HandleFunc("POST /api/v1/bind/qq/refresh", s.withAuth(s.handleBindRefresh))
 	mux.HandleFunc("POST /api/v1/bind/qq/unbind", s.withAuth(s.handleBindUnbind))
+	mux.HandleFunc("GET /api/v1/config", s.withAuth(s.handleConfig))
+	mux.HandleFunc("PATCH /api/v1/settings", s.withAuth(s.handleSettingsPatch))
+	mux.HandleFunc("GET /api/v1/rules", s.withAuth(s.handleRules))
+	mux.HandleFunc("GET /api/v1/channels", s.withAuth(s.handleChannelsList))
+	mux.HandleFunc("PATCH /api/v1/channels/{id}", s.withAuth(s.handleChannelPatch))
+	mux.HandleFunc("POST /api/v1/channels/{id}/restart", s.withAuth(s.handleChannelRestart))
+	mux.HandleFunc("GET /api/v1/sessions", s.withAuth(s.handleSessionsList))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/messages", s.withAuth(s.handleSessionMessages))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/reset", s.withAuth(s.handleSessionReset))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/stop", s.withAuth(s.handleSessionStop))
+	mux.HandleFunc("GET /api/v1/persona", s.withAuth(s.handlePersonaView))
+	mux.HandleFunc("GET /api/v1/persona/file", s.withAuth(s.handlePersonaRead))
+	mux.HandleFunc("PUT /api/v1/persona", s.withAuth(s.handlePersonaWrite))
+	mux.HandleFunc("DELETE /api/v1/persona/file", s.withAuth(s.handlePersonaDelete))
+	mux.HandleFunc("GET /api/v1/memory/search", s.withAuth(s.handleMemorySearch))
+	mux.HandleFunc("GET /api/v1/memory/stats", s.withAuth(s.handleMemoryStats))
+	mux.HandleFunc("DELETE /api/v1/memory/peer/{id}", s.withAuth(s.handleMemoryPeerDelete))
+	mux.HandleFunc("GET /api/v1/tools", s.withAuth(s.handleToolsList))
 	mux.Handle("/", s.staticHandler())
 	return mux
 }
@@ -180,6 +205,7 @@ func (s *Server) Run(ctx context.Context) error {
 type errorBody struct {
 	Error    string `json:"error"`
 	LockedBy string `json:"locked_by,omitempty"`
+	Key      string `json:"key,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

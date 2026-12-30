@@ -51,14 +51,37 @@ var dynamicExact = map[string]bool{
 	"rules.quiet_window.max_wait_ms":    true,
 	"rules.quiet_window.max_fragments":  true,
 	"rules.sticker_level":               true,
+	"memory.enabled":                    true,
+	"media.enabled":                     true,
 }
 
 var dynamicChannelRe = regexp.MustCompile(
-	`^channels\.\d+\.(app_id|app_secret|streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny))$`,
+	`^channels\.\d+\.(enabled|app_id|app_secret|streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny))$`,
 )
 
 func isDynamicKey(key string) bool {
 	return dynamicExact[key] || dynamicChannelRe.MatchString(key)
+}
+
+// DynamicKeys returns every dynamic setting key for a config with
+// channelCount channels, sorted alphabetically.
+func DynamicKeys(channelCount int) []string {
+	out := make([]string, 0, len(dynamicExact)+channelCount*13)
+	for k := range dynamicExact {
+		out = append(out, k)
+	}
+	for i := 0; i < channelCount; i++ {
+		prefix := fmt.Sprintf("channels.%d.", i)
+		for _, field := range []string{
+			"enabled", "app_id", "app_secret", "streaming", "text_chunk_limit", "owners",
+			"access.c2c_mode", "access.c2c_allow", "access.c2c_deny",
+			"access.group_mode", "access.group_allow", "access.group_deny",
+		} {
+			out = append(out, prefix+field)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 type Options struct {
@@ -68,12 +91,22 @@ type Options struct {
 
 type Snapshot struct {
 	cfg      Config
+	raw      map[string]any    // effective config as a snake_case map
 	sources  map[string]string // dotted path -> default | db | file | env
 	warnings []string          // validation warnings for this snapshot
 }
 
 // Config returns the effective config. Callers must treat it as read-only.
 func (s *Snapshot) Config() *Config { return &s.cfg }
+
+// Map returns a copy of the effective config as a snake_case map (the same
+// shape as the YAML config), suitable for admin JSON responses.
+func (s *Snapshot) Map() map[string]any {
+	if s == nil {
+		return map[string]any{}
+	}
+	return cloneMap(s.raw)
+}
 
 // Warnings returns the validation warnings of this snapshot.
 func (s *Snapshot) Warnings() []string {
@@ -92,6 +125,18 @@ func (s *Snapshot) Source(key string) string {
 		return src
 	}
 	return "default"
+}
+
+// Sources returns a copy of all non-default key sources (file, env, db).
+func (s *Snapshot) Sources() map[string]string {
+	if s == nil {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(s.sources))
+	for k, v := range s.sources {
+		out[k] = v
+	}
+	return out
 }
 
 type Manager struct {
@@ -242,19 +287,42 @@ func (m *Manager) SetDynamicMany(updates map[string]json.RawMessage) error {
 	if len(updates) == 0 {
 		return nil
 	}
-	for k := range updates {
-		if err := m.CanSet(k); err != nil {
-			return err
-		}
+	return m.ApplyDynamic(updates, nil)
+}
+
+// UnsetDynamic removes SQLite overrides so the keys fall back to their
+// file/default baseline. Removing a key locked by file/env yields
+// *LockedError.
+func (m *Manager) UnsetDynamic(keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	return m.ApplyDynamic(nil, keys)
+}
+
+// CheckDynamic validates that applying updates/unset would be accepted and
+// produce a valid snapshot, without changing in-memory state.
+func (m *Manager) CheckDynamic(updates map[string]json.RawMessage, unset []string) error {
+	if len(updates) == 0 && len(unset) == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, err := m.nextDB(m.db, updates, unset, true)
+	return err
+}
+
+// ApplyDynamic atomically applies updates and unsets in one new snapshot:
+// either every key is accepted and published, or nothing changes.
+func (m *Manager) ApplyDynamic(updates map[string]json.RawMessage, unset []string) error {
+	if len(updates) == 0 && len(unset) == 0 {
+		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := make(map[string]json.RawMessage, len(m.db)+len(updates))
-	for k, v := range m.db {
-		next[k] = v
-	}
-	for k, v := range updates {
-		next[k] = append(json.RawMessage(nil), v...)
+	next, err := m.nextDB(m.db, updates, unset, false)
+	if err != nil {
+		return err
 	}
 	snap, err := m.resolve(next)
 	if err != nil {
@@ -265,41 +333,37 @@ func (m *Manager) SetDynamicMany(updates map[string]json.RawMessage) error {
 	return nil
 }
 
-// UnsetDynamic removes SQLite overrides so the keys fall back to their
-// file/default baseline. Removing a key locked by file/env yields
-// *LockedError.
-func (m *Manager) UnsetDynamic(keys ...string) error {
-	if len(keys) == 0 {
-		return nil
-	}
-	for _, k := range keys {
+// nextDB builds the override map after applying updates/unset and checks key
+// permissions. When skipResolve is true the caller only needs validation and
+// the returned map is not resolved here (CheckDynamic resolves a copy cheaply
+// via the same path).
+func (m *Manager) nextDB(cur map[string]json.RawMessage, updates map[string]json.RawMessage, unset []string, validateResolve bool) (map[string]json.RawMessage, error) {
+	for k := range updates {
 		if err := m.CanSet(k); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	next := make(map[string]json.RawMessage, len(m.db))
-	for k, v := range m.db {
+	for _, k := range unset {
+		if err := m.CanSet(k); err != nil {
+			return nil, err
+		}
+	}
+	next := make(map[string]json.RawMessage, len(cur)+len(updates)+len(unset))
+	for k, v := range cur {
 		next[k] = v
 	}
-	changed := false
-	for _, k := range keys {
-		if _, ok := next[k]; ok {
-			delete(next, k)
-			changed = true
+	for k, v := range updates {
+		next[k] = append(json.RawMessage(nil), v...)
+	}
+	for _, k := range unset {
+		delete(next, k)
+	}
+	if validateResolve {
+		if _, err := m.resolve(next); err != nil {
+			return nil, err
 		}
 	}
-	if !changed {
-		return nil
-	}
-	snap, err := m.resolve(next)
-	if err != nil {
-		return err
-	}
-	m.db = next
-	m.snap.Store(snap)
-	return nil
+	return next, nil
 }
 
 func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, error) {
@@ -342,7 +406,7 @@ func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, error) {
 	for k := range applied {
 		sources[k] = "db"
 	}
-	return &Snapshot{cfg: cfg, sources: sources, warnings: warnings}, nil
+	return &Snapshot{cfg: cfg, raw: cloneMap(merged), sources: sources, warnings: warnings}, nil
 }
 
 // normalizeChannels fills per-channel defaults that cannot come from the

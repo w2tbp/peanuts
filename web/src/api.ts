@@ -1,0 +1,63 @@
+export const TOKEN_KEY = 'peanuts.admin_token'
+export const UNAUTHORIZED_EVENT = 'peanuts:unauthorized'
+
+export class ApiError extends Error {
+  status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+export function getToken(): string {
+  return localStorage.getItem(TOKEN_KEY) ?? ''
+}
+
+export function setToken(token: string) {
+  localStorage.setItem(TOKEN_KEY, token)
+}
+
+export function clearToken() {
+  localStorage.removeItem(TOKEN_KEY)
+}
+
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers)
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  if (init.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  let res: Response
+  try {
+    res = await fetch(path, { ...init, headers })
+  } catch {
+    throw new ApiError(0, '无法连接到服务端')
+  }
+  if (res.status === 401) {
+    clearToken()
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+    throw new ApiError(401, '登录已失效，请重新输入 admin token')
+  }
+  const text = await res.text()
+  let data: unknown = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      data = text
+    }
+  }
+  if (!res.ok) {
+    let message = `请求失败（HTTP ${res.status}）`
+    if (data && typeof data === 'object' && 'error' in data) {
+      message = String((data as { error: unknown }).error)
+    } else if (typeof data === 'string' && data.trim()) {
+      message = data.trim()
+    }
+    throw new ApiError(res.status, message)
+  }
+  return data as T
+}

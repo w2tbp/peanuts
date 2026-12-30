@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -612,10 +613,10 @@ func TestRuntimeHistoryEpochAndSummary(t *testing.T) {
 		text string
 	}{
 		{"system", ""},
+		{"user", "[早前对话摘要]\n摘要内容"},
 		{"user", "小明：上一句"},
 		{"user", "[群聊背景] 阿强：大家聊啥"},
 		{"assistant", "上句回答"},
-		{"user", "[早前对话摘要]\n摘要内容"},
 		{"user", "现在问"},
 	}
 	for i, want := range wantContents {
@@ -640,9 +641,13 @@ func TestRuntimeHistoryEpochAndSummary(t *testing.T) {
 	if _, err := rt2.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u9", Tier: auth.TierMember, Text: "再问"}, nil); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	// system + last 2 history entries + current user
-	if got := len(p2.requests()[0].Messages); got != 4 {
-		t.Fatalf("limited messages len = %d", got)
+	// system + active summary + last 2 regular messages + current user
+	limited := p2.requests()[0].Messages
+	if got := len(limited); got != 5 {
+		t.Fatalf("limited messages len = %d: %+v", got, limited)
+	}
+	if limited[1].Content != "[早前对话摘要]\n摘要内容" || limited[2].Content != "小红：现在问" || limited[3].Content != "好" {
+		t.Fatalf("limited messages order = %+v", limited)
 	}
 }
 
@@ -750,5 +755,233 @@ func TestRuntimePassesStickerLevelToPersona(t *testing.T) {
 	reqs = p.requests()
 	if len(reqs) != 2 || !strings.Contains(reqs[1].Messages[0].Content, "人格档位=active") {
 		t.Fatalf("second turn system prompt not updated: %+v", reqs)
+	}
+}
+
+func TestRuntimeCompact(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	appendMsg := func(content string) {
+		t.Helper()
+		role := "user"
+		if strings.HasPrefix(content, "m") {
+			if n := int(content[1] - '0'); n%2 == 0 {
+				role = "assistant"
+			}
+		}
+		if _, err := db.AppendMessage(ctx, session.Message{
+			ChannelID: "qq-main", SessionID: sess.ID, Epoch: sess.Epoch, Role: role, Content: content,
+		}); err != nil {
+			t.Fatalf("append %s: %v", content, err)
+		}
+	}
+	for i := 1; i <= 6; i++ {
+		appendMsg(fmt.Sprintf("m%d", i))
+	}
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "压缩"}, agent.Chunk{DeltaText: "摘要"}, agent.Chunk{Done: true, Usage: &agent.Usage{InputTokens: 30, OutputTokens: 8}}),
+		reply(agent.Chunk{DeltaText: "新摘要"}, agent.Chunk{Done: true}),
+		reply(agent.Chunk{DeltaText: "ok"}, agent.Chunk{Done: true}),
+	}}
+	u := &fakeUsage{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Usage: u,
+		HistoryLimit: 10, Context: agent.ContextOptions{WindowTokens: 64000, CompressAtRatio: 0.75, KeepRecent: 2},
+		Logger: discard(),
+	})
+
+	n, err := rt.Compact(ctx, sess)
+	if err != nil || n != 4 {
+		t.Fatalf("Compact = %d, %v", n, err)
+	}
+	reqs := p.requests()
+	if len(reqs) != 1 || !reqs[0].Stream || reqs[0].Model != "m" || len(reqs[0].Messages) != 2 {
+		t.Fatalf("compact request = %+v", reqs)
+	}
+	if !strings.Contains(reqs[0].Messages[0].Content, "摘要器") {
+		t.Fatalf("compact system prompt = %q", reqs[0].Messages[0].Content)
+	}
+	transcript := reqs[0].Messages[1].Content
+	for _, want := range []string{"m1", "m2", "m3", "m4"} {
+		if !strings.Contains(transcript, want) {
+			t.Errorf("transcript missing %q: %q", want, transcript)
+		}
+	}
+	for _, notWant := range []string{"m5", "m6"} {
+		if strings.Contains(transcript, notWant) {
+			t.Errorf("transcript unexpectedly includes kept %q", notWant)
+		}
+	}
+	if recs := u.all(); len(recs) != 1 || recs[0].InputTokens != 30 || recs[0].OutputTokens != 8 {
+		t.Fatalf("compact usage records = %+v", recs)
+	}
+	active, err := db.EpochMessages(ctx, sess.ID, sess.Epoch)
+	if err != nil {
+		t.Fatalf("EpochMessages: %v", err)
+	}
+	if len(active) != 3 || active[0].Content != "m5" || active[1].Content != "m6" || active[2].Role != "summary" || active[2].Content != "压缩摘要" {
+		t.Fatalf("active after first compact = %+v", active)
+	}
+
+	// Nothing older than KeepRecent: no provider call.
+	if n2, err := rt.Compact(ctx, sess); err != nil || n2 != 0 {
+		t.Fatalf("noop Compact = %d, %v", n2, err)
+	}
+	if len(p.requests()) != 1 {
+		t.Fatalf("noop compact called provider: %d", len(p.requests()))
+	}
+
+	// Second compaction folds the existing summary plus newly old messages.
+	appendMsg("m7")
+	appendMsg("m8")
+	if n3, err := rt.Compact(ctx, sess); err != nil || n3 != 2 {
+		t.Fatalf("second Compact = %d, %v", n3, err)
+	}
+	reqs = p.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("requests after second compact = %d", len(reqs))
+	}
+	transcript = reqs[1].Messages[1].Content
+	if !strings.Contains(transcript, "[已有摘要]\n压缩摘要") || !strings.Contains(transcript, "m5") || !strings.Contains(transcript, "m6") {
+		t.Fatalf("second transcript = %q", transcript)
+	}
+	if strings.Contains(transcript, "m7") || strings.Contains(transcript, "m8") {
+		t.Fatalf("second transcript leaked kept messages: %q", transcript)
+	}
+	active, _ = db.EpochMessages(ctx, sess.ID, sess.Epoch)
+	if len(active) != 3 || active[0].Content != "m7" || active[1].Content != "m8" || active[2].Content != "新摘要" {
+		t.Fatalf("active after second compact = %+v", active)
+	}
+	if recs := u.all(); len(recs) != 2 {
+		t.Fatalf("usage records = %d, want 2", len(recs))
+	}
+
+	// Next Run renders the active summary before recent messages.
+	if _, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "继续"}, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	reqs = p.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests after run = %d", len(reqs))
+	}
+	runMsgs := reqs[2].Messages
+	want := []struct{ role, content string }{
+		{"system", ""},
+		{"user", "[早前对话摘要]\n新摘要"},
+		{"user", "m7"},
+		{"assistant", "m8"},
+		{"user", "继续"},
+	}
+	if len(runMsgs) != len(want) {
+		t.Fatalf("run messages len = %d: %+v", len(runMsgs), runMsgs)
+	}
+	for i, w := range want {
+		if runMsgs[i].Role != w.role || (w.content != "" && runMsgs[i].Content != w.content) {
+			t.Errorf("run msg[%d] = %+v, want %+v", i, runMsgs[i], w)
+		}
+	}
+}
+
+func TestRuntimeAutoCompact(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	long := strings.Repeat("历史内容", 80)
+	for i := 0; i < 4; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		if _, err := db.AppendMessage(ctx, session.Message{
+			ChannelID: "qq-main", SessionID: sess.ID, Epoch: sess.Epoch, Role: role,
+			Content: fmt.Sprintf("%s-%d", long, i),
+		}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(agent.Chunk{DeltaText: "自动摘要"}, agent.Chunk{Done: true}),
+		reply(agent.Chunk{DeltaText: "最终回复"}, agent.Chunk{Done: true}),
+	}}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, HistoryLimit: 10, Logger: discard(),
+		Context: agent.ContextOptions{WindowTokens: 200, CompressAtRatio: 0.5, KeepRecent: 1},
+	})
+	res, err := rt.Run(ctx, agent.RunRequest{Session: sess, SenderID: "u1", Tier: auth.TierMember, Text: "现在"}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Text != "最终回复" {
+		t.Fatalf("result text = %q", res.Text)
+	}
+	reqs := p.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d, want summary + chat", len(reqs))
+	}
+	if !strings.Contains(reqs[0].Messages[0].Content, "摘要器") {
+		t.Fatalf("first request must be summary: %+v", reqs[0].Messages[0])
+	}
+	compactedInput := reqs[0].Messages[1].Content
+	for _, want := range []string{"-0", "-1", "-2"} {
+		if !strings.Contains(compactedInput, want) {
+			t.Errorf("compacted input missing %q", want)
+		}
+	}
+	if strings.Contains(compactedInput, "-3") {
+		t.Errorf("compacted input included kept message -3")
+	}
+	runMsgs := reqs[1].Messages
+	if len(runMsgs) != 4 {
+		t.Fatalf("chat messages len = %d: %+v", len(runMsgs), runMsgs)
+	}
+	if !strings.Contains(runMsgs[1].Content, "[早前对话摘要]\n自动摘要") || !strings.Contains(runMsgs[2].Content, "-3") || runMsgs[3].Content != "现在" {
+		t.Fatalf("chat messages after auto compact = %+v", runMsgs)
+	}
+	active, _ := db.EpochMessages(ctx, sess.ID, sess.Epoch)
+	summaries := 0
+	for _, m := range active {
+		if m.Role == "summary" {
+			summaries++
+		}
+	}
+	if summaries != 1 {
+		t.Fatalf("active summaries = %d: %+v", summaries, active)
+	}
+}
+
+func TestRuntimeContextUsage(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	appendMsg := func(role, content string) {
+		t.Helper()
+		if _, err := db.AppendMessage(ctx, session.Message{
+			ChannelID: "qq-main", SessionID: sess.ID, Epoch: sess.Epoch, Role: role, Content: content,
+		}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	appendMsg("user", "aaaa")
+	appendMsg("user", "bbbb")
+	appendMsg("user", "cccc")
+	appendMsg("summary", "xy")
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: &fakeProvider{name: "fake"}, DefaultModel: "m", Sessions: db, HistoryLimit: 2, Logger: discard(),
+		Context: agent.ContextOptions{WindowTokens: 1000, CompressAtRatio: 0.75, KeepRecent: 20},
+	})
+	used, limit := rt.ContextUsage(ctx, sess)
+	if limit != 1000 {
+		t.Fatalf("limit = %d, want 1000", limit)
+	}
+	if used != 22 {
+		t.Fatalf("used = %d, want 22 (summary 12 + two 5-token messages)", used)
+	}
+	reset, err := db.ResetEpoch(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ResetEpoch: %v", err)
+	}
+	if used, _ := rt.ContextUsage(ctx, reset); used != 0 {
+		t.Fatalf("empty epoch used = %d, want 0", used)
 	}
 }

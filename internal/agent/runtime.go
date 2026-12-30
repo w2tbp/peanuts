@@ -88,11 +88,19 @@ type RuntimeOptions struct {
 	// empty session preset follows DefaultPreset when one is set.
 	Presets           map[string]Preset
 	DefaultPreset     string
+	Context           ContextOptions
 	HistoryLimit      int
 	MaxToolIterations int
 	ProcessingTimeout time.Duration
 	Logger            *slog.Logger
 	Now               func() time.Time
+}
+
+// ContextOptions controls context-window budgeting and automatic compaction.
+type ContextOptions struct {
+	WindowTokens    int
+	CompressAtRatio float64
+	KeepRecent      int
 }
 
 type runHandle struct {
@@ -123,6 +131,9 @@ type Runtime struct {
 	historyLimit  int
 	maxToolIter   int
 	timeout       time.Duration
+	contextWindow int
+	compressRatio float64
+	keepRecent    int
 	log           *slog.Logger
 	now           func() time.Time
 
@@ -143,6 +154,16 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 	if opts.MaxToolIterations <= 0 {
 		opts.MaxToolIterations = 8
 	}
+	ctxOpts := opts.Context
+	if ctxOpts.WindowTokens <= 0 {
+		ctxOpts.WindowTokens = 64000
+	}
+	if ctxOpts.CompressAtRatio <= 0 || ctxOpts.CompressAtRatio > 1 {
+		ctxOpts.CompressAtRatio = 0.75
+	}
+	if ctxOpts.KeepRecent <= 0 {
+		ctxOpts.KeepRecent = 20
+	}
 	models := append([]string(nil), opts.Models...)
 	if len(models) == 0 && opts.DefaultModel != "" {
 		models = []string{opts.DefaultModel}
@@ -162,6 +183,9 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		historyLimit:  opts.HistoryLimit,
 		maxToolIter:   opts.MaxToolIterations,
 		timeout:       opts.ProcessingTimeout,
+		contextWindow: ctxOpts.WindowTokens,
+		compressRatio: ctxOpts.CompressAtRatio,
+		keepRecent:    ctxOpts.KeepRecent,
 		log:           opts.Logger,
 		now:           opts.Now,
 		active:        make(map[string]*runHandle),
@@ -209,10 +233,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	if r.provider == nil {
 		return res, ErrNotConfigured
 	}
-	model := sess.Model
-	if model == "" {
-		model = r.defaultModel
-	}
+	model := r.modelFor(sess)
 	if model == "" {
 		return res, ErrNotConfigured
 	}
@@ -253,6 +274,15 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	messages := []Message{{Role: "system", Content: system}}
 	r.loadHistory(runCtx, req, &messages)
 	messages = append(messages, Message{Role: "user", Content: req.Text})
+	if r.sessions != nil && r.shouldCompact(messages) {
+		if n, cerr := r.Compact(runCtx, sess); cerr != nil {
+			r.log.Warn("auto compact failed", "session", sess.ID, "err", cerr)
+		} else if n > 0 {
+			messages = []Message{{Role: "system", Content: system}}
+			r.loadHistory(runCtx, req, &messages)
+			messages = append(messages, Message{Role: "user", Content: req.Text})
+		}
+	}
 
 	if r.sessions != nil {
 		if _, err := r.sessions.AppendMessage(ctx, session.Message{
@@ -538,42 +568,280 @@ func (r *Runtime) loadHistory(ctx context.Context, req RunRequest, messages *[]M
 		return
 	}
 	sess := req.Session
-	hist, err := r.sessions.RecentMessages(ctx, sess.ID, sess.Epoch, r.historyLimit)
+	all, err := r.sessions.EpochMessages(ctx, sess.ID, sess.Epoch)
 	if err != nil {
 		r.log.Warn("load history failed", "session", sess.ID, "err", err)
 		return
 	}
-	for _, m := range hist {
-		switch m.Role {
-		case "user":
-			if strings.TrimSpace(m.Content) == "" {
-				continue
-			}
-			content := m.Content
-			if sess.Scope == channel.ScopeGroup && m.SenderName != "" {
-				content = m.SenderName + "：" + content
-			}
-			*messages = append(*messages, Message{Role: "user", Content: content})
-		case "assistant":
-			if strings.TrimSpace(m.Content) == "" {
-				continue
-			}
-			*messages = append(*messages, Message{Role: "assistant", Content: m.Content})
-		case "context":
-			if strings.TrimSpace(m.Content) == "" {
-				continue
-			}
-			label := m.SenderName
-			if label == "" {
-				label = m.SenderID
-			}
-			*messages = append(*messages, Message{Role: "user", Content: fmt.Sprintf("[群聊背景] %s：%s", label, m.Content)})
-		case "summary":
-			if strings.TrimSpace(m.Content) != "" {
-				*messages = append(*messages, Message{Role: "user", Content: "[早前对话摘要]\n" + m.Content})
-			}
+	summary, regular := splitHistory(all)
+	if summary != nil && strings.TrimSpace(summary.Content) != "" {
+		*messages = append(*messages, Message{Role: "user", Content: "[早前对话摘要]\n" + summary.Content})
+	}
+	if len(regular) > r.historyLimit {
+		regular = regular[len(regular)-r.historyLimit:]
+	}
+	for _, m := range regular {
+		if role, content, ok := renderHistoryMessage(m, sess.Scope); ok {
+			*messages = append(*messages, Message{Role: role, Content: content})
 		}
 	}
+}
+
+func splitHistory(msgs []session.Message) (*session.Message, []session.Message) {
+	var summary *session.Message
+	regular := make([]session.Message, 0, len(msgs))
+	for i := range msgs {
+		m := msgs[i]
+		if m.Role == "summary" {
+			if strings.TrimSpace(m.Content) != "" {
+				mm := m
+				summary = &mm
+			}
+			continue
+		}
+		regular = append(regular, m)
+	}
+	return summary, regular
+}
+
+func renderHistoryMessage(m session.Message, scope channel.Scope) (string, string, bool) {
+	switch m.Role {
+	case "user":
+		if strings.TrimSpace(m.Content) == "" {
+			return "", "", false
+		}
+		content := m.Content
+		if scope == channel.ScopeGroup && m.SenderName != "" {
+			content = m.SenderName + "：" + content
+		}
+		return "user", content, true
+	case "assistant":
+		if strings.TrimSpace(m.Content) == "" {
+			return "", "", false
+		}
+		return "assistant", m.Content, true
+	case "context":
+		if strings.TrimSpace(m.Content) == "" {
+			return "", "", false
+		}
+		label := m.SenderName
+		if label == "" {
+			label = m.SenderID
+		}
+		return "user", fmt.Sprintf("[群聊背景] %s：%s", label, m.Content), true
+	}
+	return "", "", false
+}
+
+func (r *Runtime) modelFor(sess session.Session) string {
+	if sess.Model != "" {
+		return sess.Model
+	}
+	return r.defaultModel
+}
+
+const summarizeSystemPrompt = "你是对话摘要器。请把提供的对话历史压缩成简洁、准确的中文摘要，保留重要事实、约定、用户偏好、关键结论与未完成事项；不要编造信息，不要输出寒暄或额外格式包装，只输出摘要正文。"
+
+// Compact replaces the oldest regular messages (beyond KeepRecent) and any
+// existing active summary with a fresh summary generated by the session's
+// model. It returns the number of regular messages that were compacted.
+func (r *Runtime) Compact(ctx context.Context, sess session.Session) (int, error) {
+	if r.sessions == nil {
+		return 0, errors.New("agent: session store unavailable")
+	}
+	if r.provider == nil {
+		return 0, ErrNotConfigured
+	}
+	model := r.modelFor(sess)
+	if model == "" {
+		return 0, ErrNotConfigured
+	}
+	all, err := r.sessions.EpochMessages(ctx, sess.ID, sess.Epoch)
+	if err != nil {
+		return 0, err
+	}
+	summary, regular := splitHistory(all)
+	if len(regular) <= r.keepRecent {
+		return 0, nil
+	}
+	older := regular[:len(regular)-r.keepRecent]
+	transcript := buildCompactTranscript(summary, older)
+	start := r.now()
+	text, u, err := r.summarize(ctx, model, transcript)
+	if err != nil {
+		return 0, err
+	}
+	ids := make([]int64, 0, len(older)+1)
+	for _, m := range older {
+		ids = append(ids, m.ID)
+	}
+	if summary != nil {
+		ids = append(ids, summary.ID)
+	}
+	if err := r.sessions.CompactMessages(ctx, sess.ChannelID, sess.ID, sess.Epoch, ids, text); err != nil {
+		return 0, err
+	}
+	if r.usage != nil {
+		rec := usage.Record{
+			SessionID:    sess.ID,
+			ChannelID:    sess.ChannelID,
+			Provider:     r.provider.Name(),
+			Model:        model,
+			InputTokens:  u.InputTokens,
+			OutputTokens: u.OutputTokens,
+			CachedTokens: u.CachedTokens,
+			DurationMS:   int(r.now().Sub(start).Milliseconds()),
+			CreatedAt:    r.now(),
+		}
+		if err := r.usage.RecordUsage(ctx, rec); err != nil {
+			r.log.Warn("record compact usage failed", "session", sess.ID, "err", err)
+		}
+	}
+	r.log.Info("session compacted", "session", sess.ID, "compacted", len(older), "kept", r.keepRecent)
+	return len(older), nil
+}
+
+func (r *Runtime) summarize(ctx context.Context, model, transcript string) (string, Usage, error) {
+	stream, err := r.provider.Chat(ctx, Request{
+		Model: model,
+		Messages: []Message{
+			{Role: "system", Content: summarizeSystemPrompt},
+			{Role: "user", Content: transcript},
+		},
+		Stream: true,
+	})
+	if err != nil {
+		return "", Usage{}, fmt.Errorf("%w: compact: %v", ErrProvider, err)
+	}
+	var b strings.Builder
+	var u Usage
+	for chunk := range stream {
+		if chunk.Err != nil {
+			return "", Usage{}, fmt.Errorf("%w: compact: %v", ErrProvider, chunk.Err)
+		}
+		b.WriteString(chunk.DeltaText)
+		if chunk.Done && chunk.Usage != nil {
+			u.Add(*chunk.Usage)
+		}
+	}
+	text := strings.TrimSpace(b.String())
+	if text == "" {
+		return "", Usage{}, fmt.Errorf("%w: compact returned empty summary", ErrProvider)
+	}
+	return text, u, nil
+}
+
+func buildCompactTranscript(summary *session.Message, msgs []session.Message) string {
+	var b strings.Builder
+	if summary != nil && strings.TrimSpace(summary.Content) != "" {
+		b.WriteString("[已有摘要]\n")
+		b.WriteString(strings.TrimSpace(summary.Content))
+		b.WriteString("\n\n")
+	}
+	b.WriteString("[待压缩对话]\n")
+	for _, m := range msgs {
+		if line := compactMessageLine(m); line != "" {
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func compactMessageLine(m session.Message) string {
+	switch m.Role {
+	case "user":
+		if strings.TrimSpace(m.Content) == "" {
+			return ""
+		}
+		label := m.SenderName
+		if label == "" {
+			label = m.SenderID
+		}
+		if label == "" {
+			label = "用户"
+		}
+		return label + "：" + m.Content
+	case "assistant":
+		if strings.TrimSpace(m.Content) == "" {
+			return ""
+		}
+		return "助手：" + m.Content
+	case "context":
+		if strings.TrimSpace(m.Content) == "" {
+			return ""
+		}
+		label := m.SenderName
+		if label == "" {
+			label = m.SenderID
+		}
+		if label == "" {
+			label = "成员"
+		}
+		return "[群聊背景] " + label + "：" + m.Content
+	}
+	return ""
+}
+
+func (r *Runtime) shouldCompact(messages []Message) bool {
+	if r.contextWindow <= 0 || r.compressRatio <= 0 {
+		return false
+	}
+	limit := int(float64(r.contextWindow) * r.compressRatio)
+	if limit <= 0 {
+		limit = 1
+	}
+	return estimateMessagesTokens(messages) > limit
+}
+
+func estimateTokens(text string) int {
+	ascii, wide := 0, 0
+	for _, ch := range text {
+		if ch < 128 {
+			ascii++
+		} else {
+			wide++
+		}
+	}
+	return (ascii+3)/4 + wide
+}
+
+func estimateMessagesTokens(msgs []Message) int {
+	total := 0
+	for _, m := range msgs {
+		total += 4 + estimateTokens(m.Content)
+		for _, tc := range m.ToolCalls {
+			total += 4 + estimateTokens(tc.Name) + estimateTokens(tc.Arguments)
+		}
+	}
+	return total
+}
+
+// ContextUsage estimates the active history tokens and the configured window.
+func (r *Runtime) ContextUsage(ctx context.Context, sess session.Session) (int, int) {
+	limit := r.contextWindow
+	if r.sessions == nil || r.historyLimit <= 0 {
+		return 0, limit
+	}
+	all, err := r.sessions.EpochMessages(ctx, sess.ID, sess.Epoch)
+	if err != nil {
+		r.log.Warn("context usage load failed", "session", sess.ID, "err", err)
+		return 0, limit
+	}
+	summary, regular := splitHistory(all)
+	if len(regular) > r.historyLimit {
+		regular = regular[len(regular)-r.historyLimit:]
+	}
+	used := 0
+	if summary != nil {
+		used += 4 + estimateTokens("[早前对话摘要]\n"+summary.Content)
+	}
+	for _, m := range regular {
+		if _, content, ok := renderHistoryMessage(m, sess.Scope); ok {
+			used += 4 + estimateTokens(content)
+		}
+	}
+	return used, limit
 }
 
 func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time) string {

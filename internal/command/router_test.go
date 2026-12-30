@@ -13,6 +13,7 @@ import (
 	"peanuts/internal/channel"
 	"peanuts/internal/command"
 	"peanuts/internal/session"
+	"peanuts/internal/usage"
 )
 
 type fakeSessions struct {
@@ -73,9 +74,15 @@ func (f *fakeSessions) SetPreset(ctx context.Context, key session.Key, preset st
 }
 
 type fakeRuntime struct {
-	stopResult bool
-	busy       bool
-	stopped    []string
+	stopResult   bool
+	busy         bool
+	stopped      []string
+	compactN     int
+	compactErr   error
+	compacts     []session.Session
+	contextUsed  int
+	contextLimit int
+	contextCalls []session.Session
 }
 
 func (f *fakeRuntime) Stop(sessionID string) bool {
@@ -84,6 +91,27 @@ func (f *fakeRuntime) Stop(sessionID string) bool {
 }
 
 func (f *fakeRuntime) Busy(sessionID string) bool { return f.busy }
+
+func (f *fakeRuntime) Compact(ctx context.Context, sess session.Session) (int, error) {
+	f.compacts = append(f.compacts, sess)
+	return f.compactN, f.compactErr
+}
+
+func (f *fakeRuntime) ContextUsage(ctx context.Context, sess session.Session) (int, int) {
+	f.contextCalls = append(f.contextCalls, sess)
+	return f.contextUsed, f.contextLimit
+}
+
+type fakeUsageStats struct {
+	totals usage.Totals
+	err    error
+	calls  []string
+}
+
+func (f *fakeUsageStats) SessionTotals(ctx context.Context, sessionID string) (usage.Totals, error) {
+	f.calls = append(f.calls, sessionID)
+	return f.totals, f.err
+}
 
 type fakeCatalog struct {
 	def    string
@@ -105,6 +133,7 @@ type fixture struct {
 	router    *command.Router
 	sess      *fakeSessions
 	rt        *fakeRuntime
+	usage     *fakeUsageStats
 	replies   []string
 	replyReqs []command.Request
 	replyErr  error
@@ -114,9 +143,10 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{
-		sess: newFakeSessions(),
-		rt:   &fakeRuntime{},
-		now:  time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		sess:  newFakeSessions(),
+		rt:    &fakeRuntime{contextUsed: 1600, contextLimit: 64000},
+		usage: &fakeUsageStats{totals: usage.Totals{InputTokens: 100, OutputTokens: 20, CachedTokens: 5, Turns: 2}},
+		now:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	}
 	f.router = command.NewRouter(command.Options{
 		Sessions: f.sess,
@@ -126,6 +156,7 @@ func newFixture(t *testing.T) *fixture {
 			{Name: "default", Description: "日常"},
 			{Name: "code", Description: "写代码"},
 		}},
+		Usage: f.usage,
 		Reply: func(ctx context.Context, req command.Request, text string) error {
 			f.replies = append(f.replies, text)
 			f.replyReqs = append(f.replyReqs, req)
@@ -276,10 +307,21 @@ func TestStatusPingHelp(t *testing.T) {
 
 	f.router.Execute(ctx, f.req("/status", auth.TierMember))
 	st := f.lastReply()
-	for _, want := range []string{"会话：sess-1", "epoch 0", "deepseek-chat（默认）", "空闲", "member"} {
+	for _, want := range []string{
+		"会话：sess-1", "epoch 0", "deepseek-chat（默认）", "预设：default（默认）",
+		"用量：累计输入 100 / 输出 20 / 缓存 5 tokens（2 轮）",
+		"上下文：约 1600 / 64000 tokens（2.5%）",
+		"空闲", "member",
+	} {
 		if !strings.Contains(st, want) {
 			t.Errorf("status missing %q: %q", want, st)
 		}
+	}
+	if len(f.usage.calls) != 1 || f.usage.calls[0] != "sess-1" {
+		t.Fatalf("usage calls = %v", f.usage.calls)
+	}
+	if len(f.rt.contextCalls) != 1 || f.rt.contextCalls[0].ID != "sess-1" {
+		t.Fatalf("context calls = %+v", f.rt.contextCalls)
 	}
 	f.rt.busy = true
 	f.router.Execute(ctx, f.req("/bot-status", auth.TierMember))
@@ -295,7 +337,7 @@ func TestStatusPingHelp(t *testing.T) {
 
 	f.router.Execute(ctx, f.req("/help", auth.TierMember))
 	help := f.lastReply()
-	for _, want := range []string{"/new", "/stop", "/model", "/preset", "/status", "/ping", "/help"} {
+	for _, want := range []string{"/new", "/compact", "/stop", "/model", "/preset", "/status", "/ping", "/help"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("help missing %q: %q", want, help)
 		}
@@ -354,6 +396,55 @@ func TestPresetViewAndSwitch(t *testing.T) {
 	}
 	if len(f.sess.setPresets) != 2 || f.sess.setPresets[1] != "" {
 		t.Fatalf("setPresets = %v", f.sess.setPresets)
+	}
+}
+
+func TestCompactCommand(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	f.rt.compactN = 3
+	handled, err := f.router.Execute(ctx, f.req("/compact", auth.TierMember))
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	if !strings.Contains(f.lastReply(), "已压缩 3 条历史记录") {
+		t.Fatalf("reply = %q", f.lastReply())
+	}
+	if len(f.rt.compacts) != 1 || f.rt.compacts[0].ID != "sess-1" {
+		t.Fatalf("compacts = %+v", f.rt.compacts)
+	}
+
+	f.rt.busy = true
+	f.router.Execute(ctx, f.req("/compact", auth.TierMember))
+	if !strings.Contains(f.lastReply(), "正在生成中，无法压缩") {
+		t.Fatalf("busy reply = %q", f.lastReply())
+	}
+	if len(f.rt.compacts) != 1 {
+		t.Fatalf("busy compact should not invoke runtime: %+v", f.rt.compacts)
+	}
+
+	f.rt.busy = false
+	f.rt.compactN = 0
+	f.router.Execute(ctx, f.req("/compact", auth.TierMember))
+	if !strings.Contains(f.lastReply(), "没有可压缩的历史") {
+		t.Fatalf("noop reply = %q", f.lastReply())
+	}
+
+	f.rt.compactErr = errors.New("provider down")
+	handled, err = f.router.Execute(ctx, f.req("/compact", auth.TierMember))
+	if err != nil || !handled {
+		t.Fatalf("error path handled=%v err=%v", handled, err)
+	}
+	if !strings.Contains(f.lastReply(), "命令 /compact 执行失败：provider down") {
+		t.Fatalf("error reply = %q", f.lastReply())
+	}
+
+	f.rt.compactErr = nil
+	before := len(f.rt.compacts)
+	f.router.Execute(ctx, f.req("/compact", auth.TierStranger))
+	if !strings.Contains(f.lastReply(), "权限不足") || len(f.rt.compacts) != before {
+		t.Fatalf("stranger reply=%q compacts=%d", f.lastReply(), len(f.rt.compacts))
 	}
 }
 

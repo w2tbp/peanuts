@@ -21,3 +21,16 @@ type Record struct {
 type Store interface {
 	RecordUsage(ctx context.Context, r Record) error
 }
+
+// Totals aggregates a session's recorded token usage.
+type Totals struct {
+	InputTokens  int
+	OutputTokens int
+	CachedTokens int
+	Turns        int
+}
+
+// StatsStore reads aggregated usage for one session.
+type StatsStore interface {
+	SessionTotals(ctx context.Context, sessionID string) (Totals, error)
+}

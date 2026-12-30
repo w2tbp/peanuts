@@ -60,6 +60,7 @@ type Message struct {
 	MsgID      string
 	ReplyTo    string
 	MetaJSON   string
+	Compacted  bool
 	CreatedAt  time.Time
 }
 
@@ -78,4 +79,10 @@ type Store interface {
 	AppendMessage(ctx context.Context, m Message) (int64, error)
 	RecentMessages(ctx context.Context, sessionID string, epoch, limit int) ([]Message, error)
 	ListMessages(ctx context.Context, sessionID string, limit int) ([]Message, error)
+	// EpochMessages returns all active (not compacted) messages of an epoch in
+	// chronological order.
+	EpochMessages(ctx context.Context, sessionID string, epoch int) ([]Message, error)
+	// CompactMessages atomically marks compactedIDs as compacted and appends a
+	// role=summary message with summary text in the same epoch.
+	CompactMessages(ctx context.Context, channelID, sessionID string, epoch int, compactedIDs []int64, summary string) error
 }

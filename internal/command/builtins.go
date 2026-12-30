@@ -13,8 +13,8 @@ func keyOf(req Request) session.Key {
 	return session.Key{ChannelID: req.ChannelID, Scope: req.Scope, PeerID: req.PeerID}
 }
 
-// RegisterBuiltins registers the P0 command set: /new (/reset /clear), /stop,
-// /model, /status (/bot-status), /ping, /help.
+// RegisterBuiltins registers the built-in command set: /new (/reset /clear),
+// /compact, /stop, /model, /preset, /status (/bot-status), /ping, /help.
 func RegisterBuiltins(r *Router) {
 	r.Register(Spec{
 		Name:    "new",
@@ -32,6 +32,33 @@ func RegisterBuiltins(r *Router) {
 				r.opts.OnNewSession(key)
 			}
 			return fmt.Sprintf("已开始新对话（epoch %d），之前的消息不再作为上下文。", s.Epoch), nil
+		},
+	})
+
+	r.Register(Spec{
+		Name:    "compact",
+		MinTier: auth.TierMember,
+		Usage:   "/compact",
+		Desc:    "压缩当前会话历史（旧的对话记录替换为摘要）",
+		Run: func(ctx context.Context, req Request, args []string) (string, error) {
+			if r.opts.Runtime == nil {
+				return "运行时不可用，无法压缩。", nil
+			}
+			s, err := r.opts.Sessions.GetOrCreate(ctx, keyOf(req))
+			if err != nil {
+				return "", err
+			}
+			if r.opts.Runtime.Busy(s.ID) {
+				return "正在生成中，无法压缩。", nil
+			}
+			n, err := r.opts.Runtime.Compact(ctx, s)
+			if err != nil {
+				return "", err
+			}
+			if n == 0 {
+				return "没有可压缩的历史（当前历史条数未超过保留阈值）。", nil
+			}
+			return fmt.Sprintf("已压缩 %d 条历史记录。", n), nil
 		},
 	})
 
@@ -202,7 +229,7 @@ func RegisterBuiltins(r *Router) {
 		Aliases: []string{"bot-status"},
 		MinTier: auth.TierMember,
 		Usage:   "/status（/bot-status）",
-		Desc:    "查看当前会话状态（模型、epoch、运行状态）",
+		Desc:    "查看当前会话状态（模型、预设、用量、上下文、运行状态）",
 		Run: func(ctx context.Context, req Request, args []string) (string, error) {
 			s, err := r.opts.Sessions.GetOrCreate(ctx, keyOf(req))
 			if err != nil {
@@ -227,9 +254,35 @@ func RegisterBuiltins(r *Router) {
 				"会话状态",
 				fmt.Sprintf("会话：%s（epoch %d）", s.ID, s.Epoch),
 				fmt.Sprintf("模型：%s（%s）", model, src),
-				"运行：" + runState,
-				"身份：" + req.Tier.String(),
 			}
+			if r.opts.Presets != nil {
+				cur, psrc := s.Preset, "会话覆盖"
+				if cur == "" {
+					cur, psrc = r.opts.Presets.DefaultPreset(), "默认"
+				}
+				if cur == "" {
+					cur, psrc = "（无）", "默认"
+				}
+				lines = append(lines, fmt.Sprintf("预设：%s（%s）", cur, psrc))
+			}
+			lines = append(lines, "运行："+runState)
+			if r.opts.Usage != nil {
+				t, uerr := r.opts.Usage.SessionTotals(ctx, s.ID)
+				if uerr != nil {
+					r.opts.Logger.Warn("usage totals failed", "session", s.ID, "err", uerr)
+					lines = append(lines, "用量：查询失败")
+				} else {
+					lines = append(lines, fmt.Sprintf("用量：累计输入 %d / 输出 %d / 缓存 %d tokens（%d 轮）", t.InputTokens, t.OutputTokens, t.CachedTokens, t.Turns))
+				}
+			}
+			if r.opts.Runtime != nil {
+				used, limit := r.opts.Runtime.ContextUsage(ctx, s)
+				if limit > 0 {
+					pct := float64(used) * 100 / float64(limit)
+					lines = append(lines, fmt.Sprintf("上下文：约 %d / %d tokens（%.1f%%）", used, limit, pct))
+				}
+			}
+			lines = append(lines, "身份："+req.Tier.String())
 			return strings.Join(lines, "\n"), nil
 		},
 	})

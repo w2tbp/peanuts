@@ -182,10 +182,94 @@ func TestUsageAndMeta(t *testing.T) {
 	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_logs WHERE input_tokens=10 AND output_tokens=20`).Scan(&n); err != nil || n != 1 {
 		t.Errorf("usage row missing: n=%d err=%v", n, err)
 	}
+	if err := db.RecordUsage(ctx, usage.Record{
+		SessionID: "s", ChannelID: "c", Provider: "deepseek", Model: "m",
+		InputTokens: 5, OutputTokens: 7, CachedTokens: 1, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("RecordUsage second: %v", err)
+	}
+	if err := db.RecordUsage(ctx, usage.Record{
+		SessionID: "other", ChannelID: "c", Provider: "deepseek", Model: "m",
+		InputTokens: 100, OutputTokens: 100, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("RecordUsage other: %v", err)
+	}
+	totals, err := db.SessionTotals(ctx, "s")
+	if err != nil {
+		t.Fatalf("SessionTotals: %v", err)
+	}
+	if totals.InputTokens != 15 || totals.OutputTokens != 27 || totals.CachedTokens != 4 || totals.Turns != 2 {
+		t.Errorf("totals = %+v", totals)
+	}
+	empty, err := db.SessionTotals(ctx, "missing")
+	if err != nil || empty.Turns != 0 || empty.InputTokens != 0 {
+		t.Errorf("empty totals = %+v, %v", empty, err)
+	}
 	if err := db.SetMeta(ctx, "k", "v"); err != nil {
 		t.Fatalf("SetMeta: %v", err)
 	}
 	if v, err := db.GetMeta(ctx, "k"); err != nil || v != "v" {
 		t.Errorf("GetMeta = %q, %v", v, err)
+	}
+}
+
+func TestCompactMessages(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	sess, err := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	if err != nil {
+		t.Fatalf("GetOrCreate: %v", err)
+	}
+	ids := make([]int64, 0, 4)
+	for _, c := range []string{"m1", "m2", "m3", "m4"} {
+		id, err := db.AppendMessage(ctx, session.Message{ChannelID: "qq-main", SessionID: sess.ID, Epoch: 0, Role: "user", Content: c})
+		if err != nil {
+			t.Fatalf("append %s: %v", c, err)
+		}
+		ids = append(ids, id)
+	}
+	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, nil, "summary"); err == nil {
+		t.Fatal("empty compactedIDs must error")
+	}
+	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, ids[:2], "   "); err == nil {
+		t.Fatal("empty summary must error")
+	}
+	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, ids[:2], "  第一段摘要  "); err != nil {
+		t.Fatalf("CompactMessages: %v", err)
+	}
+	active, err := db.EpochMessages(ctx, sess.ID, 0)
+	if err != nil {
+		t.Fatalf("EpochMessages: %v", err)
+	}
+	if len(active) != 3 || active[0].Content != "m3" || active[1].Content != "m4" || active[2].Role != "summary" || active[2].Content != "第一段摘要" {
+		t.Fatalf("active after compact = %+v", active)
+	}
+	recent, err := db.RecentMessages(ctx, sess.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("RecentMessages: %v", err)
+	}
+	if len(recent) != 3 || recent[0].Content != "m3" || recent[2].Role != "summary" {
+		t.Fatalf("recent after compact = %+v", recent)
+	}
+	// Re-compacting an already compacted row must roll back the whole txn.
+	if err := db.CompactMessages(ctx, "qq-main", sess.ID, 0, []int64{ids[0], ids[2]}, "第二段摘要"); err == nil {
+		t.Fatal("compacting stale id must fail")
+	}
+	active, _ = db.EpochMessages(ctx, sess.ID, 0)
+	if len(active) != 3 || active[2].Content != "第一段摘要" {
+		t.Fatalf("failed compact must not mutate state: %+v", active)
+	}
+	all, _ := db.ListMessages(ctx, sess.ID, 0)
+	if len(all) != 5 {
+		t.Fatalf("ListMessages len = %d, want 5", len(all))
+	}
+	compacted := 0
+	for _, m := range all {
+		if m.Compacted {
+			compacted++
+		}
+	}
+	if compacted != 2 {
+		t.Fatalf("compacted rows = %d, want 2", compacted)
 	}
 }

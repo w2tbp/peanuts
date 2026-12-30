@@ -10,6 +10,7 @@ import (
 	"peanuts/internal/auth"
 	"peanuts/internal/channel"
 	"peanuts/internal/session"
+	"peanuts/internal/usage"
 )
 
 // Handler executes a matched command and returns reply text ("" = no reply).
@@ -33,10 +34,12 @@ type Sessions interface {
 	SetPreset(ctx context.Context, key session.Key, preset string) (session.Session, error)
 }
 
-// Runtime is the agent runtime capability used by /stop and /status.
+// Runtime is the agent runtime capability used by /stop, /status and /compact.
 type Runtime interface {
 	Stop(sessionID string) bool
 	Busy(sessionID string) bool
+	Compact(ctx context.Context, sess session.Session) (int, error)
+	ContextUsage(ctx context.Context, sess session.Session) (int, int)
 }
 
 // ModelCatalog exposes configured model names.
@@ -63,6 +66,7 @@ type Options struct {
 	Runtime  Runtime
 	Models   ModelCatalog
 	Presets  PresetCatalog
+	Usage    usage.StatsStore
 	// Reply delivers a command reply (typically via channel.Dispatcher using
 	// req.ReplyRef as the passive anchor).
 	Reply  func(ctx context.Context, req Request, text string) error

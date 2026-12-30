@@ -8,7 +8,10 @@ import (
 	"peanuts/internal/usage"
 )
 
-var _ usage.Store = (*DB)(nil)
+var (
+	_ usage.Store      = (*DB)(nil)
+	_ usage.StatsStore = (*DB)(nil)
+)
 
 func (db *DB) RecordUsage(ctx context.Context, r usage.Record) error {
 	if r.CreatedAt.IsZero() {
@@ -26,4 +29,17 @@ func (db *DB) RecordUsage(ctx context.Context, r usage.Record) error {
 		return fmt.Errorf("storage: record usage: %w", err)
 	}
 	return nil
+}
+
+// SessionTotals returns aggregated token usage for one session.
+func (db *DB) SessionTotals(ctx context.Context, sessionID string) (usage.Totals, error) {
+	var t usage.Totals
+	err := db.sql.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0), COUNT(*)
+		 FROM usage_logs WHERE session_id = ?`, sessionID).
+		Scan(&t.InputTokens, &t.OutputTokens, &t.CachedTokens, &t.Turns)
+	if err != nil {
+		return usage.Totals{}, fmt.Errorf("storage: session totals: %w", err)
+	}
+	return t, nil
 }

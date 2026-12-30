@@ -209,8 +209,13 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		StickerLevel: func() string {
 			return a.cfgMgr.Current().Config().Rules.StickerLevel
 		},
-		Presets:           agentPresets(cfg),
-		DefaultPreset:     defaultPresetName(cfg),
+		Presets:       agentPresets(cfg),
+		DefaultPreset: defaultPresetName(cfg),
+		Context: agent.ContextOptions{
+			WindowTokens:    cfg.Agent.Context.WindowTokens,
+			CompressAtRatio: cfg.Agent.Context.CompressAtRatio,
+			KeepRecent:      cfg.Agent.Context.KeepRecent,
+		},
 		Deliverer:         a,
 		Usage:             db,
 		HistoryLimit:      cfg.Agent.HistoryLimit,
@@ -224,6 +229,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Runtime:  a.runtime,
 		Models:   a.runtime,
 		Presets:  presetCatalog{a: a},
+		Usage:    a.db,
 		Reply:    a.commandReply,
 		Health:   a.health,
 		OnNewSession: func(key session.Key) {

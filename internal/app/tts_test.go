@@ -83,7 +83,7 @@ func TestAppTTSSendToolEndToEnd(t *testing.T) {
 	if call.Model != "tts-1" || call.Input != "你好，我是语音" || call.Voice != "alloy" || call.ResponseFormat != "mp3" || call.Speed != 1.0 {
 		t.Fatalf("tts call = %+v", call)
 	}
-	if final := waitOutbound(t, env.adapter); final.Kind != channel.OutKindText || final.Text != "回复:用语音说" {
+	if final := waitOutbound(t, env.adapter); final.Kind != channel.OutKindMarkdown || final.Text != "回复:用语音说" {
 		t.Fatalf("final reply = %+v", final)
 	}
 

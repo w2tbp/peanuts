@@ -113,16 +113,23 @@ const (
 // Outbound is a normalized outbound message; adapters degrade it to platform
 // capabilities.
 type Outbound struct {
-	Scope     Scope
-	PeerID    string
-	Kind      OutboundKind
-	Text      string
-	Media     *OutMedia
-	Card      *Card
-	Keyboard  *Keyboard // optional inline buttons for markdown messages
-	ReplyTo   *ReplyRef // nil => active push (msg_seq assigned by Dispatcher)
-	QuoteID   string    // optional message_reference.message_id (quote an inbound message)
+	Scope    Scope
+	PeerID   string
+	Kind     OutboundKind
+	Text     string
+	Media    *OutMedia
+	Card     *Card
+	Keyboard *Keyboard // optional inline buttons for markdown messages
+	ReplyTo  *ReplyRef // nil => active push (msg_seq assigned by Dispatcher)
+	QuoteID  string    // optional message_reference.message_id (quote an inbound message)
+	// StreamKey groups incremental updates of one streaming reply. The
+	// Dispatcher serializes sends sharing a StreamKey and keeps the same passive
+	// anchor for them; an empty key is a regular standalone outbound.
 	StreamKey string
+	// StreamFinal marks the final update for StreamKey (stream close / full
+	// text replacement). Adapters without Streaming capability receive a
+	// regular one-shot chunked message instead.
+	StreamFinal bool
 }
 
 // Keyboard is the inline button block attached below a markdown message.
@@ -234,7 +241,7 @@ type Receipt struct {
 }
 
 type Health struct {
-	State       string // connecting | connected | degraded | disconnected
+	State       string // connecting | connected | reconnecting | fatal | disconnected
 	Since       time.Time
 	LastError   string
 	LastEventAt time.Time

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"peanuts/internal/agent"
@@ -84,6 +85,7 @@ type App struct {
 	extToolNames   map[string]bool
 	stickers       *sticker.Library
 	persona        *persona.FileLoader
+	streamSeq      atomic.Uint64
 	personaFiles   personaPaths
 	interceptDedup *pipeline.Dedup
 	sessions       *session.Manager

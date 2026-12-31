@@ -59,14 +59,15 @@ type ttsCall struct {
 }
 
 type fakeLLM struct {
-	srv       *httptest.Server
-	mu        sync.Mutex
-	calls     []llmCall
-	status    int
-	toolHook  func(call llmCall) (fakeToolCall, bool)
-	ttsCalls  []ttsCall
-	ttsStatus int
-	ttsAudio  []byte
+	srv          *httptest.Server
+	mu           sync.Mutex
+	calls        []llmCall
+	status       int
+	toolHook     func(call llmCall) (fakeToolCall, bool)
+	streamChunks []string
+	ttsCalls     []ttsCall
+	ttsStatus    int
+	ttsAudio     []byte
 }
 
 func newFakeLLM(t *testing.T) *fakeLLM {
@@ -82,6 +83,12 @@ func (f *fakeLLM) URL() string { return f.srv.URL }
 func (f *fakeLLM) setStatus(code int) {
 	f.mu.Lock()
 	f.status = code
+	f.mu.Unlock()
+}
+
+func (f *fakeLLM) setStreamChunks(chunks []string) {
+	f.mu.Lock()
+	f.streamChunks = append([]string(nil), chunks...)
 	f.mu.Unlock()
 }
 
@@ -166,6 +173,7 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, call)
 	status := f.status
 	hook := f.toolHook
+	chunks := append([]string(nil), f.streamChunks...)
 	f.mu.Unlock()
 	if status != 0 {
 		w.WriteHeader(status)
@@ -191,18 +199,34 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	reply := "回复:" + lastUserText(call.Messages)
 	w.Header().Set("Content-Type", "text/event-stream")
-	chunk := map[string]any{
-		"choices": []any{map[string]any{
-			"index":         0,
-			"delta":         map[string]any{"content": reply},
-			"finish_reason": "stop",
-		}},
-		"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 4},
+	flusher, _ := w.(http.Flusher)
+	if len(chunks) == 0 {
+		chunks = []string{"回复:" + lastUserText(call.Messages)}
 	}
-	b, _ := json.Marshal(chunk)
-	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+	for i, part := range chunks {
+		delta := map[string]any{"content": part}
+		var finish any
+		if i == len(chunks)-1 {
+			finish = "stop"
+		}
+		chunk := map[string]any{
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         delta,
+				"finish_reason": finish,
+			}},
+		}
+		if i == len(chunks)-1 {
+			chunk["usage"] = map[string]any{"prompt_tokens": 10, "completion_tokens": 4}
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	fmt.Fprint(w, "data: [DONE]\n\n")
 }
 
 // ---------- fake channel adapter ----------
@@ -215,6 +239,7 @@ type fakeAdapter struct {
 	startOnce sync.Once
 	startErr  error
 	probeErr  error
+	streaming bool
 
 	mu    sync.Mutex
 	sends []channel.Outbound
@@ -270,7 +295,7 @@ func (f *fakeAdapter) Send(ctx context.Context, msg channel.Outbound) (channel.R
 }
 
 func (f *fakeAdapter) Capabilities() channel.Capabilities {
-	return channel.Capabilities{Markdown: true, Card: true, Buttons: true, MaxTextLen: 4500}
+	return channel.Capabilities{Markdown: true, Streaming: f.streaming, Card: true, Buttons: true, MaxTextLen: 4500}
 }
 
 func (f *fakeAdapter) Health() channel.Health {
@@ -330,12 +355,13 @@ rules:
 }
 
 type testEnv struct {
-	t            *testing.T
-	dir          string
-	app          *App
-	adapter      *fakeAdapter
-	llm          *fakeLLM
-	mediaFetcher media.Fetcher
+	t              *testing.T
+	dir            string
+	app            *App
+	adapter        *fakeAdapter
+	llm            *fakeLLM
+	mediaFetcher   media.Fetcher
+	adapterFactory func(config.ChannelConfig) *fakeAdapter
 }
 
 func newTestEnv(t *testing.T, customize func(llmURL string) string) *testEnv {
@@ -344,6 +370,11 @@ func newTestEnv(t *testing.T, customize func(llmURL string) string) *testEnv {
 }
 
 func newTestEnvWithMediaFetcher(t *testing.T, customize func(llmURL string) string, fetcher media.Fetcher) *testEnv {
+	t.Helper()
+	return newTestEnvFull(t, customize, fetcher, nil)
+}
+
+func newTestEnvFull(t *testing.T, customize func(llmURL string) string, fetcher media.Fetcher, factory func(config.ChannelConfig) *fakeAdapter) *testEnv {
 	t.Helper()
 	llm := newFakeLLM(t)
 	dir := t.TempDir()
@@ -354,7 +385,7 @@ func newTestEnvWithMediaFetcher(t *testing.T, customize func(llmURL string) stri
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfgYAML), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	env := &testEnv{t: t, dir: dir, llm: llm, mediaFetcher: fetcher}
+	env := &testEnv{t: t, dir: dir, llm: llm, mediaFetcher: fetcher, adapterFactory: factory}
 	env.open()
 	return env
 }
@@ -366,7 +397,11 @@ func (e *testEnv) open() {
 		Version:      "test",
 		MediaFetcher: e.mediaFetcher,
 		AdapterFactory: func(cc config.ChannelConfig, log *slog.Logger) (channel.Adapter, error) {
-			e.adapter = newFakeAdapter(cc.ID)
+			if e.adapterFactory != nil {
+				e.adapter = e.adapterFactory(cc)
+			} else {
+				e.adapter = newFakeAdapter(cc.ID)
+			}
 			return e.adapter, nil
 		},
 	})
@@ -453,7 +488,7 @@ func TestInboundAllowedFlowAndGroupContext(t *testing.T) {
 	// 1. C2C message triggers a reply via passive anchor.
 	env.adapter.events <- c2cEvent("e1", "u1", "u1", "小明", "你好", "m1")
 	out := waitOutbound(t, env.adapter)
-	if out.Text != "回复:你好" || out.Scope != channel.ScopeC2C || out.PeerID != "u1" || out.Kind != channel.OutKindText {
+	if out.Text != "回复:你好" || out.Scope != channel.ScopeC2C || out.PeerID != "u1" || out.Kind != channel.OutKindMarkdown {
 		t.Fatalf("c2c outbound = %+v", out)
 	}
 	if out.ReplyTo == nil || out.ReplyTo.MsgID != "m1" || out.ReplyTo.Seq != 1 {

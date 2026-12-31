@@ -33,6 +33,23 @@ type Dispatcher struct {
 	activeInterval time.Duration
 	activeMu       sync.Mutex
 	lastActive     time.Time
+
+	streamMu sync.Mutex
+	streams  map[string]*streamEntry
+}
+
+type streamState struct {
+	opened   bool
+	active   bool
+	ref      ReplyRef
+	lastText string
+	updated  time.Time
+}
+
+type streamEntry struct {
+	mu    sync.Mutex
+	refs  int
+	state *streamState
 }
 
 func NewDispatcher(adapter Adapter, opts DispatcherOptions) *Dispatcher {
@@ -55,6 +72,7 @@ func NewDispatcher(adapter Adapter, opts DispatcherOptions) *Dispatcher {
 		chunkLimit:     chunkLimit,
 		log:            opts.Logger,
 		activeInterval: opts.ActiveMinInterval,
+		streams:        map[string]*streamEntry{},
 	}
 }
 
@@ -67,11 +85,22 @@ func (d *Dispatcher) Remember(scope Scope, peerID string, ref ReplyRef) {
 }
 
 // Send delivers msg, splitting text as needed. It returns one receipt per
-// platform message actually sent.
+// platform message actually sent. Sends sharing a non-empty StreamKey are
+// serialized and reuse a single passive anchor.
 func (d *Dispatcher) Send(ctx context.Context, msg Outbound) ([]Receipt, error) {
 	if msg.PeerID == "" {
 		return nil, fmt.Errorf("channel: outbound peer id is empty")
 	}
+	if msg.StreamKey != "" {
+		switch msg.Kind {
+		case "", OutKindText, OutKindMarkdown:
+			return d.sendStream(ctx, msg)
+		}
+	}
+	return d.sendStandard(ctx, msg)
+}
+
+func (d *Dispatcher) sendStandard(ctx context.Context, msg Outbound) ([]Receipt, error) {
 	switch msg.Kind {
 	case "", OutKindText, OutKindMarkdown:
 		kind := msg.Kind
@@ -100,6 +129,8 @@ func (d *Dispatcher) Send(ctx context.Context, msg Outbound) ([]Receipt, error) 
 			part.Media = nil
 			part.Card = nil
 			part.Keyboard = nil
+			part.StreamKey = ""
+			part.StreamFinal = false
 			if i > 0 {
 				part.QuoteID = ""
 			}
@@ -144,6 +175,212 @@ func (d *Dispatcher) Send(ctx context.Context, msg Outbound) ([]Receipt, error) 
 	default:
 		return nil, fmt.Errorf("%w: kind %q", ErrUnsupported, msg.Kind)
 	}
+}
+
+func (d *Dispatcher) acquireStream(key string) *streamEntry {
+	now := time.Now()
+	d.streamMu.Lock()
+	if d.streams == nil {
+		d.streams = map[string]*streamEntry{}
+	}
+	for k, e := range d.streams {
+		if k != key && e.refs == 0 && (e.state == nil || now.Sub(e.state.updated) > 10*time.Minute) {
+			delete(d.streams, k)
+		}
+	}
+	e := d.streams[key]
+	if e == nil {
+		e = &streamEntry{}
+		d.streams[key] = e
+	}
+	e.refs++
+	d.streamMu.Unlock()
+	e.mu.Lock()
+	return e
+}
+
+func (d *Dispatcher) releaseStream(key string, e *streamEntry) {
+	e.mu.Unlock()
+	d.streamMu.Lock()
+	e.refs--
+	if e.refs == 0 && e.state == nil {
+		delete(d.streams, key)
+	}
+	d.streamMu.Unlock()
+}
+
+func (d *Dispatcher) sendStream(ctx context.Context, msg Outbound) ([]Receipt, error) {
+	e := d.acquireStream(msg.StreamKey)
+	defer d.releaseStream(msg.StreamKey, e)
+
+	kind := msg.Kind
+	if kind == "" {
+		kind = OutKindText
+	}
+	if kind == OutKindMarkdown && !d.caps.Markdown {
+		kind = OutKindText
+	}
+	keyboard := msg.Keyboard
+	if keyboard != nil && !d.caps.Buttons {
+		keyboard = nil
+	}
+	if keyboard != nil && kind == OutKindText && d.caps.Markdown {
+		kind = OutKindMarkdown
+	}
+
+	if strings.TrimSpace(msg.Text) == "" {
+		if msg.StreamFinal {
+			e.state = nil
+			return nil, fmt.Errorf("channel: empty outbound text")
+		}
+		return nil, nil
+	}
+
+	// Adapters without native streaming degrade to a one-shot chunked final
+	// message; intermediate updates are dropped.
+	if !d.caps.Streaming {
+		if !msg.StreamFinal {
+			return nil, nil
+		}
+		e.state = nil
+		part := msg
+		part.Kind = kind
+		part.Keyboard = keyboard
+		part.StreamKey = ""
+		part.StreamFinal = false
+		return d.sendStandard(ctx, part)
+	}
+
+	if e.state == nil {
+		e.state = &streamState{}
+	}
+	st := e.state
+	st.updated = time.Now()
+
+	if !msg.StreamFinal {
+		if st.opened && st.lastText == msg.Text {
+			return nil, nil
+		}
+		part := msg
+		part.Kind = kind
+		part.Keyboard = nil
+		r, err := d.streamUpdate(ctx, st, part)
+		if err != nil {
+			return nil, err
+		}
+		st.lastText = msg.Text
+		st.updated = time.Now()
+		return []Receipt{r}, nil
+	}
+
+	if st.opened {
+		part := msg
+		part.Kind = kind
+		part.Keyboard = keyboard
+		part.StreamFinal = true
+		r, err := d.streamUpdate(ctx, st, part)
+		e.state = nil
+		if err != nil {
+			return nil, err
+		}
+		st.lastText = msg.Text
+		return []Receipt{r}, nil
+	}
+
+	// No intermediate update succeeded: send the final text as a regular
+	// segmented message so nothing is lost.
+	e.state = nil
+	part := msg
+	part.Kind = kind
+	part.Keyboard = keyboard
+	part.StreamKey = ""
+	part.StreamFinal = false
+	return d.sendStandard(ctx, part)
+}
+
+func (d *Dispatcher) streamUpdate(ctx context.Context, st *streamState, part Outbound) (Receipt, error) {
+	if st.opened {
+		if st.active {
+			p := part
+			p.ReplyTo = nil
+			r, err := d.adapter.Send(ctx, p)
+			if err != nil {
+				return Receipt{}, err
+			}
+			r.Passive = false
+			r.Seq = 0
+			return r, nil
+		}
+		ref := st.ref
+		r, err := d.tryPassive(ctx, part, ref)
+		if err == nil {
+			return r, nil
+		}
+		if !errors.Is(err, ErrPassiveReplyRejected) {
+			return Receipt{}, err
+		}
+		d.limiter.RecordFailure(anchorKey(ref))
+		d.log.Warn("stream passive reply rejected, switching anchor", "scope", part.Scope, "peer", part.PeerID, "anchor", anchorKey(ref), "err", err)
+		st.opened = false
+		st.ref = ReplyRef{}
+	}
+	r, active, ref, err := d.openStreamDelivery(ctx, part)
+	if err != nil {
+		return Receipt{}, err
+	}
+	st.opened = true
+	st.active = active
+	st.ref = ref
+	return r, nil
+}
+
+func (d *Dispatcher) openStreamDelivery(ctx context.Context, part Outbound) (Receipt, bool, ReplyRef, error) {
+	if part.ReplyTo.Valid() {
+		explicit := *part.ReplyTo
+		key := anchorKey(explicit)
+		if ref, ok := d.anchors.Claim(part.Scope, part.PeerID, explicit, d.limiter); ok {
+			r, err := d.tryPassive(ctx, part, ref)
+			if err == nil {
+				return r, false, ref, nil
+			}
+			if !errors.Is(err, ErrPassiveReplyRejected) {
+				return Receipt{}, false, ReplyRef{}, err
+			}
+			d.limiter.RecordFailure(key)
+			d.log.Warn("passive reply rejected, falling back", "scope", part.Scope, "peer", part.PeerID, "anchor", key, "err", err)
+		}
+	}
+	tried := map[string]bool{}
+	for {
+		ref, ok := d.anchors.ClaimLatest(part.Scope, part.PeerID, d.limiter, tried)
+		if !ok {
+			break
+		}
+		key := anchorKey(ref)
+		tried[key] = true
+		r, err := d.tryPassive(ctx, part, ref)
+		if err == nil {
+			return r, false, ref, nil
+		}
+		if !errors.Is(err, ErrPassiveReplyRejected) {
+			return Receipt{}, false, ReplyRef{}, err
+		}
+		d.limiter.RecordFailure(key)
+		d.log.Warn("cached anchor rejected, falling back", "scope", part.Scope, "peer", part.PeerID, "anchor", key, "err", err)
+	}
+	if err := d.waitActiveSlot(ctx); err != nil {
+		return Receipt{}, false, ReplyRef{}, err
+	}
+	p := part
+	p.ReplyTo = nil
+	r, err := d.adapter.Send(ctx, p)
+	if err != nil {
+		return Receipt{}, false, ReplyRef{}, err
+	}
+	r.Passive = false
+	r.Seq = 0
+	d.log.Debug("sent active push", "scope", part.Scope, "peer", part.PeerID, "kind", part.Kind)
+	return r, true, ReplyRef{}, nil
 }
 
 func (d *Dispatcher) sendWithFallback(ctx context.Context, part Outbound) (Receipt, error) {

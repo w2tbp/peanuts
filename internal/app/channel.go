@@ -251,10 +251,23 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 		return
 	}
 	sid := sess.ID
+	useStream := a.streamingEnabled(cr, ev.Scope)
+	streamKey := ""
+	if useStream {
+		streamKey = fmt.Sprintf("%s:%s:%d", cr.id, sid, a.streamSeq.Add(1))
+	}
 	job := func(jobCtx context.Context) error {
 		cur, err := a.sessions.GetByID(jobCtx, sid)
 		if err != nil {
 			return err
+		}
+		var sink *streamSink
+		var sinkArg agent.StreamSink
+		if useStream {
+			sink = newStreamSink(jobCtx, a.streamThrottle(), streamFlushRunes, func(sctx context.Context, text string, final bool) error {
+				return a.sendStreamPart(sctx, cr, ev.Scope, ev.PeerID, ref, streamKey, text, final)
+			}, a.log.With("channel", cr.id, "session", sid))
+			sinkArg = sink
 		}
 		res, err := a.runtime.Run(jobCtx, agent.RunRequest{
 			Session:     cur,
@@ -265,11 +278,15 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			MsgID:       msgID,
 			MsgIdx:      ev.MsgIdx,
 			Attachments: ev.Attachments,
-		}, nil)
+			Stream:      useStream,
+		}, sinkArg)
 		if a.memoryMgr != nil {
 			a.memoryMgr.EnqueueBackfill(sid)
 		}
 		if err != nil {
+			if sink != nil {
+				sink.Abort()
+			}
 			if jobCtx.Err() != nil {
 				return nil
 			}
@@ -280,6 +297,20 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			return nil
 		}
 		if res.Stopped || strings.TrimSpace(res.Text) == "" || jobCtx.Err() != nil {
+			if sink != nil {
+				sink.Abort()
+			}
+			return nil
+		}
+		if sink != nil {
+			if ferr := sink.Close(res.Text); ferr != nil {
+				a.log.Warn("send streaming reply failed", "channel", cr.id, "session", sid, "err", ferr)
+				if !sink.Streamed() && jobCtx.Err() == nil {
+					if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, res.Text); rerr != nil {
+						a.log.Warn("send reply fallback failed", "channel", cr.id, "session", sid, "err", rerr)
+					}
+				}
+			}
 			return nil
 		}
 		if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, res.Text); rerr != nil {
@@ -399,17 +430,59 @@ func (a *App) Deliver(ctx context.Context, channelID string, out channel.Outboun
 	return err
 }
 
+// streamingEnabled reports whether incremental streaming should be used for
+// this turn: only C2C messages on adapters that report Streaming capability
+// and channels with streaming enabled. Group chats and non-streaming adapters
+// degrade to the final chunked Markdown reply.
+func (a *App) streamingEnabled(cr *channelRuntime, scope channel.Scope) bool {
+	if cr == nil || scope == channel.ScopeGroup || !cr.dispatcher.Capabilities().Streaming {
+		return false
+	}
+	for _, cc := range a.cfgMgr.Current().Config().Channels {
+		if cc.ID == cr.id {
+			return cc.Streaming
+		}
+	}
+	return false
+}
+
+func (a *App) streamThrottle() time.Duration {
+	ms := a.cfgMgr.Current().Config().Agent.StreamThrottleMS
+	if ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 func (a *App) sendText(ctx context.Context, cr *channelRuntime, scope channel.Scope, peerID string, ref *channel.ReplyRef, text string) error {
 	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	_, err := cr.dispatcher.Send(sctx, channel.Outbound{
 		Scope:   scope,
 		PeerID:  peerID,
-		Kind:    channel.OutKindText,
+		Kind:    channel.OutKindMarkdown,
 		Text:    text,
 		ReplyTo: ref.Clone(),
 	})
 	if err == nil {
+		a.markBotActive(ctx, cr.id, scope, peerID, text)
+	}
+	return err
+}
+
+func (a *App) sendStreamPart(ctx context.Context, cr *channelRuntime, scope channel.Scope, peerID string, ref *channel.ReplyRef, streamKey, text string, final bool) error {
+	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	_, err := cr.dispatcher.Send(sctx, channel.Outbound{
+		Scope:       scope,
+		PeerID:      peerID,
+		Kind:        channel.OutKindMarkdown,
+		Text:        text,
+		ReplyTo:     ref.Clone(),
+		StreamKey:   streamKey,
+		StreamFinal: final,
+	})
+	if err == nil && final {
 		a.markBotActive(ctx, cr.id, scope, peerID, text)
 	}
 	return err

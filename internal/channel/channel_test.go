@@ -110,6 +110,7 @@ type fakeAdapter struct {
 	mu   sync.Mutex
 	sent []Outbound
 	fail func(Outbound) error
+	hook func(Outbound)
 	caps Capabilities
 }
 
@@ -121,9 +122,16 @@ func (f *fakeAdapter) Start(ctx context.Context) error {
 func (f *fakeAdapter) Events() <-chan Event { return nil }
 func (f *fakeAdapter) Send(_ context.Context, msg Outbound) (Receipt, error) {
 	f.mu.Lock()
+	hook := f.hook
+	fail := f.fail
+	f.mu.Unlock()
+	if hook != nil {
+		hook(msg)
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.fail != nil {
-		if err := f.fail(msg); err != nil {
+	if fail != nil {
+		if err := fail(msg); err != nil {
 			return Receipt{}, err
 		}
 	}

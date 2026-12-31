@@ -26,6 +26,9 @@ var (
 	ErrNotConfigured = errors.New("agent: not configured")
 )
 
+// ToolLimitNotice is the user-facing fallback shown when a turn hits MaxToolIterations.
+const ToolLimitNotice = "（工具调用次数已达上限，未能完成请求）"
+
 // FriendlyError maps runtime failures to a user-facing sentence without
 // leaking internals.
 func FriendlyError(err error) string {
@@ -88,6 +91,9 @@ type RunResult struct {
 	// turn: text content, or a short marker for cards and media (proactive
 	// mode uses it to decide whether the model spoke).
 	Delivered []string
+	// ToolLimitReached reports that the turn stopped because toolRounds
+	// reached MaxToolIterations before the model finished.
+	ToolLimitReached bool
 }
 
 // Deliverer sends outbound messages produced by tools (e.g. qq_send).
@@ -556,9 +562,10 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 		ordered := orderedToolCalls(calls)
 		if len(ordered) > 0 {
 			if toolRounds >= r.currentTuning().MaxToolIterations {
+				res.ToolLimitReached = true
 				finalText = textBuf.String()
 				if strings.TrimSpace(finalText) == "" {
-					finalText = "（工具调用次数已达上限，未能完成请求）"
+					finalText = ToolLimitNotice
 				}
 				break
 			}

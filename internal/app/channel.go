@@ -310,6 +310,12 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			if sink != nil {
 				sink.Abort()
 			}
+			if res.ToolLimitReached && len(res.Delivered) == 0 && !res.Stopped && jobCtx.Err() == nil {
+				a.log.Warn("agent hit tool limit without qq_send delivery", "channel", cr.id, "session", sid)
+				if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, agent.ToolLimitNotice); rerr != nil {
+					a.log.Warn("send tool limit reply failed", "channel", cr.id, "session", sid, "err", rerr)
+				}
+			}
 			return nil
 		}
 		if res.Stopped || strings.TrimSpace(res.Text) == "" || jobCtx.Err() != nil {

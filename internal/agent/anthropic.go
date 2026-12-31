@@ -59,9 +59,11 @@ func NewAnthropic(cfg AnthropicConfig) *Anthropic {
 	if name == "" {
 		name = "anthropic-compatible"
 	}
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	baseURL = strings.TrimSuffix(baseURL, "/v1")
 	return &Anthropic{
 		name:      name,
-		baseURL:   strings.TrimRight(cfg.BaseURL, "/"),
+		baseURL:   baseURL,
 		apiKey:    cfg.APIKey,
 		models:    append([]string(nil), cfg.Models...),
 		client:    cfg.HTTPClient,
@@ -226,6 +228,7 @@ type anthropicBlock struct {
 	Name        string          `json:"name,omitempty"`
 	Input       json.RawMessage `json:"input,omitempty"`
 	ToolCallID  string          `json:"tool_use_id,omitempty"`
+	Content     *string         `json:"content,omitempty"`
 	Source      *anthropicImage `json:"source,omitempty"`
 }
 
@@ -273,12 +276,13 @@ func (p *Anthropic) buildBody(req Request) ([]byte, error) {
 			}
 			continue
 		case "tool":
+			content := m.Content
 			normalized = append(normalized, anthropicMessage{
 				Role: "user",
 				Content: []anthropicBlock{{
 					Type:       "tool_result",
 					ToolCallID: m.ToolCallID,
-					Text:       m.Content,
+					Content:    &content,
 				}},
 			})
 			continue
@@ -429,16 +433,18 @@ func (p *Anthropic) Chat(ctx context.Context, req Request) (<-chan Chunk, error)
 func (p *Anthropic) consumeOnce(body io.Reader, out chan<- Chunk) {
 	var payload struct {
 		Content []struct {
-			Type  string          `json:"type"`
-			Text  string          `json:"text"`
-			ID    string          `json:"id"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
 		StopReason string `json:"stop_reason"`
 		Usage      struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens         int `json:"input_tokens"`
+			OutputTokens        int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.NewDecoder(io.LimitReader(body, 8<<20)).Decode(&payload); err != nil {
@@ -451,6 +457,10 @@ func (p *Anthropic) consumeOnce(body io.Reader, out chan<- Chunk) {
 		case "text":
 			if block.Text != "" {
 				out <- Chunk{DeltaText: block.Text}
+			}
+		case "thinking":
+			if block.Thinking != "" {
+				out <- Chunk{Reasoning: block.Thinking}
 			}
 		case "tool_use":
 			args := string(block.Input)
@@ -469,7 +479,11 @@ func (p *Anthropic) consumeOnce(body io.Reader, out chan<- Chunk) {
 	out <- Chunk{
 		Done:   true,
 		Finish: anthropicStopReason(payload.StopReason),
-		Usage:  &Usage{InputTokens: payload.Usage.InputTokens, OutputTokens: payload.Usage.OutputTokens},
+		Usage: &Usage{
+			InputTokens:  payload.Usage.InputTokens,
+			OutputTokens: payload.Usage.OutputTokens,
+			CachedTokens: payload.Usage.CacheReadInputTokens,
+		},
 	}
 }
 
@@ -493,7 +507,6 @@ func (p *Anthropic) consumeStream(ctx context.Context, body io.Reader, out chan<
 	toolCount := 0
 	finish := "stop"
 	usage := Usage{}
-	gotStop := false
 
 	emit := func(c Chunk) bool {
 		select {
@@ -518,7 +531,8 @@ func (p *Anthropic) consumeStream(ctx context.Context, body io.Reader, out chan<
 			// message_start / message_delta
 			Message struct {
 				Usage struct {
-					InputTokens int `json:"input_tokens"`
+					InputTokens          int `json:"input_tokens"`
+					CacheReadInputTokens int `json:"cache_read_input_tokens"`
 				} `json:"usage"`
 			} `json:"message"`
 			Usage *struct {
@@ -552,6 +566,7 @@ func (p *Anthropic) consumeStream(ctx context.Context, body io.Reader, out chan<
 		switch ev.Type {
 		case "message_start":
 			usage.InputTokens = ev.Message.Usage.InputTokens
+			usage.CachedTokens = ev.Message.Usage.CacheReadInputTokens
 		case "content_block_start":
 			if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" {
 				blockToTool[ev.Index] = toolCount
@@ -595,7 +610,6 @@ func (p *Anthropic) consumeStream(ctx context.Context, body io.Reader, out chan<
 			if ev.Usage != nil && ev.Usage.OutputTokens > usage.OutputTokens {
 				usage.OutputTokens = ev.Usage.OutputTokens
 			}
-			gotStop = true
 		case "error":
 			msg := "unknown error"
 			if ev.Error != nil && ev.Error.Message != "" {
@@ -615,8 +629,8 @@ func (p *Anthropic) consumeStream(ctx context.Context, body io.Reader, out chan<
 		emit(Chunk{Done: true, Finish: "error", Err: err})
 		return
 	}
-	if !gotStop && toolCount == 0 {
-		// Some gateways omit message_stop on short non-streaming replies.
+	if ctx.Err() == nil {
+		// Some gateways omit message_stop even after message_delta or tool calls.
 		u := usage
 		emit(Chunk{Done: true, Finish: finish, Usage: &u})
 	}

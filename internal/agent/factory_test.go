@@ -173,3 +173,180 @@ func TestAnthropicStreamingChat(t *testing.T) {
 		t.Errorf("request body=%v", gotBody)
 	}
 }
+
+func TestAnthropicToolResultUsesContentField(t *testing.T) {
+	p := NewAnthropic(AnthropicConfig{BaseURL: "https://api.anthropic.com", APIKey: "k"})
+	raw, err := p.buildBody(Request{
+		Model: "claude-sonnet-4-5",
+		Messages: []Message{
+			{Role: "user", Content: "ping"},
+			{Role: "assistant", ToolCalls: []ToolCall{{ID: "tu_1", Name: "ping", Arguments: `{}`}}},
+			{Role: "tool", ToolCallID: "tu_1", Content: "pong"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type       string `json:"type"`
+				ToolCallID string `json:"tool_use_id"`
+				Content    string `json:"content"`
+				Text       string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Messages) != 3 {
+		t.Fatalf("messages = %d, want 3: %s", len(body.Messages), raw)
+	}
+	toolMsg := body.Messages[2]
+	if toolMsg.Role != "user" || len(toolMsg.Content) != 1 {
+		t.Fatalf("tool message = %+v", toolMsg)
+	}
+	block := toolMsg.Content[0]
+	if block.Type != "tool_result" || block.ToolCallID != "tu_1" || block.Content != "pong" {
+		t.Fatalf("tool_result block = %+v", block)
+	}
+	if block.Text != "" {
+		t.Fatalf("tool_result must not contain text field: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"content":"pong"`) {
+		t.Fatalf("missing content field: %s", raw)
+	}
+}
+
+func TestAnthropicBaseURLWithV1Suffix(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-5"}]}`))
+		case "/v1/messages":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n"+
+				"data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.ProviderConfig{
+		Type:    config.ProviderAnthropicCompatible,
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "k",
+		Models:  []string{"claude-sonnet-4-5"},
+	}
+	p, err := NewProvider(cfg, FactoryOptions{Name: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := p.(Prober).Probe(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("probe = %d, %v", n, err)
+	}
+	stream, err := p.Chat(context.Background(), Request{
+		Model:    "claude-sonnet-4-5",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Stream:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range stream {
+	}
+	for _, want := range []string{"/v1/models", "/v1/messages"} {
+		found := false
+		for _, got := range paths {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected request path %q, got %v", want, paths)
+		}
+	}
+	for _, got := range paths {
+		if strings.HasPrefix(got, "/v1/v1") {
+			t.Errorf("duplicated /v1 prefix in path %q", got)
+		}
+	}
+}
+
+func TestAnthropicEOFWithoutMessageStopAndCachedTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":8}}}\n\n"+
+			"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"+
+			"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n")
+	}))
+	defer srv.Close()
+	p := NewAnthropic(AnthropicConfig{BaseURL: srv.URL, APIKey: "k"})
+	stream, err := p.Chat(context.Background(), Request{
+		Model:    "claude-sonnet-4-5",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Stream:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done bool
+	var finish string
+	var usage Usage
+	var text string
+	for chunk := range stream {
+		text += chunk.DeltaText
+		if chunk.Done {
+			done = true
+			finish = chunk.Finish
+			if chunk.Usage != nil {
+				usage = *chunk.Usage
+			}
+		}
+	}
+	if !done || finish != "stop" || text != "ok" {
+		t.Fatalf("done=%v finish=%q text=%q", done, finish, text)
+	}
+	if usage.InputTokens != 20 || usage.OutputTokens != 4 || usage.CachedTokens != 8 {
+		t.Errorf("usage = %+v", usage)
+	}
+}
+
+func TestAnthropicNonStreamThinkingAndCachedTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"content":[{"type":"thinking","thinking":"let me think"},{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":15,"output_tokens":5,"cache_read_input_tokens":6}}`))
+	}))
+	defer srv.Close()
+	p := NewAnthropic(AnthropicConfig{BaseURL: srv.URL, APIKey: "k"})
+	stream, err := p.Chat(context.Background(), Request{
+		Model:    "claude-sonnet-4-5",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Stream:   false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reasoning, text string
+	var usage Usage
+	for chunk := range stream {
+		reasoning += chunk.Reasoning
+		text += chunk.DeltaText
+		if chunk.Done && chunk.Usage != nil {
+			usage = *chunk.Usage
+		}
+	}
+	if reasoning != "let me think" || text != "done" {
+		t.Fatalf("reasoning=%q text=%q", reasoning, text)
+	}
+	if usage.InputTokens != 15 || usage.OutputTokens != 5 || usage.CachedTokens != 6 {
+		t.Errorf("usage = %+v", usage)
+	}
+}

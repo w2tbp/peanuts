@@ -335,6 +335,7 @@ func (d *Dispatcher) streamUpdate(ctx context.Context, st *streamState, part Out
 }
 
 func (d *Dispatcher) openStreamDelivery(ctx context.Context, part Outbound) (Receipt, bool, ReplyRef, error) {
+	tried := map[string]bool{}
 	if part.ReplyTo.Valid() {
 		explicit := *part.ReplyTo
 		key := anchorKey(explicit)
@@ -346,11 +347,11 @@ func (d *Dispatcher) openStreamDelivery(ctx context.Context, part Outbound) (Rec
 			if !errors.Is(err, ErrPassiveReplyRejected) {
 				return Receipt{}, false, ReplyRef{}, err
 			}
+			tried[key] = true
 			d.limiter.RecordFailure(key)
 			d.log.Warn("passive reply rejected, falling back", "scope", part.Scope, "peer", part.PeerID, "anchor", key, "err", err)
 		}
 	}
-	tried := map[string]bool{}
 	for {
 		ref, ok := d.anchors.ClaimLatest(part.Scope, part.PeerID, d.limiter, tried)
 		if !ok {

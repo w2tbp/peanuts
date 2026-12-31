@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"peanuts/internal/agent"
 	"peanuts/internal/channel"
 	"peanuts/internal/session"
 )
@@ -119,4 +120,53 @@ func TestAppQQSendToolOnlyMode(t *testing.T) {
 	if msgs[0].Role != "user" || msgs[0].Content != "必须用工具" || msgs[1].Role != "assistant" || msgs[1].Content != "工具模式回复" {
 		t.Fatalf("tool-only transcript = %+v", msgs)
 	}
+}
+
+func TestAppToolModeToolLimitSendsFallbackNotice(t *testing.T) {
+	env := newTestEnvFull(t, func(llmURL string) string {
+		cfg := enableStreamingConfig(baseConfigYAML(llmURL))
+		cfg = strings.Replace(cfg, "  max_queue: 4\n", "  max_queue: 4\n  max_tool_iterations: 1\n", 1)
+		return strings.Replace(cfg, "rules:\n", "tools:\n  qq_send:\n    mode: tool\nrules:\n", 1)
+	}, nil, streamingAdapterFactory)
+	env.llm.mu.Lock()
+	env.llm.toolHook = func(call llmCall) (fakeToolCall, bool) {
+		return fakeToolCall{Name: "memory_search", Args: `{"query":"test"}`}, true
+	}
+	env.llm.mu.Unlock()
+	cancel, errc := env.start()
+	defer env.stop(cancel, errc)
+
+	env.adapter.events <- c2cEvent("e1", "u1", "u1", "小明", "循环调用工具", "m1")
+	out := waitOutbound(t, env.adapter)
+	if out.Text != agent.ToolLimitNotice {
+		t.Fatalf("fallback outbound = %+v, want %q", out, agent.ToolLimitNotice)
+	}
+	expectNoOutbound(t, env.adapter, 120*time.Millisecond)
+}
+
+func TestAppToolModeToolLimitNoDuplicateAfterDelivery(t *testing.T) {
+	env := newTestEnvFull(t, func(llmURL string) string {
+		cfg := enableStreamingConfig(baseConfigYAML(llmURL))
+		cfg = strings.Replace(cfg, "  max_queue: 4\n", "  max_queue: 4\n  max_tool_iterations: 2\n", 1)
+		return strings.Replace(cfg, "rules:\n", "tools:\n  qq_send:\n    mode: tool\nrules:\n", 1)
+	}, nil, streamingAdapterFactory)
+	env.llm.mu.Lock()
+	env.llm.toolHook = func(call llmCall) (fakeToolCall, bool) {
+		for _, m := range call.Messages {
+			if m.Role == "tool" && m.Name == "qq_send" {
+				return fakeToolCall{Name: "memory_search", Args: `{"query":"test"}`}, true
+			}
+		}
+		return fakeToolCall{Name: "qq_send", Args: `{"content":"已发送"}`}, true
+	}
+	env.llm.mu.Unlock()
+	cancel, errc := env.start()
+	defer env.stop(cancel, errc)
+
+	env.adapter.events <- c2cEvent("e1", "u1", "u1", "小明", "先发再触顶", "m1")
+	out := waitOutbound(t, env.adapter)
+	if out.Text != "已发送" {
+		t.Fatalf("first outbound = %+v, want 已发送", out)
+	}
+	expectNoOutbound(t, env.adapter, 150*time.Millisecond)
 }

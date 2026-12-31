@@ -21,7 +21,7 @@ import type {
   ProvidersResponse,
   SettingValue,
 } from '../types'
-import { asString, errorText, isLockedBy, sourceLabel } from '../utils/config'
+import { asString, errorText, isLockedBy, sameValue, sourceLabel } from '../utils/config'
 
 interface FormState {
   editing: string
@@ -30,6 +30,8 @@ interface FormState {
   base_url: string
   api_key: string
   models: string[]
+  locked: Record<string, string>
+  initial: { type: string; base_url: string; models: string[] }
 }
 
 const typeOptions: { label: string; value: ProviderType }[] = [
@@ -67,6 +69,8 @@ function emptyForm(): FormState {
     base_url: '',
     api_key: '',
     models: [],
+    locked: {},
+    initial: { type: 'openai-compatible', base_url: '', models: [] },
   }
 }
 
@@ -74,6 +78,18 @@ const defaultDirty = computed(
   () =>
     defaultProvider.value !== origProvider.value ||
     defaultModel.value !== origModel.value,
+)
+
+const canSaveDefaults = computed(
+  () =>
+    (defaultProvider.value !== origProvider.value && !locked('llm.default_provider')) ||
+    (defaultModel.value !== origModel.value && !locked('llm.default_model')),
+)
+
+const baseURLPlaceholder = computed(() =>
+  form.value.type === 'anthropic-compatible'
+    ? '例如 https://api.anthropic.com'
+    : '例如 https://api.deepseek.com/v1',
 )
 
 const providerOptions = computed(() =>
@@ -146,13 +162,18 @@ function openCreate() {
 }
 
 function openEdit(p: ProviderView) {
+  const type = (p.type as ProviderType) || 'openai-compatible'
+  const baseURL = p.configured_base_url ?? ''
+  const models = [...(p.models ?? [])]
   form.value = {
     editing: p.name,
     name: p.name,
-    type: (p.type as ProviderType) || 'openai-compatible',
-    base_url: p.configured_base_url ?? '',
+    type,
+    base_url: baseURL,
     api_key: '',
-    models: [...(p.models ?? [])],
+    models,
+    locked: { ...(p.locked ?? {}) },
+    initial: { type, base_url: baseURL, models },
   }
   formError.value = ''
   showForm.value = true
@@ -166,16 +187,30 @@ async function submitForm() {
     formError.value = '请填写提供方名称'
     return
   }
-  if (!f.base_url.trim()) {
-    formError.value = '请填写 Base URL'
+  const models = f.models.map((m) => m.trim()).filter(Boolean)
+  const payload: ProviderUpdate = {}
+  const isLocked = (field: string) => isLockedBy(f.locked[field])
+
+  if (!f.editing || !isLocked('type')) {
+    if (!f.editing || f.type !== f.initial.type) payload.type = f.type
+  }
+  if (!f.editing || !isLocked('base_url')) {
+    if (!f.base_url.trim()) {
+      formError.value = '请填写 Base URL'
+      return
+    }
+    if (!f.editing || f.base_url.trim() !== f.initial.base_url) payload.base_url = f.base_url.trim()
+  }
+  if (!f.editing || !isLocked('models')) {
+    if (!f.editing || !sameValue(models, f.initial.models)) payload.models = models
+  }
+  if (!isLocked('api_key') && f.api_key.trim()) payload.api_key = f.api_key.trim()
+
+  if (f.editing && Object.keys(payload).length === 0) {
+    message.info('没有需要保存的修改')
+    showForm.value = false
     return
   }
-  const payload: ProviderUpdate = {
-    type: f.type,
-    base_url: f.base_url.trim(),
-    models: f.models.map((m) => m.trim()).filter(Boolean),
-  }
-  if (f.api_key.trim()) payload.api_key = f.api_key.trim()
 
   savingForm.value = true
   formError.value = ''
@@ -200,8 +235,12 @@ async function submitForm() {
 async function saveDefaults() {
   if (!config.value || savingDefaults.value) return
   const set: Record<string, SettingValue> = {}
-  if (defaultProvider.value !== origProvider.value) set['llm.default_provider'] = defaultProvider.value
-  if (defaultModel.value !== origModel.value) set['llm.default_model'] = defaultModel.value
+  if (defaultProvider.value !== origProvider.value && !locked('llm.default_provider')) {
+    set['llm.default_provider'] = defaultProvider.value
+  }
+  if (defaultModel.value !== origModel.value && !locked('llm.default_model')) {
+    set['llm.default_model'] = defaultModel.value
+  }
   if (Object.keys(set).length === 0) return
   savingDefaults.value = true
   error.value = ''
@@ -402,7 +441,7 @@ async function removeProvider(p: ProviderView) {
             size="small"
             type="primary"
             :loading="savingDefaults"
-            :disabled="!defaultDirty || locked('llm.default_provider') || locked('llm.default_model')"
+            :disabled="!canSaveDefaults"
             @click="saveDefaults"
           >
             保存默认模型
@@ -432,7 +471,11 @@ async function removeProvider(p: ProviderView) {
       <div class="field">
         <div class="field-label"><span class="field-name">平台 / 协议</span></div>
         <div class="field-control">
-          <n-select v-model:value="form.type" :options="typeOptions" />
+          <n-select
+            v-model:value="form.type"
+            :options="typeOptions"
+            :disabled="isLockedBy(form.locked.type)"
+          />
         </div>
       </div>
       <div class="field">
@@ -440,7 +483,8 @@ async function removeProvider(p: ProviderView) {
         <div class="field-control">
           <n-input
             v-model:value="form.base_url"
-            placeholder="例如 https://api.deepseek.com/v1"
+            :placeholder="baseURLPlaceholder"
+            :disabled="isLockedBy(form.locked.base_url)"
           />
         </div>
       </div>
@@ -452,6 +496,7 @@ async function removeProvider(p: ProviderView) {
             type="password"
             show-password-on="click"
             placeholder="编辑时留空表示保持不变"
+            :disabled="isLockedBy(form.locked.api_key)"
           />
         </div>
       </div>
@@ -462,6 +507,7 @@ async function removeProvider(p: ProviderView) {
             v-model="form.models"
             :rows="3"
             placeholder="每行一个模型名，例如 deepseek-chat"
+            :disabled="isLockedBy(form.locked.models)"
           />
           <div class="field-hint">例如 DeepSeek：deepseek-chat、deepseek-reasoner。</div>
         </div>

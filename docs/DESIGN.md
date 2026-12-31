@@ -5,6 +5,10 @@
 
 ### 修订记录
 
+- **v0.5**（2026-12-31 多平台模型接入与缺陷修复同步）：
+  1. §5.5 补充 `agent` Provider 工厂抽象（`openai-compatible` / `anthropic-compatible`）、`agent.RegisterProviderFactory` 扩展点与 `agent.Manager` 按配置哈希缓存/重建的热加载机制；`llm.providers.<name>.*`、`llm.default_provider`、`llm.default_model` 纳入动态配置键（保留文件/env 锁定）。
+  2. §5.14 补充 `GET/POST /api/v1/providers`、`PATCH/DELETE /api/v1/providers/{name}`、`POST /api/v1/providers/{name}/test` 管理接口；§7 补充「模型接入」管理页；§8 示例配置补充 `anthropic-compatible` 说明。
+  3. 修复口径同步：Anthropic `tool_result` 使用 `content` 字段、`/v1` 后缀归一化、流式 EOF 补发 `Done` 及 `cache_read_input_tokens`/`thinking` 映射；`tools.qq_send.mode=tool` 触达工具上限且未投递时补发 `ToolLimitNotice`；流式显式锚点被拒后写入 `tried` 避免立即重试。
 - **v0.4**（2026-12-31 实现同步）：
   1. §5.1 默认值位置修正为 `internal/config/config.go`（`Defaults()`），动态键补齐 `agent.show_reasoning`、`tools.qq_send.mode`、`tts.*`、`schedule.*` 等。
   2. §4.1 总线 topic 与接线落地；§5.2 补充流式能力口径与通道状态 `unbound`/`disabled`。
@@ -574,7 +578,8 @@ type Manager interface {
 
 ### 5.5 agent（推理运行时）
 
-- **Provider 实现**：`openai-compatible`（DeepSeek、OpenAI、本地 vLLM/Ollama 等统一走它）。`base_url` + `api_key` + `models` 清单；流式解析 SSE `data:` 行；兼容 `reasoning_content`（DeepSeek reasoner）字段透传为思考态。
+- **Provider 实现与工厂**：`llm.providers.<name>.type` 通过 `agent` 包的类型工厂创建具体实现，内置 `openai-compatible`（DeepSeek、OpenAI、本地 vLLM/Ollama 等统一走它；流式解析 SSE `data:` 行，兼容 `reasoning_content` 透传为思考态）与 `anthropic-compatible`（Anthropic Messages 协议，支持流式 SSE、tool_use/tool_result、图片与 `thinking`；`base_url` 末尾带 `/v1` 时自动归一化，避免拼接出 `/v1/v1/messages`；`tool_result` 块使用 `content` 字段）。
+- **Provider 配置与热加载**：`llm.providers.<name>.{type,base_url,api_key,models}`、`llm.default_provider`、`llm.default_model` 均为动态配置键（可由 SQLite settings 管理，显式写在 `config.yaml`/env 的键保持只读锁定）。`agent.Manager` 按配置哈希缓存已创建实例，配置变更后自动重建，runtime、视觉、TTS 与连通性探测（在线 `/api/v1/providers/{name}/test` 与 `peanuts check`）均按当前生效配置动态解析，新增/修改提供方无需重启。新增自定义平台只需通过 `agent.RegisterProviderFactory` 注册工厂，无需改动调用方。
 - **思考过程展示（`agent.show_reasoning`，默认 `false`，动态键可热切换）**：runtime 每轮都收集 `Reasoning`；仅当开关开启且回复正文非空时，经 `formatReasoningReply` 统一格式化为 `<details>\n<summary>思考过程</summary>\n\n<trimmed reasoning>\n\n</details>\n\n<text>` 折叠在回复前（流式与非流式/回退路径一致）。流式路径中推理增量单独到达时不触发 flush，避免只有思考没有正文时泄露空回复/工具轮；推理内容不写入转录，也不进入历史消息。
 - **tool-calling 循环**：
   1. 组装请求：system（人格 + 规则）+ 历史消息（从 `messages` 取当前 epoch，最近 N 条，超阈值先压缩）+ 用户输入 + 工具定义（按 `Tier` 过滤）与历史 tool 结果；
@@ -872,6 +877,7 @@ CREATE TABLE extensions (               -- MCP 扩展（011）
   - `GET /logs?level=&limit=`（内存环形缓冲最近 N 条）、`POST /events/ticket`、`GET /events?ticket=`（SSE）【已实现】。SSE 事件：`ready`（建流）、`status`（周期状态快照）、`log`（实时日志）、`message`（总线 `message.inbound`/`message.outbound` 摘要）、`usage`（落库用量摘要）、`session`（`action=reset|stopped|deleted`），其余总线 topic 按原名转发。
   - `POST /debug/chat`（不经过 QQ 直接跑一轮会话，自测用）【已实现】
   - `GET /config`（生效配置 + 来源标记 `Sources`/`Locked`/`Dynamic` + 启动警告，密钥脱敏 `****`）、`PATCH /settings`（body `{set:{key:rawJSON},unset:[key]}`；白名单校验后单事务写 SQLite settings 并原子热发布；`"****"` 忽略、JSON null 等同 unset；文件/env 锁定键返回 400 + `locked_by`/`key`；修改 `channels.N.*` 时自动热启停/重启对应通道）【已实现】
+  - `GET /providers`（提供方列表、默认提供方与模型、来源/锁定标记，密钥脱敏）、`POST /providers`（新增 `{name,type,base_url,api_key,models}`）、`PATCH /providers/:name`（修改，锁定字段拒绝）、`DELETE /providers/:name`（默认提供方不可删除）、`POST /providers/:name/test`（按当前配置探测连通性与模型数）【已实现】
   - `GET /channels`（运行态 + 通道相对 `sources`/`locked`）、`PATCH /channels/:id`（`enabled/app_id/app_secret/streaming/text_chunk_limit/owners/access.*`，严格 JSON，`app_secret="****"` 忽略）、`POST /channels/:id/restart`【已实现】
   - `GET /sessions`（含 pending/running/busy）、`GET /sessions/:id/messages?limit=`、`POST /sessions/:id/reset`、`POST /sessions/:id/stop`、`DELETE /sessions/:id`（停止在途回合并等待队列排空，超时 409；删除转录与缓存后发布 session 事件）【已实现】
   - `GET /persona`（文件清单 + C2C/群组装预览）、`GET /persona/file?path=`、`PUT /persona`（`{path,content}`，≤512KB，接受 `direct.md`/`group.md`/`sticker-levels.md`/`lessons/<name>.md`/`worldbook/<name>.md`）、`DELETE /persona/file?path=`（仅 lessons 与 worldbook）【已实现】
@@ -930,6 +936,7 @@ CREATE TABLE extensions (               -- MCP 扩展（011）
 | 日志 | 实时 SSE 日志（ticket 鉴权、级别筛选、检索、复制） | 已实现 |
 | 调试对话 | 不经过 QQ 直接发一轮对话自测（`POST /debug/chat`） | 已实现 |
 | 接入绑定 | QQ 二维码扫码绑定/刷新/解绑、连接状态；通道配置（流式、分段、通道重启等） | 已实现 |
+| 模型接入 | 新增/编辑/删除/测试 LLM 提供方（`openai-compatible` / `anthropic-compatible`），切换默认提供方与默认模型；改动即时生效，文件/env 锁定字段只读 | 已实现 |
 | 设置 | 模型/Provider、智能体与上下文（工具轮数、超时、队列、历史、流式节流、展示思考过程、发言模式、压缩参数、上下文窗口）、功能开关（记忆/巩固/媒体）、语音合成 TTS、主动搭话参数；文件/env 来源字段只读 | 已实现 |
 | 人格 | `direct.md`/`group.md`/`sticker-levels.md`/lessons/worldbook 新建、编辑、删除与提示词预览 | 已实现 |
 | 群规则 | 唤醒词三表、静默窗口四值、访问控制（owners/黑白名单）、群节奏档 | 已实现 |
@@ -960,6 +967,13 @@ llm:
       base_url: https://api.deepseek.com/v1
       api_key: ${DEEPSEEK_API_KEY}
       models: [deepseek-chat, deepseek-reasoner]
+    # 其他可选 type：anthropic-compatible（Anthropic Messages 兼容，填 base_url；
+    # 也可在管理台「模型接入」页面新增/修改，无需编辑本文件）。
+    # anthropic:
+    #   type: anthropic-compatible
+    #   base_url: ${ANTHROPIC_BASE_URL:-https://api.anthropic.com}
+    #   api_key: ${ANTHROPIC_API_KEY:-}
+    #   models: [claude-sonnet-4-5]
 agent:
   max_tool_iterations: 8
   processing_timeout: 30m

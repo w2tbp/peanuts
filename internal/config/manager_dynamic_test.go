@@ -113,6 +113,8 @@ func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
 		"memory.consolidate.enabled",
 		"memory.consolidate.schedule",
 		"media.enabled",
+		"agent.show_reasoning",
+		"tools.qq_send.mode",
 		"tts.enabled",
 		"tts.format",
 		"tts.max_chars",

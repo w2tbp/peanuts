@@ -65,7 +65,11 @@ type RunRequest struct {
 	// Proactive marks a scheduler-initiated turn: the synthetic user prompt is
 	// not persisted, only qq_send is exposed, plain text is not persisted as a
 	// reply, and successfully sent texts are collected in RunResult.Delivered.
-	Proactive     bool
+	Proactive bool
+	// RequireTool marks qq_send tool-only mode: plain assistant text is not
+	// sent by the channel, and qq_send deliveries become the persisted
+	// assistant transcript instead of the final plain text.
+	RequireTool   bool
 	ProactiveHint string
 }
 
@@ -589,7 +593,11 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	res.Reasoning = reasoningBuf.String()
 	res.Delivered = delivered
 
-	if !stopped && runErr == nil && finalText != "" && r.sessions != nil && !req.Proactive {
+	persisted := finalText
+	if req.RequireTool {
+		persisted = strings.Join(delivered, "\n")
+	}
+	if !stopped && runErr == nil && persisted != "" && r.sessions != nil && !req.Proactive {
 		if _, err := r.sessions.AppendMessage(ctx, session.Message{
 			ChannelID:  sess.ChannelID,
 			SessionID:  sess.ID,
@@ -597,7 +605,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 			Role:       "assistant",
 			SenderID:   "assistant",
 			SenderName: "peanuts",
-			Content:    finalText,
+			Content:    persisted,
 		}); err != nil {
 			r.log.Warn("persist assistant message failed", "session", sess.ID, "err", err)
 		}
@@ -698,7 +706,7 @@ func (r *Runtime) execTool(ctx context.Context, req RunRequest, call ToolCall, p
 			if out.Kind == channel.OutKindMedia && out.Media != nil && mediaSent != nil {
 				*mediaSent++
 			}
-			if req.Proactive && delivered != nil {
+			if (req.Proactive || req.RequireTool) && delivered != nil {
 				if summary := deliveredSummary(out); summary != "" {
 					*delivered = append(*delivered, summary)
 				}
@@ -1106,6 +1114,9 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 		}
 		b.WriteString("这是一次主动搭话机会：如果你想开口，请调用 qq_send 发送消息（一次调用一条，可发文本、媒体或图文卡片）；如果不想打扰对方，就保持沉默。\n")
 		b.WriteString("当前只有 qq_send 可用；直接输出的普通文本不会发送给用户。")
+	} else if req.RequireTool {
+		b.WriteString("\n[发言方式]\n")
+		b.WriteString("本轮必须通过 qq_send 工具发送回复：直接输出的普通文本不会发送给用户。可以先调用其他工具查询，再用 qq_send 发言，一次调用发送一条消息。")
 	}
 	return b.String()
 }

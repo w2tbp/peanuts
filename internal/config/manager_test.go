@@ -56,6 +56,9 @@ func TestLoadDefaultsAndSources(t *testing.T) {
 	if !cfg.Tools.SendFile.RestrictPaths || cfg.Tools.SendFile.MaxFiles != 4 {
 		t.Errorf("send_file defaults: %+v", cfg.Tools.SendFile)
 	}
+	if cfg.Tools.QQSend.Mode != "auto" {
+		t.Errorf("qq_send defaults: %+v", cfg.Tools.QQSend)
+	}
 	if cfg.Tools.AskQuestion.Timeout.D() != 5*time.Minute || cfg.Tools.Approval.TTL.D() != 5*time.Minute {
 		t.Errorf("interaction timeouts: ask=%v approval=%v", cfg.Tools.AskQuestion.Timeout, cfg.Tools.Approval.TTL)
 	}
@@ -253,6 +256,7 @@ func TestValidationErrors(t *testing.T) {
 		{"missing consolidate schedule", baseYAML + "\nmemory:\n  consolidate:\n    enabled: true\n    schedule: \"\"\n", "memory.consolidate.schedule"},
 		{"bad compression", baseYAML + "\nagent:\n  context:\n    compress_at_ratio: 1.5\n", "compress_at_ratio"},
 		{"zero ask timeout", baseYAML + "\ntools:\n  ask_question:\n    timeout: 0s\n", "ask_question.timeout"},
+		{"bad qq_send mode", baseYAML + "\ntools:\n  qq_send:\n    mode: bogus\n", "tools.qq_send.mode"},
 		{"zero approval ttl", baseYAML + "\ntools:\n  approval:\n    ttl: 0s\n", "approval.ttl"},
 		{"bad schedule threshold", baseYAML + "\nschedule:\n  threshold: 0\n", "schedule.threshold"},
 		{"negative schedule cooldown", baseYAML + "\nschedule:\n  cooldown_minutes: -1\n", "schedule.cooldown_minutes"},

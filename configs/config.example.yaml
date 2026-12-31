@@ -127,6 +127,8 @@ stickers:
   dir: data/stickers        # 仅梗图目录；档位见 rules.sticker_level
 
 tools:
+  qq_send:
+    mode: auto             # auto = 最终纯文本自动发送（qq_send 仍可用于引用/卡片/分段）；tool = 必须调用 qq_send，直接输出的纯文本不发送
   send_file:
     restrict_paths: true
     extra_roots: []

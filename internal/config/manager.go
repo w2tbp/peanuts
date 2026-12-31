@@ -72,6 +72,7 @@ var dynamicExact = map[string]bool{
 	"schedule.quiet_start":              true,
 	"schedule.quiet_end":                true,
 	"schedule.goodnight_minutes":        true,
+	"tools.qq_send.mode":                true,
 }
 
 var dynamicChannelRe = regexp.MustCompile(
@@ -654,6 +655,11 @@ func validate(c *Config) (warnings []string, err error) {
 		return nil, fmt.Errorf("config: schedule.goodnight_minutes must be >= 0")
 	}
 
+	switch c.Tools.QQSend.Mode {
+	case "auto", "tool":
+	default:
+		return nil, fmt.Errorf("config: tools.qq_send.mode %q must be auto|tool", c.Tools.QQSend.Mode)
+	}
 	if c.Tools.SendFile.MaxFiles < 1 {
 		return nil, fmt.Errorf("config: tools.send_file.max_files must be >= 1")
 	}

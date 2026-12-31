@@ -259,7 +259,8 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 	}
 	sid := sess.ID
 	showReasoning := a.showReasoning()
-	useStream := a.streamingEnabled(cr, ev.Scope)
+	requireTool := a.requireToolReply()
+	useStream := !requireTool && a.streamingEnabled(cr, ev.Scope)
 	streamKey := ""
 	if useStream {
 		streamKey = fmt.Sprintf("%s:%s:%d", cr.id, sid, a.streamSeq.Add(1))
@@ -287,6 +288,7 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			MsgIdx:      ev.MsgIdx,
 			Attachments: ev.Attachments,
 			Stream:      useStream,
+			RequireTool: requireTool,
 		}, sinkArg)
 		if a.memoryMgr != nil {
 			a.memoryMgr.EnqueueBackfill(sid)
@@ -301,6 +303,12 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			a.log.Warn("agent turn failed", "channel", cr.id, "session", sid, "err", err)
 			if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, agent.FriendlyError(err)); rerr != nil {
 				a.log.Warn("send error reply failed", "channel", cr.id, "err", rerr)
+			}
+			return nil
+		}
+		if requireTool {
+			if sink != nil {
+				sink.Abort()
 			}
 			return nil
 		}
@@ -453,6 +461,10 @@ func (a *App) streamingEnabled(cr *channelRuntime, scope channel.Scope) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) requireToolReply() bool {
+	return a.cfgMgr.Current().Config().Tools.QQSend.Mode == "tool"
 }
 
 func (a *App) showReasoning() bool {

@@ -18,6 +18,7 @@ const KEYS = [
   'agent.context.compress_at_ratio',
   'agent.context.keep_recent',
   'agent.context.window_tokens',
+  'tools.qq_send.mode',
   'memory.enabled',
   'memory.consolidate.enabled',
   'memory.consolidate.schedule',
@@ -66,6 +67,11 @@ const TRIMMED_KEYS = new Set<SettingKey>([
   'tts.voice',
 ])
 
+const qqSendOptions = [
+  { label: '纯文本自动发送（auto）', value: 'auto' },
+  { label: '必须调用 qq_send（tool）', value: 'tool' },
+]
+
 const formatOptions = [
   { label: 'MP3 (audio/mpeg)', value: 'mp3' },
   { label: 'Opus (audio/ogg)', value: 'opus' },
@@ -97,6 +103,7 @@ function draftFrom(v: ConfigView): Record<string, any> {
     'agent.context.compress_at_ratio': asNumber(getPath(c, 'agent.context.compress_at_ratio')),
     'agent.context.keep_recent': asNumber(getPath(c, 'agent.context.keep_recent')),
     'agent.context.window_tokens': asNumber(getPath(c, 'agent.context.window_tokens')),
+    'tools.qq_send.mode': asString(getPath(c, 'tools.qq_send.mode')),
     'memory.enabled': asBool(getPath(c, 'memory.enabled')),
     'memory.consolidate.enabled': asBool(getPath(c, 'memory.consolidate.enabled')),
     'memory.consolidate.schedule': asString(getPath(c, 'memory.consolidate.schedule')),
@@ -399,6 +406,21 @@ async function resetKey(key: string) {
           @reset="resetKey('agent.show_reasoning')"
         >
           <n-switch v-model:value="draft['agent.show_reasoning']" :disabled="locked('agent.show_reasoning')" />
+        </SettingField>
+        <SettingField
+          label="发言模式"
+          hint="auto：模型最终输出的纯文本自动发送，qq_send 仍用于引用/卡片/分段；tool：必须调用 qq_send 发言，直接输出的纯文本不发送（工具模式下不流式输出）。"
+          :source="source('tools.qq_send.mode')"
+          :locked-by="lockedBy('tools.qq_send.mode')"
+          :resettable="canReset('tools.qq_send.mode')"
+          :resetting="resettingKey === 'tools.qq_send.mode'"
+          @reset="resetKey('tools.qq_send.mode')"
+        >
+          <n-select
+            v-model:value="draft['tools.qq_send.mode']"
+            :options="qqSendOptions"
+            :disabled="locked('tools.qq_send.mode')"
+          />
         </SettingField>
         <SettingField
           label="压缩触发比例"

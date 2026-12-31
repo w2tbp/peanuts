@@ -1640,3 +1640,58 @@ func TestRuntimeProactiveSilenceSkipsDelivery(t *testing.T) {
 		t.Fatalf("transcript rows = %+v", msgs)
 	}
 }
+
+func TestRuntimeRequireToolPersistsDeliveredAndDropsPlainText(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	sess, _ := db.GetOrCreateSession(ctx, "qq-main", channel.ScopeC2C, "u1")
+	reg := tool.NewRegistry()
+	reg.Register(tool.QQSend{})
+
+	p := &fakeProvider{name: "fake", script: []chatFunc{
+		reply(
+			agent.Chunk{ToolCall: &agent.ToolCallDelta{Index: 0, ID: "call_send", Name: "qq_send", Arguments: `{"content":"工具回复"}`}},
+			agent.Chunk{Done: true, Finish: "tool_calls", Usage: &agent.Usage{InputTokens: 5, OutputTokens: 2}},
+		),
+		reply(
+			agent.Chunk{DeltaText: "这段普通文本不该被持久化"},
+			agent.Chunk{Done: true, Finish: "stop", Usage: &agent.Usage{InputTokens: 20, OutputTokens: 8}},
+		),
+	}}
+	deliv := &fakeDeliverer{}
+	rt := agent.NewRuntime(agent.RuntimeOptions{
+		Provider: p, DefaultModel: "m", Sessions: db, Tools: reg, Deliverer: deliv,
+		Persona:      fakePersona{prompt: persona.Prompt{System: "你是测试人格"}},
+		HistoryLimit: 10, MaxToolIterations: 3, ProcessingTimeout: time.Minute, Logger: discard(),
+	})
+
+	res, err := rt.Run(ctx, agent.RunRequest{
+		Session: sess, SenderID: "u1", SenderName: "小明", Tier: auth.TierMember,
+		Text: "必须用工具", RequireTool: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Delivered) != 1 || res.Delivered[0] != "工具回复" {
+		t.Fatalf("delivered = %+v", res.Delivered)
+	}
+	if len(deliv.sent) != 1 || deliv.sent[0].Text != "工具回复" {
+		t.Fatalf("outbound = %+v", deliv.sent)
+	}
+	reqs := p.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("chat calls = %d", len(reqs))
+	}
+	sys := reqs[0].Messages[0].Content
+	if !strings.Contains(sys, "[发言方式]") || !strings.Contains(sys, "必须通过 qq_send") {
+		t.Fatalf("system prompt missing tool-only instruction: %q", sys)
+	}
+	msgs, err := db.RecentMessages(ctx, sess.ID, sess.Epoch, 10)
+	if err != nil {
+		t.Fatalf("transcript: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Role != "user" || msgs[0].Content != "必须用工具" ||
+		msgs[1].Role != "assistant" || msgs[1].Content != "工具回复" {
+		t.Fatalf("transcript = %+v", msgs)
+	}
+}

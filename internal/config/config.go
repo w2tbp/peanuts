@@ -162,9 +162,17 @@ type StickersConfig struct {
 }
 
 type ToolsConfig struct {
+	QQSend      QQSendConfig      `yaml:"qq_send"`
 	SendFile    SendFileConfig    `yaml:"send_file"`
 	AskQuestion AskQuestionConfig `yaml:"ask_question"`
 	Approval    ApprovalConfig    `yaml:"approval"`
+}
+
+// QQSendConfig controls how the model speaks in normal turns: "auto" sends
+// the final plain-text reply automatically (qq_send stays available for
+// quotes/cards/splits); "tool" requires qq_send and drops plain-text replies.
+type QQSendConfig struct {
+	Mode string `yaml:"mode"`
 }
 
 type SendFileConfig struct {
@@ -238,6 +246,7 @@ func Defaults() Config {
 		TTS:      TTSConfig{Enabled: false, Provider: "", Model: "tts-1", Voice: "alloy", Format: "mp3", Speed: 1.0, MaxChars: 500},
 		Stickers: StickersConfig{Dir: "data/stickers"},
 		Tools: ToolsConfig{
+			QQSend:      QQSendConfig{Mode: "auto"},
 			SendFile:    SendFileConfig{RestrictPaths: true, ExtraRoots: []string{}, MaxFiles: 4},
 			AskQuestion: AskQuestionConfig{Timeout: Duration(5 * time.Minute)},
 			Approval:    ApprovalConfig{TTL: Duration(5 * time.Minute)},

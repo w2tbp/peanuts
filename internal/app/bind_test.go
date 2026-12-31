@@ -321,7 +321,7 @@ func TestQRBindHotActivationAndPersistence(t *testing.T) {
 	a := openBindApp(t, dir, rec, qr.srv.URL)
 
 	// Unbound state before Run.
-	st := a.BindState()
+	st := a.BindState("")
 	if st.Phase != "idle" || st.Bound || st.ChannelID != "qq-main" || st.LockedBy != "" {
 		t.Fatalf("initial bind state = %+v", st)
 	}
@@ -339,7 +339,7 @@ func TestQRBindHotActivationAndPersistence(t *testing.T) {
 	run := startRunning(t, a)
 
 	// Start is idempotent while waiting.
-	st, err := a.StartBind(context.Background())
+	st, err := a.StartBind(context.Background(), "")
 	if err != nil {
 		t.Fatalf("StartBind: %v", err)
 	}
@@ -350,7 +350,7 @@ func TestQRBindHotActivationAndPersistence(t *testing.T) {
 		t.Fatal("waiting state missing issued_at")
 	}
 	issued := *st.IssuedAt
-	st2, err := a.StartBind(context.Background())
+	st2, err := a.StartBind(context.Background(), "")
 	if err != nil {
 		t.Fatalf("StartBind again: %v", err)
 	}
@@ -363,7 +363,7 @@ func TestQRBindHotActivationAndPersistence(t *testing.T) {
 
 	// Poll completes -> persisted, snapshot updated, channel hot-started.
 	waitFor(t, 3*time.Second, "channel bound", func() bool {
-		s := a.BindState()
+		s := a.BindState("")
 		return s.Phase == "bound" && s.Bound && s.AppID == "200200"
 	})
 	created := waitAdapter(t, rec)
@@ -395,7 +395,7 @@ func TestQRBindHotActivationAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings: %v", err)
 	}
-	if string(settings["channels.0.app_id"]) != `"200200"` || string(settings["channels.0.app_secret"]) != `"sec-abc"` {
+	if string(settings["channels.qq-main.app_id"]) != `"200200"` || string(settings["channels.qq-main.app_secret"]) != `"sec-abc"` {
 		t.Fatalf("stored settings = %v", settings)
 	}
 	if len(settings) != 2 {
@@ -408,7 +408,7 @@ func TestQRBindHotActivationAndPersistence(t *testing.T) {
 	rec2 := newAdapterRecorder()
 	a2 := openBindApp(t, dir, rec2, qr.srv.URL)
 	defer a2.Close()
-	if st := a2.BindState(); st.Phase != "bound" || !st.Bound || st.AppID != "200200" {
+	if st := a2.BindState(""); st.Phase != "bound" || !st.Bound || st.AppID != "200200" {
 		t.Fatalf("bind state after restart = %+v", st)
 	}
 	if hasWarningContaining(a2.Warnings(), "扫码绑定") {
@@ -437,7 +437,7 @@ func TestQRBindExpiresAndRefreshes(t *testing.T) {
 	a := openBindApp(t, dir, rec, qr.srv.URL)
 	startRunning(t, a)
 
-	st, err := a.StartBind(context.Background())
+	st, err := a.StartBind(context.Background(), "")
 	if err != nil {
 		t.Fatalf("StartBind: %v", err)
 	}
@@ -445,7 +445,7 @@ func TestQRBindExpiresAndRefreshes(t *testing.T) {
 		t.Fatalf("initial URL = %q", st.URL)
 	}
 	waitFor(t, 3*time.Second, "bind completed after expiry refresh", func() bool {
-		s := a.BindState()
+		s := a.BindState("")
 		return s.Phase == "bound" && s.AppID == "300300"
 	})
 	if qr.createCount() != 2 {
@@ -468,11 +468,11 @@ func TestQRBindRefreshAndUnbindWaiting(t *testing.T) {
 	a := openBindApp(t, dir, rec, qr.srv.URL)
 	startRunning(t, a)
 
-	if _, err := a.StartBind(context.Background()); err != nil {
+	if _, err := a.StartBind(context.Background(), ""); err != nil {
 		t.Fatalf("StartBind: %v", err)
 	}
-	st1 := a.BindState()
-	st2, err := a.RefreshBind(context.Background())
+	st1 := a.BindState("")
+	st2, err := a.RefreshBind(context.Background(), "")
 	if err != nil {
 		t.Fatalf("RefreshBind: %v", err)
 	}
@@ -484,7 +484,7 @@ func TestQRBindRefreshAndUnbindWaiting(t *testing.T) {
 	}
 
 	// Unbind while a task is waiting cancels it and returns to idle.
-	st, err := a.Unbind(context.Background())
+	st, err := a.Unbind(context.Background(), "")
 	if err != nil {
 		t.Fatalf("Unbind: %v", err)
 	}
@@ -502,17 +502,17 @@ func TestQRBindLockedByConfigFile(t *testing.T) {
 	a := openBindApp(t, dir, rec, qr.srv.URL)
 	defer a.Close()
 
-	st := a.BindState()
+	st := a.BindState("")
 	if st.Phase != "bound" || !st.Bound || st.AppID != "1001" || st.LockedBy != "file" {
 		t.Fatalf("locked bind state = %+v", st)
 	}
-	if _, err := a.StartBind(context.Background()); err == nil || !strings.Contains(err.Error(), "锁定") {
+	if _, err := a.StartBind(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "锁定") {
 		t.Fatalf("StartBind on locked creds err = %v", err)
 	}
-	if _, err := a.RefreshBind(context.Background()); err == nil || !strings.Contains(err.Error(), "锁定") {
+	if _, err := a.RefreshBind(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "锁定") {
 		t.Fatalf("RefreshBind on locked creds err = %v", err)
 	}
-	if _, err := a.Unbind(context.Background()); err == nil || !strings.Contains(err.Error(), "锁定") {
+	if _, err := a.Unbind(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "锁定") {
 		t.Fatalf("Unbind on locked creds err = %v", err)
 	}
 	if qr.createCount() != 0 {
@@ -543,17 +543,17 @@ channels: []
 	a := openBindApp(t, dir, rec, qr.srv.URL)
 	defer a.Close()
 
-	st := a.BindState()
+	st := a.BindState("")
 	if st.Phase != "unavailable" || st.Reason == "" {
 		t.Fatalf("state = %+v", st)
 	}
-	if _, err := a.StartBind(context.Background()); err == nil {
+	if _, err := a.StartBind(context.Background(), ""); err == nil {
 		t.Fatal("StartBind should fail without channel")
 	}
-	if _, err := a.RefreshBind(context.Background()); err == nil {
+	if _, err := a.RefreshBind(context.Background(), ""); err == nil {
 		t.Fatal("RefreshBind should fail without channel")
 	}
-	if _, err := a.Unbind(context.Background()); err == nil {
+	if _, err := a.Unbind(context.Background(), ""); err == nil {
 		t.Fatal("Unbind should fail without channel")
 	}
 }
@@ -569,10 +569,10 @@ func TestUnbindAfterBindStopsChannelAndClearsSettings(t *testing.T) {
 	a := openBindApp(t, dir, rec, qr.srv.URL)
 	run := startRunning(t, a)
 
-	if _, err := a.StartBind(context.Background()); err != nil {
+	if _, err := a.StartBind(context.Background(), ""); err != nil {
 		t.Fatalf("StartBind: %v", err)
 	}
-	waitFor(t, 3*time.Second, "bound", func() bool { return a.BindState().Bound })
+	waitFor(t, 3*time.Second, "bound", func() bool { return a.BindState("").Bound })
 	created := waitAdapter(t, rec)
 	select {
 	case <-created.adapter.started:
@@ -580,7 +580,7 @@ func TestUnbindAfterBindStopsChannelAndClearsSettings(t *testing.T) {
 		t.Fatal("adapter did not start")
 	}
 
-	st, err := a.Unbind(context.Background())
+	st, err := a.Unbind(context.Background(), "")
 	if err != nil {
 		t.Fatalf("Unbind: %v", err)
 	}

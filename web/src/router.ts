@@ -6,6 +6,7 @@ import OverviewView from './views/OverviewView.vue'
 import LogsView from './views/LogsView.vue'
 import DebugView from './views/DebugView.vue'
 import BindView from './views/BindView.vue'
+import BotsView from './views/BotsView.vue'
 import RulesView from './views/RulesView.vue'
 import PersonaView from './views/PersonaView.vue'
 import MemoryView from './views/MemoryView.vue'
@@ -27,6 +28,7 @@ const router = createRouter({
       component: ShellLayout,
       children: [
         { path: '', name: 'overview', component: OverviewView, meta: { title: '概览' } },
+        { path: 'bots', name: 'bots', component: BotsView, meta: { title: '机器人' } },
         { path: 'bind', name: 'bind', component: BindView, meta: { title: '接入绑定' } },
         { path: 'rules', name: 'rules', component: RulesView, meta: { title: '群规则' } },
         { path: 'persona', name: 'persona', component: PersonaView, meta: { title: '人格' } },

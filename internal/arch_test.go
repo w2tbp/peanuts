@@ -13,6 +13,18 @@ import (
 	"testing"
 )
 
+// serverSymbols are net/http symbols that may only appear in internal/server.
+var serverSymbols = map[string]bool{
+	"Handler":           true,
+	"HandlerFunc":       true,
+	"ServeMux":          true,
+	"Serve":             true,
+	"ServeTLS":          true,
+	"ListenAndServe":    true,
+	"ListenAndServeTLS": true,
+	"ResponseWriter":    true,
+}
+
 // TestArchitectureHardRules enforces the three hard rules declared in AGENTS.md.
 func TestArchitectureHardRules(t *testing.T) {
 	_, file, _, ok := runtime.Caller(0)
@@ -44,19 +56,29 @@ func TestArchitectureHardRules(t *testing.T) {
 		}
 		rel = filepath.ToSlash(rel)
 
-		src, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		f, err := parser.ParseFile(fset, path, src, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
 		inStorage := strings.HasPrefix(rel, "internal/storage/")
 		inServer := strings.HasPrefix(rel, "internal/server/")
 		inApp := strings.HasPrefix(rel, "internal/app/")
 		inQQ := strings.HasPrefix(rel, "internal/channel/qqofficial/")
 
+		// Files in internal/server need only their imports; all other files are
+		// parsed once with the full AST for the net/http symbol check.
+		mode := parser.Mode(0)
+		if inServer {
+			mode = parser.ImportsOnly
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		f, err := parser.ParseFile(fset, path, src, mode)
+		if err != nil {
+			return err
+		}
+		// Resolve the actual local name of "net/http" so aliased imports are
+		// covered by the selector check below.
+		httpNames := map[string]bool{}
+		dotHTTP := false
 		for _, imp := range f.Imports {
 			p, err := strconv.Unquote(imp.Path.Value)
 			if err != nil {
@@ -68,28 +90,40 @@ func TestArchitectureHardRules(t *testing.T) {
 			if strings.HasPrefix(p, "peanuts/internal/channel/qqofficial") && !inApp && !inQQ {
 				qqViolations = append(qqViolations, rel)
 			}
+			if p != "net/http" || inServer {
+				continue
+			}
+			name := "http"
+			if imp.Name != nil {
+				name = imp.Name.Name
+			}
+			switch name {
+			case ".":
+				dotHTTP = true
+			case "_":
+			default:
+				httpNames[name] = true
+			}
 		}
 
 		if inServer {
 			return nil
 		}
-		af, err := parser.ParseFile(fset, path, src, 0)
-		if err != nil {
-			return err
+		// A dot import hides the package qualifier entirely; reject it outright
+		// rather than guessing which unqualified identifiers are server symbols.
+		if dotHTTP {
+			httpViolations = append(httpViolations, rel+": dot-import net/http")
 		}
-		ast.Inspect(af, func(n ast.Node) bool {
+		ast.Inspect(f, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
 			ident, ok := sel.X.(*ast.Ident)
-			if !ok || ident.Name != "http" {
+			if !ok || !httpNames[ident.Name] || !serverSymbols[sel.Sel.Name] {
 				return true
 			}
-			switch sel.Sel.Name {
-			case "Handler", "Serve", "ListenAndServe", "ResponseWriter":
-				httpViolations = append(httpViolations, rel+": http."+sel.Sel.Name)
-			}
+			httpViolations = append(httpViolations, rel+": "+ident.Name+"."+sel.Sel.Name)
 			return true
 		})
 		return nil

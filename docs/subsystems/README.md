@@ -17,12 +17,12 @@
 | 子系统 | 覆盖范围 | 契约文档 | 状态 |
 | :--- | :--- | :--- | :--- |
 | 项目总览与运维 | 定位/非目标、技术选型、总体架构、数据目录、部署预算、里程碑、质量门禁、风险决策 | [overview.md](overview.md) | 已建立 |
-| 配置与热更新 | `internal/config`、SQLite `settings`、文件/env 锁定 | [config-and-settings.md](config-and-settings.md) | 已建立 |
-| QQ 通道与投递 | `internal/channel`、`qqofficial`、锚点/流式/退避、绑定 | [channel-qq.md](channel-qq.md) | 已建立 |
+| 配置与热更新 | `internal/config`、SQLite `settings`、`bots.<id>` 目录与 ID 键迁移、文件/env 锁定 | [config-and-settings.md](config-and-settings.md) | 已建立 |
+| QQ 通道与投递 | `internal/channel`、`qqofficial`、锚点/流式/退避、按通道扫码绑定 | [channel-qq.md](channel-qq.md) | 已建立 |
 | 推理与多平台模型 | `internal/agent`、Provider 工厂、`Manager`、思考折叠、上下文压缩 | [agent-runtime.md](agent-runtime.md) | 已建立 |
 | 工具、权限与命令 | `internal/tool`、`internal/auth`、`internal/command`、`internal/interaction`、`qq_send` | [tools-and-commands.md](tools-and-commands.md) | 已建立 |
 | 管线与会话调度 | `internal/pipeline`、`session`、`schedule`、空闲回收、优雅退出 | [session-and-pipeline.md](session-and-pipeline.md) | 已建立 |
-| 人格、世界书与记忆 | `internal/persona`、`memory`、`sticker` | [persona-and-memory.md](persona-and-memory.md) | 已建立 |
+| 人格、世界书与记忆 | `internal/persona`、`memory`、`sticker`、per-bot 人格路由 | [persona-and-memory.md](persona-and-memory.md) | 已建立 |
 | 媒体、TTS 与扩展 | `internal/media`、`tts`、`extension`（MCP） | [media-tts-mcp.md](media-tts-mcp.md) | 已建立 |
 | 管理台与事件总线 | `internal/server`、`kernel`、`app/admin*`、`web/` | [admin-and-bus.md](admin-and-bus.md) | 已建立 |
 | 存储与备份 | `internal/storage`、SQLite 迁移与表结构、`internal/backup` | [storage.md](storage.md) | 已建立 |

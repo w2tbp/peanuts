@@ -47,6 +47,27 @@ const stickerOptions = [
   { label: 'active · 活跃', value: 'active' },
 ]
 
+interface RuleOverrideField {
+  field: string
+  global: string
+  label: string
+  hint: string
+  kind: 'bool' | 'list' | 'number' | 'sticker'
+}
+
+// Per-bot rule overrides: an unset key inherits the global rules value.
+const ruleOverrideFields: RuleOverrideField[] = [
+  { field: 'rules.wake.enabled', global: 'wake.enabled', label: '启用唤醒词（专属）', hint: '覆盖全局唤醒开关；未设置时继承全局。', kind: 'bool' },
+  { field: 'rules.wake.strong', global: 'wake.strong', label: '强唤醒词（专属）', hint: '每行一个；覆盖全局强唤醒词。', kind: 'list' },
+  { field: 'rules.wake.weak', global: 'wake.weak', label: '弱唤醒词（专属）', hint: '每行一个；覆盖全局弱唤醒词。', kind: 'list' },
+  { field: 'rules.wake.excludes', global: 'wake.excludes', label: '排除词（专属）', hint: '每行一个；覆盖全局排除词。', kind: 'list' },
+  { field: 'rules.quiet_window.idle_ms', global: 'quiet_window.idle_ms', label: '空闲等待（专属）', hint: '单位毫秒；覆盖全局安静窗口。', kind: 'number' },
+  { field: 'rules.quiet_window.empty_shell_ms', global: 'quiet_window.empty_shell_ms', label: '空壳等待（专属）', hint: '单位毫秒；覆盖全局安静窗口。', kind: 'number' },
+  { field: 'rules.quiet_window.max_wait_ms', global: 'quiet_window.max_wait_ms', label: '最长等待（专属）', hint: '单位毫秒；覆盖全局安静窗口。', kind: 'number' },
+  { field: 'rules.quiet_window.max_fragments', global: 'quiet_window.max_fragments', label: '最多合并片段（专属）', hint: '覆盖全局消息合并片段数。', kind: 'number' },
+  { field: 'rules.sticker_level', global: 'sticker_level', label: '梗图档位（专属）', hint: '覆盖全局梗图积极度。', kind: 'sticker' },
+]
+
 const channelFields: ChannelField[] = [
   { field: 'owners', label: '主人（owners）', hint: '每行一个 openid；为空时不会有人拥有 owner 档位。', kind: 'list', placeholder: '每行一个 openid' },
   { field: 'access.c2c_mode', label: '私聊访问模式', hint: 'open 公开 / allowlist 白名单 / disabled 禁用。', kind: 'mode' },
@@ -67,7 +88,22 @@ const resettingKey = ref('')
 const error = ref('')
 
 function chKey(ch: RulesChannelView, field: string): string {
-  return `channels.${ch.index}.${field}`
+  return `channels.${ch.id}.${field}`
+}
+
+function overrideValue(ch: RulesChannelView, f: RuleOverrideField, globals: Record<string, any>): any {
+  const raw = getPath(ch.rules, f.global)
+  if (raw === undefined) return globals['rules.' + f.global]
+  switch (f.kind) {
+    case 'bool': return asBool(raw)
+    case 'list': return asList(raw)
+    case 'number': return asNumber(raw)
+    default: return asString(raw)
+  }
+}
+
+function isNumericKey(key: string): boolean {
+  return NUMERIC_KEYS.has(key) || ruleOverrideFields.some((f) => f.kind === 'number' && key.endsWith('.' + f.field))
 }
 
 function draftFrom(v: RulesView): Record<string, any> {
@@ -83,7 +119,7 @@ function draftFrom(v: RulesView): Record<string, any> {
     'rules.sticker_level': asString(getPath(v.rules, 'sticker_level')),
   }
   for (const ch of v.channels ?? []) {
-    const prefix = `channels.${ch.index}.`
+    const prefix = `channels.${ch.id}.`
     d[prefix + 'owners'] = asList(ch.owners)
     const access = ch.access ?? {}
     d[prefix + 'access.c2c_mode'] = asString(access.c2c_mode)
@@ -92,6 +128,7 @@ function draftFrom(v: RulesView): Record<string, any> {
     d[prefix + 'access.group_mode'] = asString(access.group_mode)
     d[prefix + 'access.group_allow'] = asList(access.group_allow)
     d[prefix + 'access.group_deny'] = asList(access.group_deny)
+    for (const f of ruleOverrideFields) d[chKey(ch, f.field)] = overrideValue(ch, f, d)
   }
   return d
 }
@@ -113,6 +150,7 @@ const allKeys = computed<string[]>(() => {
   const keys: string[] = [...GLOBAL_KEYS]
   for (const ch of view.value?.channels ?? []) {
     for (const f of channelFields) keys.push(chKey(ch, f.field))
+    for (const f of ruleOverrideFields) keys.push(chKey(ch, f.field))
   }
   return keys
 })
@@ -162,7 +200,7 @@ function discard() {
 async function save() {
   if (!view.value || saving.value) return
   for (const key of allKeys.value) {
-    if (!NUMERIC_KEYS.has(key)) continue
+    if (!isNumericKey(key)) continue
     const v = draft.value[key]
     if (v === null || v === undefined || typeof v !== 'number' || !Number.isFinite(v)) {
       message.warning(`请填写有效的数字：${key}`)
@@ -386,7 +424,7 @@ async function resetKey(key: string) {
           <n-tag size="small" :type="ch.enabled ? 'success' : 'default'" :bordered="false">
             {{ ch.enabled ? '已启用' : '已停用' }}
           </n-tag>
-          <span class="muted">channels.{{ ch.index }}</span>
+          <span class="muted">channels.{{ ch.id }}</span>
         </div>
         <div v-if="!ch.owners?.length" class="warning-item" style="margin-bottom: 8px">
           当前通道尚未配置主人（owners），不会有人获得 owner 档位。
@@ -413,6 +451,48 @@ async function resetKey(key: string) {
             v-model="draft[chKey(ch, f.field)]"
             :rows="2"
             :placeholder="f.placeholder"
+            :disabled="locked(chKey(ch, f.field))"
+          />
+        </SettingField>
+
+        <div class="card-title" style="margin-top: 14px">该机器人专属规则</div>
+        <div class="muted" style="margin-bottom: 8px">
+          未设置时继承上方全局规则；修改后才写入 <span class="mono">channels.{{ ch.id }}.rules.*</span>，可用每项右侧的「恢复默认」清除覆盖。
+        </div>
+        <SettingField
+          v-for="f in ruleOverrideFields"
+          :key="f.field"
+          :label="f.label"
+          :hint="f.hint"
+          :source="source(chKey(ch, f.field))"
+          :locked-by="lockedBy(chKey(ch, f.field))"
+          :resettable="canReset(chKey(ch, f.field))"
+          :resetting="resettingKey === chKey(ch, f.field)"
+          @reset="resetKey(chKey(ch, f.field))"
+        >
+          <n-switch
+            v-if="f.kind === 'bool'"
+            v-model:value="draft[chKey(ch, f.field)]"
+            :disabled="locked(chKey(ch, f.field))"
+          />
+          <n-select
+            v-else-if="f.kind === 'sticker'"
+            v-model:value="draft[chKey(ch, f.field)]"
+            :options="stickerOptions"
+            :disabled="locked(chKey(ch, f.field))"
+          />
+          <n-input-number
+            v-else-if="f.kind === 'number'"
+            v-model:value="draft[chKey(ch, f.field)]"
+            :min="0"
+            :show-button="false"
+            :disabled="locked(chKey(ch, f.field))"
+          />
+          <ListInput
+            v-else
+            v-model="draft[chKey(ch, f.field)]"
+            :rows="2"
+            placeholder="每行一个"
             :disabled="locked(chKey(ch, f.field))"
           />
         </SettingField>

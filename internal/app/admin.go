@@ -17,6 +17,7 @@ import (
 	"peanuts/internal/command"
 	"peanuts/internal/config"
 	"peanuts/internal/memory"
+	"peanuts/internal/persona"
 	"peanuts/internal/server"
 	"peanuts/internal/session"
 	"peanuts/internal/storage"
@@ -99,8 +100,8 @@ func splitSources(snap *config.Snapshot) (map[string]string, map[string]string) 
 	return srcs, locked
 }
 
-func channelRelativeSources(snap *config.Snapshot, idx int) (map[string]string, map[string]string) {
-	prefix := fmt.Sprintf("channels.%d.", idx)
+func channelRelativeSources(snap *config.Snapshot, channelID string) (map[string]string, map[string]string) {
+	prefix := "channels." + channelID + "."
 	src := make(map[string]string, len(channelDynamicFields))
 	locked := make(map[string]string)
 	for _, field := range channelDynamicFields {
@@ -149,7 +150,7 @@ func (a *App) Config() server.ConfigView {
 	return server.ConfigView{
 		Config:   raw,
 		Sources:  sources,
-		Dynamic:  config.DynamicKeysFor(len(snap.Config().Channels), snap.Config().LLM.Providers),
+		Dynamic:  config.DynamicKeysFor(config.ChannelIDs(snap.Config()), snap.Config().LLM.Providers),
 		Locked:   locked,
 		Warnings: a.currentWarnings(),
 	}
@@ -165,7 +166,7 @@ func (a *App) Rules() server.RulesView {
 	views := make([]server.RulesChannelView, 0, len(chans))
 	for i, item := range chans {
 		cm := toMap(item)
-		src, lk := channelRelativeSources(snap, i)
+		src, lk := channelRelativeSources(snap, stringField(cm, "id"))
 		owners, _ := cm["owners"].([]any)
 		access := toMap(cm["access"])
 		views = append(views, server.RulesChannelView{
@@ -174,6 +175,7 @@ func (a *App) Rules() server.RulesView {
 			Enabled: boolField(cm, "enabled"),
 			Owners:  toStringList(owners),
 			Access:  access,
+			Rules:   toMap(cm["rules"]),
 			Sources: src,
 			Locked:  lk,
 		})
@@ -182,7 +184,7 @@ func (a *App) Rules() server.RulesView {
 		Rules:    rules,
 		Channels: views,
 		Sources:  sources,
-		Dynamic:  config.DynamicKeysFor(len(snap.Config().Channels), snap.Config().LLM.Providers),
+		Dynamic:  config.DynamicKeysFor(config.ChannelIDs(snap.Config()), snap.Config().LLM.Providers),
 		Locked:   locked,
 	}
 }
@@ -211,20 +213,27 @@ func normalizeStringList(in []string) []string {
 	return out
 }
 
-func channelIndexFromKey(key string) (int, bool) {
-	if !strings.HasPrefix(key, "channels.") {
-		return 0, false
+func channelIDFromKey(key string) (string, bool) {
+	return config.ChannelIDFromKey(key)
+}
+
+// canonicalSettingsKey rewrites the legacy channels.<index>.<field> form to
+// the stable channels.<id>.<field> form. Admin writes are always persisted by
+// ID so renaming or inserting a bot never shifts another bot's settings.
+func (a *App) canonicalSettingsKey(key string) string {
+	id, ok := config.ChannelIDFromKey(key)
+	if !ok {
+		return key
 	}
-	rest := strings.TrimPrefix(key, "channels.")
-	seg := rest
-	if i := strings.IndexByte(rest, '.'); i >= 0 {
-		seg = rest[:i]
-	}
-	idx, err := strconv.Atoi(seg)
+	idx, err := strconv.Atoi(id)
 	if err != nil || idx < 0 {
-		return 0, false
+		return key
 	}
-	return idx, true
+	channels := a.cfgMgr.Current().Config().Channels
+	if idx >= len(channels) {
+		return key
+	}
+	return "channels." + channels[idx].ID + "." + strings.TrimPrefix(key, "channels."+id+".")
 }
 
 // UpdateSettings implements server.ConfigAdmin.
@@ -236,7 +245,7 @@ func (a *App) UpdateSettings(ctx context.Context, req server.SettingsUpdate) (se
 	unsetSeen := make(map[string]bool, len(req.Unset)+1)
 	var unset []string
 	addUnset := func(k string) error {
-		k = strings.TrimSpace(k)
+		k = a.canonicalSettingsKey(strings.TrimSpace(k))
 		if k == "" {
 			return server.NewBadRequest("setting key must not be empty")
 		}
@@ -248,7 +257,7 @@ func (a *App) UpdateSettings(ctx context.Context, req server.SettingsUpdate) (se
 		return nil
 	}
 	for rawKey, rawVal := range req.Set {
-		key := strings.TrimSpace(rawKey)
+		key := a.canonicalSettingsKey(strings.TrimSpace(rawKey))
 		if key == "" {
 			return server.ConfigView{}, server.NewBadRequest("setting key must not be empty")
 		}
@@ -301,29 +310,23 @@ func (a *App) UpdateSettings(ctx context.Context, req server.SettingsUpdate) (se
 	}
 	a.syncTTSTool()
 
-	touched := make(map[int]bool)
+	touched := make(map[string]bool)
 	for k := range set {
-		if idx, ok := channelIndexFromKey(k); ok {
-			touched[idx] = true
+		if id, ok := channelIDFromKey(k); ok {
+			touched[id] = true
 		}
 	}
 	for _, k := range unset {
-		if idx, ok := channelIndexFromKey(k); ok {
-			touched[idx] = true
+		if id, ok := channelIDFromKey(k); ok {
+			touched[id] = true
 		}
 	}
 	if len(touched) > 0 {
-		indices := make([]int, 0, len(touched))
-		for idx := range touched {
-			indices = append(indices, idx)
-		}
-		sort.Ints(indices)
 		cfg := a.cfgMgr.Current().Config()
-		for _, idx := range indices {
-			if idx < 0 || idx >= len(cfg.Channels) {
+		for _, cc := range cfg.Channels {
+			if !touched[cc.ID] {
 				continue
 			}
-			cc := cfg.Channels[idx]
 			if cc.Enabled && cc.Kind == "qqofficial" && cc.AppID != "" && cc.AppSecret != "" {
 				if err := a.activateChannel(cc); err != nil {
 					a.log.Error("channel restart after settings update failed", "channel", cc.ID, "err", err)
@@ -368,7 +371,7 @@ func (a *App) Channels() server.ChannelsView {
 		if i < len(rawChans) {
 			cm = toMap(rawChans[i])
 		}
-		src, locked := channelRelativeSources(snap, i)
+		src, locked := channelRelativeSources(snap, cc.ID)
 		rt, state, since, lastErr, lastEvent := a.channelRuntimeStatus(cc)
 		out = append(out, server.ChannelView{
 			Index:       i,
@@ -384,6 +387,7 @@ func (a *App) Channels() server.ChannelsView {
 			Config:      cm,
 			Sources:     src,
 			Locked:      locked,
+			Deletable:   snap.Source(botCatalogKey(cc.ID)) == "db",
 		})
 	}
 	return server.ChannelsView{Channels: out}
@@ -402,7 +406,7 @@ func (a *App) PatchChannel(ctx context.Context, id string, patch server.ChannelP
 	if idx < 0 {
 		return server.ChannelView{}, server.NewNotFound("channel not found: " + id)
 	}
-	prefix := fmt.Sprintf("channels.%d.", idx)
+	prefix := "channels." + id + "."
 	set := make(map[string]json.RawMessage)
 	add := func(field string, val any) error {
 		b, err := json.Marshal(val)
@@ -632,7 +636,25 @@ func (a *App) DeleteSession(ctx context.Context, id string) error {
 	return nil
 }
 
-func (a *App) resolvePersonaPath(path string) (kind, full string, err error) {
+// personaPathsForAdmin returns the persona file set for a bot; bot files fall
+// back to global defaults for reading and previewing, but writes always target
+// the bot's own directory.
+func (a *App) personaPathsForAdmin(channelID string) personaPaths {
+	if channelID == "" || !config.ValidChannelID(channelID) {
+		return a.personaFiles
+	}
+	root := filepath.Join(a.botRoot(channelID), "persona")
+	return personaPaths{
+		direct:        filepath.Join(root, personaPathDirect),
+		group:         filepath.Join(root, personaPathGroup),
+		lessons:       filepath.Join(root, "lessons"),
+		worldbook:     filepath.Join(root, "worldbook"),
+		stickerLevels: filepath.Join(root, personaPathStickerLevels),
+	}
+}
+
+func (a *App) resolvePersonaPath(channelID, path string) (kind, full string, err error) {
+	paths := a.personaPathsForAdmin(channelID)
 	if path == "" || strings.TrimSpace(path) != path || strings.ContainsAny(path, "\\\x00") {
 		return "", "", server.NewBadRequest("invalid persona file path")
 	}
@@ -643,20 +665,20 @@ func (a *App) resolvePersonaPath(path string) (kind, full string, err error) {
 	}
 	switch path {
 	case personaPathDirect:
-		if a.personaFiles.direct == "" {
+		if paths.direct == "" {
 			return "", "", server.NewBadRequest("persona direct file is not configured")
 		}
-		return "direct", a.personaFiles.direct, nil
+		return "direct", paths.direct, nil
 	case personaPathGroup:
-		if a.personaFiles.group == "" {
+		if paths.group == "" {
 			return "", "", server.NewBadRequest("persona group file is not configured")
 		}
-		return "group", a.personaFiles.group, nil
+		return "group", paths.group, nil
 	case personaPathStickerLevels:
-		if a.personaFiles.stickerLevels == "" {
+		if paths.stickerLevels == "" {
 			return "", "", server.NewBadRequest("persona sticker-levels file is not configured")
 		}
-		return "sticker_levels", a.personaFiles.stickerLevels, nil
+		return "sticker_levels", paths.stickerLevels, nil
 	}
 	for _, sub := range []struct {
 		prefix string
@@ -664,8 +686,8 @@ func (a *App) resolvePersonaPath(path string) (kind, full string, err error) {
 		dir    string
 		label  string
 	}{
-		{"lessons/", "lessons", a.personaFiles.lessons, "lesson"},
-		{"worldbook/", "worldbook", a.personaFiles.worldbook, "worldbook"},
+		{"lessons/", "lessons", paths.lessons, "lesson"},
+		{"worldbook/", "worldbook", paths.worldbook, "worldbook"},
 	} {
 		if !strings.HasPrefix(path, sub.prefix) {
 			continue
@@ -696,28 +718,47 @@ func statPersonaFile(full string) (exists bool, size int64, updated *time.Time) 
 	return true, info.Size(), &mt
 }
 
+// validatePersonaChannel prevents writing persona files into a directory that
+// does not belong to an existing bot.
+func (a *App) validatePersonaChannel(channelID string) error {
+	if channelID == "" {
+		return nil
+	}
+	for _, ch := range a.cfgMgr.Current().Config().Channels {
+		if ch.ID == channelID {
+			return nil
+		}
+	}
+	return server.NewNotFound("channel not found: " + channelID)
+}
+
 // PersonaView implements server.PersonaAdmin.
-func (a *App) PersonaView(ctx context.Context) (server.PersonaView, error) {
+func (a *App) PersonaView(ctx context.Context, channelID string) (server.PersonaView, error) {
+	if err := a.validatePersonaChannel(channelID); err != nil {
+		return server.PersonaView{}, err
+	}
 	cfg := a.cfgMgr.Current().Config()
+	paths := a.personaPathsForAdmin(channelID)
+	level := a.channelRules(channelID).StickerLevel
 	view := server.PersonaView{
 		Enabled:      cfg.Persona.Enabled,
-		StickerLevel: cfg.Rules.StickerLevel,
+		StickerLevel: level,
 		Files:        []server.PersonaFileInfo{},
 	}
 	add := func(path, kind, full string) {
 		ex, sz, mt := statPersonaFile(full)
 		view.Files = append(view.Files, server.PersonaFileInfo{Path: path, Kind: kind, Exists: ex, Size: sz, UpdatedAt: mt})
 	}
-	add(personaPathDirect, "direct", a.personaFiles.direct)
-	add(personaPathGroup, "group", a.personaFiles.group)
-	add(personaPathStickerLevels, "sticker_levels", a.personaFiles.stickerLevels)
+	add(personaPathDirect, "direct", paths.direct)
+	add(personaPathGroup, "group", paths.group)
+	add(personaPathStickerLevels, "sticker_levels", paths.stickerLevels)
 	for _, sub := range []struct {
 		prefix string
 		kind   string
 		dir    string
 	}{
-		{"lessons/", "lessons", a.personaFiles.lessons},
-		{"worldbook/", "worldbook", a.personaFiles.worldbook},
+		{"lessons/", "lessons", paths.lessons},
+		{"worldbook/", "worldbook", paths.worldbook},
 	} {
 		if sub.dir == "" {
 			continue
@@ -734,13 +775,20 @@ func (a *App) PersonaView(ctx context.Context) (server.PersonaView, error) {
 			add(sub.prefix+name, sub.kind, filepath.Join(sub.dir, name))
 		}
 	}
-	if a.persona != nil {
-		level := cfg.Rules.StickerLevel
-		direct, err := a.persona.LoadWithLevel(ctx, channel.ScopeC2C, level)
+	var loader persona.Loader = a.persona
+	if a.personaRouter != nil {
+		loader = a.personaRouter.For(channelID)
+	}
+	if loader != nil {
+		sl, ok := loader.(persona.StickerLoader)
+		if !ok {
+			return server.PersonaView{}, fmt.Errorf("persona loader does not support sticker levels")
+		}
+		direct, err := sl.LoadWithLevel(ctx, channel.ScopeC2C, level)
 		if err != nil {
 			return server.PersonaView{}, err
 		}
-		group, err := a.persona.LoadWithLevel(ctx, channel.ScopeGroup, level)
+		group, err := sl.LoadWithLevel(ctx, channel.ScopeGroup, level)
 		if err != nil {
 			return server.PersonaView{}, err
 		}
@@ -750,8 +798,12 @@ func (a *App) PersonaView(ctx context.Context) (server.PersonaView, error) {
 }
 
 // ReadPersonaFile implements server.PersonaAdmin.
-func (a *App) ReadPersonaFile(ctx context.Context, path string) (server.PersonaFile, error) {
-	_, full, err := a.resolvePersonaPath(path)
+func (a *App) ReadPersonaFile(ctx context.Context, channelID, path string) (server.PersonaFile, error) {
+	if err := a.validatePersonaChannel(channelID); err != nil {
+		return server.PersonaFile{}, err
+	}
+
+	_, full, err := a.resolvePersonaPath(channelID, path)
 	if err != nil {
 		return server.PersonaFile{}, err
 	}
@@ -770,8 +822,12 @@ func (a *App) ReadPersonaFile(ctx context.Context, path string) (server.PersonaF
 }
 
 // WritePersonaFile implements server.PersonaAdmin.
-func (a *App) WritePersonaFile(ctx context.Context, path, content string) (server.PersonaFile, error) {
-	_, full, err := a.resolvePersonaPath(path)
+func (a *App) WritePersonaFile(ctx context.Context, channelID, path, content string) (server.PersonaFile, error) {
+	if err := a.validatePersonaChannel(channelID); err != nil {
+		return server.PersonaFile{}, err
+	}
+
+	_, full, err := a.resolvePersonaPath(channelID, path)
 	if err != nil {
 		return server.PersonaFile{}, err
 	}
@@ -784,16 +840,20 @@ func (a *App) WritePersonaFile(ctx context.Context, path, content string) (serve
 	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
 		return server.PersonaFile{}, err
 	}
-	if a.persona != nil {
-		a.persona.ClearCache()
+	if a.personaRouter != nil {
+		a.personaRouter.ClearCache()
 	}
 	ex, sz, mt := statPersonaFile(full)
 	return server.PersonaFile{Path: path, Content: content, Exists: ex, Size: sz, UpdatedAt: mt}, nil
 }
 
 // DeletePersonaFile implements server.PersonaAdmin.
-func (a *App) DeletePersonaFile(ctx context.Context, path string) error {
-	kind, full, err := a.resolvePersonaPath(path)
+func (a *App) DeletePersonaFile(ctx context.Context, channelID, path string) error {
+	if err := a.validatePersonaChannel(channelID); err != nil {
+		return err
+	}
+
+	kind, full, err := a.resolvePersonaPath(channelID, path)
 	if err != nil {
 		return err
 	}
@@ -806,8 +866,8 @@ func (a *App) DeletePersonaFile(ctx context.Context, path string) error {
 		}
 		return err
 	}
-	if a.persona != nil {
-		a.persona.ClearCache()
+	if a.personaRouter != nil {
+		a.personaRouter.ClearCache()
 	}
 	return nil
 }

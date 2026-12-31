@@ -61,7 +61,7 @@ func TestAdminConfigMaskingSourcesRulesAndTools(t *testing.T) {
 		switch k {
 		case "rules.sticker_level":
 			hasSticker = true
-		case "channels.0.enabled":
+		case "channels.qq-main.enabled":
 			hasEnabled = true
 		}
 	}
@@ -149,7 +149,7 @@ func TestAdminUpdateSettingsHotReloadAndValidation(t *testing.T) {
 	_, err = a.UpdateSettings(ctx, server.SettingsUpdate{Set: map[string]json.RawMessage{
 		"channels.0.app_id": json.RawMessage(`"2002"`),
 	}})
-	requireAdminError(t, err, http.StatusBadRequest, "file", "channels.0.app_id")
+	requireAdminError(t, err, http.StatusBadRequest, "file", "channels.qq-main.app_id")
 
 	// Invalid values and unknown keys are bad requests.
 	_, err = a.UpdateSettings(ctx, server.SettingsUpdate{Set: map[string]json.RawMessage{
@@ -227,7 +227,7 @@ func TestAdminChannelsPatchAndRestart(t *testing.T) {
 	// Locked fields surface the lock.
 	owners := []string{"x"}
 	_, err := a.PatchChannel(ctx, "qq-main", server.ChannelPatch{Owners: &owners})
-	requireAdminError(t, err, http.StatusBadRequest, "file", "channels.0.owners")
+	requireAdminError(t, err, http.StatusBadRequest, "file", "channels.qq-main.owners")
 
 	// Masked-only secret patch is a no-op rejected as empty.
 	masked := server.MaskedSecret
@@ -381,7 +381,7 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 	a := env.app
 	ctx := t.Context()
 
-	view, err := a.PersonaView(ctx)
+	view, err := a.PersonaView(ctx, "")
 	if err != nil {
 		t.Fatalf("PersonaView: %v", err)
 	}
@@ -406,19 +406,19 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 		t.Errorf("preview unexpectedly contains persona text")
 	}
 
-	missing, err := a.ReadPersonaFile(ctx, "direct.md")
+	missing, err := a.ReadPersonaFile(ctx, "", "direct.md")
 	if err != nil || missing.Exists {
 		t.Fatalf("read missing direct = %+v, %v", missing, err)
 	}
-	written, err := a.WritePersonaFile(ctx, "direct.md", "你是测试人格，喜欢猫。")
+	written, err := a.WritePersonaFile(ctx, "", "direct.md", "你是测试人格，喜欢猫。")
 	if err != nil || !written.Exists || written.Size == 0 {
 		t.Fatalf("write direct = %+v, %v", written, err)
 	}
-	read, err := a.ReadPersonaFile(ctx, "direct.md")
+	read, err := a.ReadPersonaFile(ctx, "", "direct.md")
 	if err != nil || read.Content != "你是测试人格，喜欢猫。" {
 		t.Fatalf("read direct = %+v, %v", read, err)
 	}
-	view, err = a.PersonaView(ctx)
+	view, err = a.PersonaView(ctx, "")
 	if err != nil {
 		t.Fatalf("PersonaView after write: %v", err)
 	}
@@ -429,10 +429,10 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 		t.Errorf("group preview should not include direct persona")
 	}
 
-	if _, err := a.WritePersonaFile(ctx, "lessons/语气.md", "经验：称呼对方为小明。"); err != nil {
+	if _, err := a.WritePersonaFile(ctx, "", "lessons/语气.md", "经验：称呼对方为小明。"); err != nil {
 		t.Fatalf("write lesson: %v", err)
 	}
-	view, _ = a.PersonaView(ctx)
+	view, _ = a.PersonaView(ctx, "")
 	var lessonListed bool
 	for _, f := range view.Files {
 		if f.Path == "lessons/语气.md" && f.Kind == "lessons" && f.Exists {
@@ -445,21 +445,21 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 	if !strings.Contains(view.Preview.Group, "称呼对方为小明") || !strings.Contains(view.Preview.Direct, "称呼对方为小明") {
 		t.Errorf("lesson missing from previews")
 	}
-	if err := a.DeletePersonaFile(ctx, "lessons/语气.md"); err != nil {
+	if err := a.DeletePersonaFile(ctx, "", "lessons/语气.md"); err != nil {
 		t.Fatalf("delete lesson: %v", err)
 	}
-	if _, err := a.ReadPersonaFile(ctx, "lessons/语气.md"); err != nil {
+	if _, err := a.ReadPersonaFile(ctx, "", "lessons/语气.md"); err != nil {
 		t.Fatalf("read deleted lesson: %v", err)
 	}
-	if err := a.DeletePersonaFile(ctx, "lessons/missing.md"); err == nil {
+	if err := a.DeletePersonaFile(ctx, "", "lessons/missing.md"); err == nil {
 		t.Error("expected not found")
 	} else {
 		requireAdminError(t, err, http.StatusNotFound, "", "")
 	}
-	if _, err := a.WritePersonaFile(ctx, "worldbook/咖啡.md", "---\nkeywords: [咖啡]\nscope: all\n---\n咖啡设定"); err != nil {
+	if _, err := a.WritePersonaFile(ctx, "", "worldbook/咖啡.md", "---\nkeywords: [咖啡]\nscope: all\n---\n咖啡设定"); err != nil {
 		t.Fatalf("write worldbook: %v", err)
 	}
-	view, _ = a.PersonaView(ctx)
+	view, _ = a.PersonaView(ctx, "")
 	foundWorldbook := false
 	for _, f := range view.Files {
 		if f.Path == "worldbook/咖啡.md" && f.Kind == "worldbook" && f.Exists {
@@ -469,16 +469,16 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 	if !foundWorldbook {
 		t.Errorf("worldbook file not listed: %+v", view.Files)
 	}
-	if err := a.DeletePersonaFile(ctx, "worldbook/咖啡.md"); err != nil {
+	if err := a.DeletePersonaFile(ctx, "", "worldbook/咖啡.md"); err != nil {
 		t.Fatalf("delete worldbook: %v", err)
 	}
-	if _, err := a.ReadPersonaFile(ctx, "worldbook/咖啡.md"); err != nil || func() bool {
-		f, _ := a.ReadPersonaFile(ctx, "worldbook/咖啡.md")
+	if _, err := a.ReadPersonaFile(ctx, "", "worldbook/咖啡.md"); err != nil || func() bool {
+		f, _ := a.ReadPersonaFile(ctx, "", "worldbook/咖啡.md")
 		return f.Exists
 	}() {
 		t.Errorf("worldbook still exists after delete")
 	}
-	if err := a.DeletePersonaFile(ctx, "direct.md"); err == nil {
+	if err := a.DeletePersonaFile(ctx, "", "direct.md"); err == nil {
 		t.Error("expected delete direct to fail")
 	} else {
 		requireAdminError(t, err, http.StatusBadRequest, "", "")
@@ -490,17 +490,17 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 		"lessons/.hidden.md", "lessons/x.txt", "lessons/", "persona/direct.md",
 		"direct.md ", "lessons/a\\b.md", "worldbook/../x.md", "worldbook/bad.txt", "worldbook/",
 	} {
-		if _, err := a.ReadPersonaFile(ctx, p); err == nil {
+		if _, err := a.ReadPersonaFile(ctx, "", p); err == nil {
 			t.Errorf("path %q should be rejected", p)
 			continue
 		} else {
 			requireAdminError(t, err, http.StatusBadRequest, "", "")
 		}
-		if _, err := a.WritePersonaFile(ctx, p, "x"); err == nil {
+		if _, err := a.WritePersonaFile(ctx, "", p, "x"); err == nil {
 			t.Errorf("write path %q should be rejected", p)
 		}
 	}
-	if _, err := a.WritePersonaFile(ctx, "group.md", strings.Repeat("x", personaMaxBytes+1)); err == nil {
+	if _, err := a.WritePersonaFile(ctx, "", "group.md", strings.Repeat("x", personaMaxBytes+1)); err == nil {
 		t.Error("oversized persona write should fail")
 	} else {
 		requireAdminError(t, err, http.StatusBadRequest, "", "")

@@ -39,6 +39,7 @@
 ## 4. 约束与失败行为
 
 - 顺序不变量：未授权/黑名单在 `access` 静默丢弃（零落盘/零下载/零计时器）；未触发唤醒的群消息在 `wake` 终止；`attachment` 在 `quietwindow` 之前完成。
+- 多机器人：唤醒词表由 `WakeOptions.WordsFor(channelID)` 提供，`pipeline.Wake` 按词表签名缓存编译结果，每个机器人可用 `channels.<id>.rules.wake.*` 覆盖全局唤醒规则；入站事件携带 `ChannelID`，后续会话/记忆/投递均按该 ID 隔离。
 - 删除会话：先停回合、5s 内等待队列排空，超时返回 409 冲突；成功后清理缓冲/缓存/转录并发布 `session.event`。
 - 排空上下文必须与入口 `baseCtx` 解耦；`wg.Add` 紧贴 goroutine 启动前。
 - 未知/无法归属身份一律 `stranger`，只聊天无工具。

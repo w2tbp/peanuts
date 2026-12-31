@@ -12,6 +12,7 @@ const theme = useThemeStore()
 
 const navs = [
   { name: 'overview', path: '/', label: '概览' },
+  { name: 'bots', path: '/bots', label: '机器人' },
   { name: 'bind', path: '/bind', label: '接入' },
   { name: 'rules', path: '/rules', label: '群规则' },
   { name: 'persona', path: '/persona', label: '人格' },

@@ -521,9 +521,13 @@ func TestManagerStartRestoresEnabledExtensions(t *testing.T) {
 		t.Fatalf("install badstart: %v", err)
 	}
 	m2.Start(ctx)
+	// Start launches failing extensions in the background; wait for both the
+	// healthy extension's tools and the failing extension's error state.
 	waitFor(t, 5*time.Second, func() bool {
 		tools, err := m2.Tools(ctx)
-		return err == nil && len(tools) == 5
+		bad, getErr := m2.Get(ctx, "badstart")
+		return err == nil && getErr == nil && len(tools) == 5 &&
+			bad.Status == StatusError && bad.LastError != ""
 	})
 	info, _ = m2.Get(ctx, "persist")
 	if info.Status != StatusReady {

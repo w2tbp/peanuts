@@ -17,6 +17,9 @@ type WakeOptions struct {
 	// so admin settings changes take effect without restart; nil or empty tables
 	// disable the wake-word engine (only explicit @ / quote triggers).
 	Words func() WakeWordTables
+	// WordsFor, when set, resolves wake tables per channel ID so each bot can
+	// have its own wake word configuration. It takes precedence over Words.
+	WordsFor func(channelID string) WakeWordTables
 	// AppID resolves the bot AppID of a channel for <@!appId> explicit mention
 	// detection (optional).
 	AppID func(channelID string) string
@@ -40,8 +43,7 @@ type Wake struct {
 	opts WakeOptions
 
 	mu       sync.Mutex
-	sig      string
-	compiled *CompiledWake
+	compiled map[string]*CompiledWake // keyed by wake-table signature
 }
 
 func NewWake(opts WakeOptions) *Wake {
@@ -105,10 +107,16 @@ func (w *Wake) explicit(m *Message) bool {
 }
 
 func (w *Wake) wakeWordHit(m *Message) bool {
-	if w == nil || w.opts.Words == nil {
+	if w == nil || (w.opts.Words == nil && w.opts.WordsFor == nil) {
 		return false
 	}
-	compiled := w.compiledFor(w.opts.Words())
+	var tables WakeWordTables
+	if w.opts.WordsFor != nil {
+		tables = w.opts.WordsFor(m.Ev.ChannelID)
+	} else {
+		tables = w.opts.Words()
+	}
+	compiled := w.compiledFor(tables)
 	if compiled == nil {
 		return false
 	}
@@ -128,22 +136,22 @@ func (w *Wake) wakeWordHit(m *Message) bool {
 
 func (w *Wake) compiledFor(t WakeWordTables) *CompiledWake {
 	sig := wakeTablesSig(t)
+	if sig == "" {
+		return nil
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if sig == w.sig {
-		return w.compiled
-	}
-	w.sig = sig
-	if sig == "" {
-		w.compiled = nil
-		return nil
+	if c, ok := w.compiled[sig]; ok {
+		return c
 	}
 	c := CompileWordlist(t)
 	if len(c.words) == 0 {
-		w.compiled = nil
 		return nil
 	}
-	w.compiled = c
+	if w.compiled == nil {
+		w.compiled = map[string]*CompiledWake{}
+	}
+	w.compiled[sig] = c
 	return c
 }
 

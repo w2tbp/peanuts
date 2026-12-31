@@ -69,7 +69,6 @@ func (p ProviderConfig) UsesAnthropic() bool {
 	return p.Type == ProviderAnthropicCompatible
 }
 
-
 type AgentConfig struct {
 	MaxToolIterations int           `yaml:"max_tool_iterations"`
 	ProcessingTimeout Duration      `yaml:"processing_timeout"`
@@ -96,6 +95,9 @@ type ChannelConfig struct {
 	TextChunkLimit int          `yaml:"text_chunk_limit"`
 	Access         AccessConfig `yaml:"access"`
 	Owners         []string     `yaml:"owners"`
+	// Rules overrides the global rules.* for this bot. Nil means inherit the
+	// global defaults; individual zero-valued fields also fall back globally.
+	Rules *RulesConfig `yaml:"rules,omitempty"`
 }
 
 type AccessConfig struct {

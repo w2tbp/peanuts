@@ -86,6 +86,9 @@ type RulesChannelView struct {
 	Access  map[string]any `json:"access"`
 	// Sources/Locked use channel-relative keys such as "owners" or
 	// "access.group_mode".
+	// Rules holds the explicit per-bot rules overrides (snake_case, only keys
+	// that were set). Empty means the bot inherits the global rules.
+	Rules   map[string]any    `json:"rules"`
 	Sources map[string]string `json:"sources"`
 	Locked  map[string]string `json:"locked"`
 }
@@ -115,6 +118,9 @@ type ChannelView struct {
 	Config      map[string]any    `json:"config"`
 	Sources     map[string]string `json:"sources"`
 	Locked      map[string]string `json:"locked"`
+	// Deletable marks channels created in the admin console (bots.<id> in
+	// SQLite settings). Channels from config.yaml are read-only entries.
+	Deletable bool `json:"deletable"`
 }
 
 // ChannelsView is returned by GET /channels.
@@ -144,9 +150,16 @@ type ChannelPatch struct {
 	Access         *AccessPatch `json:"access,omitempty"`
 }
 
+// ChannelCreate is the POST /channels request body.
+type ChannelCreate struct {
+	ID string `json:"id"`
+}
+
 // ChannelAdmin manages channel configuration and runtimes.
 type ChannelAdmin interface {
 	Channels() ChannelsView
+	CreateChannel(ctx context.Context, req ChannelCreate) (ChannelView, error)
+	DeleteChannel(ctx context.Context, id string) error
 	PatchChannel(ctx context.Context, id string, patch ChannelPatch) (ChannelView, error)
 	RestartChannel(ctx context.Context, id string) error
 }
@@ -228,11 +241,17 @@ type PersonaFileWrite struct {
 }
 
 // PersonaAdmin edits file-backed persona prompts and previews them.
+// PersonaAdmin serves persona files. channelID "" means the global persona;
+// otherwise the files of <data>/bots/<channelID>/persona are used.
 type PersonaAdmin interface {
-	PersonaView(ctx context.Context) (PersonaView, error)
-	ReadPersonaFile(ctx context.Context, path string) (PersonaFile, error)
-	WritePersonaFile(ctx context.Context, path, content string) (PersonaFile, error)
-	DeletePersonaFile(ctx context.Context, path string) error
+	PersonaView(ctx context.Context, channelID string) (PersonaView, error)
+	ReadPersonaFile(ctx context.Context, channelID, path string) (PersonaFile, error)
+	WritePersonaFile(ctx context.Context, channelID, path, content string) (PersonaFile, error)
+	DeletePersonaFile(ctx context.Context, channelID, path string) error
+}
+
+func personaChannelID(r *http.Request) string {
+	return strings.TrimSpace(r.URL.Query().Get("channel_id"))
 }
 
 // MemoryChunkView is one memory chunk shown in admin search results.
@@ -554,6 +573,41 @@ func (s *Server) handleChannelsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, view)
 }
 
+func (s *Server) handleChannelCreate(w http.ResponseWriter, r *http.Request) {
+	if s.opts.ChannelAdmin == nil {
+		s.adminUnavailable(w)
+		return
+	}
+	var req ChannelCreate
+	if err := decodeAdminJSON(w, r, &req, true); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid json body: " + err.Error()})
+		return
+	}
+	view, err := s.opts.ChannelAdmin.CreateChannel(r.Context(), req)
+	if err != nil {
+		s.writeAdminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, view)
+}
+
+func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
+	if s.opts.ChannelAdmin == nil {
+		s.adminUnavailable(w)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "channel id is required"})
+		return
+	}
+	if err := s.opts.ChannelAdmin.DeleteChannel(r.Context(), id); err != nil {
+		s.writeAdminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
 func (s *Server) handleChannelPatch(w http.ResponseWriter, r *http.Request) {
 	if s.opts.ChannelAdmin == nil {
 		s.adminUnavailable(w)
@@ -701,7 +755,7 @@ func (s *Server) handlePersonaView(w http.ResponseWriter, r *http.Request) {
 		s.adminUnavailable(w)
 		return
 	}
-	view, err := s.opts.PersonaAdmin.PersonaView(r.Context())
+	view, err := s.opts.PersonaAdmin.PersonaView(r.Context(), personaChannelID(r))
 	if err != nil {
 		s.writeAdminError(w, err)
 		return
@@ -722,7 +776,7 @@ func (s *Server) handlePersonaRead(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "path is required"})
 		return
 	}
-	file, err := s.opts.PersonaAdmin.ReadPersonaFile(r.Context(), path)
+	file, err := s.opts.PersonaAdmin.ReadPersonaFile(r.Context(), personaChannelID(r), path)
 	if err != nil {
 		s.writeAdminError(w, err)
 		return
@@ -740,7 +794,7 @@ func (s *Server) handlePersonaWrite(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid json body: " + err.Error()})
 		return
 	}
-	file, err := s.opts.PersonaAdmin.WritePersonaFile(r.Context(), req.Path, req.Content)
+	file, err := s.opts.PersonaAdmin.WritePersonaFile(r.Context(), personaChannelID(r), req.Path, req.Content)
 	if err != nil {
 		s.writeAdminError(w, err)
 		return
@@ -758,7 +812,7 @@ func (s *Server) handlePersonaDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "path is required"})
 		return
 	}
-	if err := s.opts.PersonaAdmin.DeletePersonaFile(r.Context(), path); err != nil {
+	if err := s.opts.PersonaAdmin.DeletePersonaFile(r.Context(), personaChannelID(r), path); err != nil {
 		s.writeAdminError(w, err)
 		return
 	}

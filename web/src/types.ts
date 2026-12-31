@@ -87,6 +87,7 @@ export interface RulesChannelView {
   enabled: boolean
   owners: string[]
   access: Record<string, any>
+  rules: Record<string, any>
   sources: Record<string, string>
   locked: Record<string, string>
 }
@@ -113,6 +114,7 @@ export interface ChannelView {
   config: Record<string, any>
   sources: Record<string, string>
   locked: Record<string, string>
+  deletable: boolean
 }
 
 export interface ChannelsView {

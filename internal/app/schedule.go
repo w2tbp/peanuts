@@ -216,14 +216,18 @@ func (a *App) runDigestJob(ctx context.Context, _ schedule.Job, spec schedule.Jo
 }
 
 func (a *App) quietConfigFor(sessionKey string) pipeline.QuietWindowConfig {
-	qw := a.cfgMgr.Current().Config().Rules.QuietWindow
+	ref, err := schedule.ParseSessionKey(sessionKey)
+	channelID := ""
+	if err == nil {
+		channelID = ref.ChannelID
+	}
+	qw := a.channelRules(channelID).QuietWindow
 	cfg := pipeline.QuietWindowConfig{
 		IdleMS:       qw.IdleMS,
 		EmptyShellMS: qw.EmptyShellMS,
 		MaxWaitMS:    qw.MaxWaitMS,
 		MaxFragments: qw.MaxFragments,
 	}
-	ref, err := schedule.ParseSessionKey(sessionKey)
 	if err != nil || ref.Scope != channel.ScopeGroup || a.db == nil {
 		return cfg
 	}

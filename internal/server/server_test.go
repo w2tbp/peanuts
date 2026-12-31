@@ -685,7 +685,7 @@ type fakeBinder struct {
 	calls   []string
 }
 
-func (f *fakeBinder) BindState() server.BindState {
+func (f *fakeBinder) BindState(_ string) server.BindState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.state
@@ -708,15 +708,15 @@ func (f *fakeBinder) run(action string, ctx context.Context) (server.BindState, 
 	return st, err
 }
 
-func (f *fakeBinder) StartBind(ctx context.Context) (server.BindState, error) {
+func (f *fakeBinder) StartBind(ctx context.Context, _ string) (server.BindState, error) {
 	return f.run("start", ctx)
 }
 
-func (f *fakeBinder) RefreshBind(ctx context.Context) (server.BindState, error) {
+func (f *fakeBinder) RefreshBind(ctx context.Context, _ string) (server.BindState, error) {
 	return f.run("refresh", ctx)
 }
 
-func (f *fakeBinder) Unbind(ctx context.Context) (server.BindState, error) {
+func (f *fakeBinder) Unbind(ctx context.Context, _ string) (server.BindState, error) {
 	return f.run("unbind", ctx)
 }
 

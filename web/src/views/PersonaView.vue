@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { NButton, NInput, NSpin, NTag, useMessage } from 'naive-ui'
+import { computed, onMounted, ref, watch } from 'vue'
+import { NButton, NInput, NSelect, NSpin, NTag, useMessage } from 'naive-ui'
 import { ApiError, apiFetch } from '../api'
+import { useBotsStore } from '../stores/bots'
 import type { PersonaFile, PersonaFileInfo, PersonaView } from '../types'
 import { errorText } from '../utils/config'
 import { formatBytes, formatTime } from '../utils/format'
 
 const message = useMessage()
+const bots = useBotsStore()
 const view = ref<PersonaView | null>(null)
 const selected = ref('direct.md')
 const editor = ref('')
@@ -65,15 +67,23 @@ function stickerLabel(level: string): string {
   }
 }
 
+// Persona files live per bot; channel_id "" keeps the global persona files.
+function channelQuery(prefix: '?' | '&'): string {
+  const id = bots.selected?.id ?? ''
+  return id ? `${prefix}channel_id=${encodeURIComponent(id)}` : ''
+}
+
 async function loadView() {
-  view.value = await apiFetch<PersonaView>('/api/v1/persona')
+  view.value = await apiFetch<PersonaView>(`/api/v1/persona${channelQuery('?')}`)
 }
 
 async function loadFile() {
   fileLoading.value = true
   error.value = ''
   try {
-    const file = await apiFetch<PersonaFile>(`/api/v1/persona/file?path=${encodeURIComponent(selected.value)}`)
+    const file = await apiFetch<PersonaFile>(
+      `/api/v1/persona/file?path=${encodeURIComponent(selected.value)}${channelQuery('&')}`,
+    )
     fileInfo.value = file
     editor.value = file.content ?? ''
     saved.value = file.content ?? ''
@@ -92,10 +102,11 @@ async function selectFile(path: string) {
   await loadFile()
 }
 
-onMounted(async () => {
+async function reload() {
   loading.value = true
   error.value = ''
   try {
+    await bots.load()
     await loadView()
     await loadFile()
   } catch (e) {
@@ -104,6 +115,24 @@ onMounted(async () => {
   } finally {
     loading.value = false
   }
+}
+
+let ready = false
+watch(
+  () => bots.selectedId,
+  async () => {
+    if (!ready) return
+    if (dirty.value && !window.confirm('当前文件有未保存修改，切换机器人会丢弃这些修改，确定继续？')) return
+    editor.value = ''
+    saved.value = ''
+    selected.value = 'direct.md'
+    await reload()
+  },
+)
+
+onMounted(async () => {
+  await reload()
+  ready = true
 })
 
 async function refreshPreview() {
@@ -122,7 +151,7 @@ async function saveFile() {
   saving.value = true
   error.value = ''
   try {
-    const res = await apiFetch<PersonaFile>('/api/v1/persona', {
+    const res = await apiFetch<PersonaFile>(`/api/v1/persona${channelQuery('?')}`, {
       method: 'PUT',
       body: JSON.stringify({ path: selected.value, content: editor.value }),
     })
@@ -176,7 +205,7 @@ async function deleteFile() {
   deleting.value = true
   error.value = ''
   try {
-    await apiFetch(`/api/v1/persona/file?path=${encodeURIComponent(selected.value)}`, { method: 'DELETE' })
+    await apiFetch(`/api/v1/persona/file?path=${encodeURIComponent(selected.value)}${channelQuery('&')}`, { method: 'DELETE' })
     selected.value = 'direct.md'
     editor.value = ''
     saved.value = ''
@@ -210,6 +239,19 @@ function discard() {
 
     <template v-if="view">
       <div class="card persona-head">
+        <div class="flex-head" style="margin-bottom: 10px">
+          <span>当前机器人</span>
+          <span class="toolbar-spacer" />
+          <n-select
+            :value="bots.selectedId"
+            :options="bots.options"
+            :disabled="!bots.options.length"
+            size="small"
+            style="width: 220px"
+            placeholder="全局人格"
+            @update:value="bots.select"
+          />
+        </div>
         <div class="persona-head-tags">
           <n-tag size="small" :type="view.enabled ? 'success' : 'warning'" :bordered="false">
             {{ view.enabled ? '人格已启用' : '人格已停用' }}
@@ -217,7 +259,7 @@ function discard() {
           <n-tag size="small" :bordered="false">梗图档位：{{ stickerLabel(view.sticker_level) }}</n-tag>
         </div>
         <div class="muted">
-          人格文件会在保存后清空缓存并立即生效；私聊使用 direct.md，群聊使用 group.md，lessons 下的经验对两种场景共享；worldbook 下的世界书按关键词和范围命中后才注入。
+          每个机器人的文件位于 <span class="mono">data/bots/&lt;id&gt;/persona</span>，缺失时回退到全局人格文件。人格文件会在保存后清空缓存并立即生效；私聊使用 direct.md，群聊使用 group.md，lessons 下的经验对两种场景共享；worldbook 下的世界书按关键词和范围命中后才注入。
         </div>
         <div v-if="!view.enabled" class="warning-item">人格功能当前在配置中关闭（persona.enabled = false），修改文件不会生效。</div>
       </div>

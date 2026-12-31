@@ -14,7 +14,8 @@ import (
 
 // bindSession is the transient state of one QR binding attempt. Immutable
 // fields (channelID) may be read without bindMu; mutable fields are guarded by
-// App.bindMu.
+// App.bindMu. Each channel has its own session so multiple bots can be bound
+// concurrently without cancelling each other's QR tasks.
 type bindSession struct {
 	channelID string
 	phase     string // waiting | saving | failed
@@ -25,25 +26,31 @@ type bindSession struct {
 	cancel    context.CancelFunc
 }
 
-// bindTarget returns the index and config of the QQ channel that QR binding
-// operates on: the first enabled qqofficial channel.
-func (a *App) bindTarget() (int, config.ChannelConfig, bool) {
+// bindTarget resolves the QQ channel that QR binding operates on. An empty
+// channelID selects the first enabled qqofficial channel (legacy API routes).
+func (a *App) bindTarget(channelID string) (config.ChannelConfig, bool) {
 	cfg := a.cfgMgr.Current().Config()
-	for i, ch := range cfg.Channels {
-		if ch.Enabled && ch.Kind == "qqofficial" {
-			return i, ch, true
+	for _, ch := range cfg.Channels {
+		if ch.Kind != "qqofficial" {
+			continue
+		}
+		if channelID == "" && ch.Enabled {
+			return ch, true
+		}
+		if channelID != "" && ch.ID == channelID {
+			return ch, true
 		}
 	}
-	return -1, config.ChannelConfig{}, false
+	return config.ChannelConfig{}, false
 }
 
 // bindLockedBy reports "file" or "env" when the channel credentials are
 // provided by config.yaml or environment variables (and therefore locked).
-func (a *App) bindLockedBy(idx int) string {
+func (a *App) bindLockedBy(channelID string) string {
 	snap := a.cfgMgr.Current()
 	for _, key := range []string{
-		fmt.Sprintf("channels.%d.app_id", idx),
-		fmt.Sprintf("channels.%d.app_secret", idx),
+		"channels." + channelID + ".app_id",
+		"channels." + channelID + ".app_secret",
 	} {
 		if by := snap.Source(key); by == "file" || by == "env" {
 			return by
@@ -60,24 +67,28 @@ func bindLockedError(by string) error {
 	return fmt.Errorf("机器人凭据由 %s 锁定，无法在管理台修改", src)
 }
 
+func bindUnavailable(reason string) server.BindState {
+	return server.BindState{Phase: "unavailable", Reason: reason}
+}
+
 // BindState implements server.Binder.
-func (a *App) BindState() server.BindState {
-	idx, cc, ok := a.bindTarget()
+func (a *App) BindState(channelID string) server.BindState {
+	cc, ok := a.bindTarget(channelID)
 	if !ok {
-		return server.BindState{
-			Phase:  "unavailable",
-			Reason: "配置中没有启用的 qqofficial 通道，请在 config.yaml 的 channels 中添加 qqofficial 通道",
-		}
+		return bindUnavailable("配置中没有该 qqofficial 通道，请先新增机器人")
+	}
+	if !cc.Enabled {
+		return bindUnavailable("通道已禁用，请先启用再绑定")
 	}
 	bound := cc.AppID != "" && cc.AppSecret != ""
 	st := server.BindState{
 		ChannelID: cc.ID,
 		Bound:     bound,
-		LockedBy:  a.bindLockedBy(idx),
+		LockedBy:  a.bindLockedBy(cc.ID),
 	}
 	a.bindMu.Lock()
-	sess := a.bindSess
-	if sess != nil && sess.channelID == cc.ID {
+	sess := a.bindSess[cc.ID]
+	if sess != nil {
 		st.Phase = sess.phase
 		st.URL = sess.url
 		if !sess.issuedAt.IsZero() {
@@ -86,13 +97,14 @@ func (a *App) BindState() server.BindState {
 		}
 		st.Reason = sess.reason
 		st.AppID = sess.appID
-		a.bindMu.Unlock()
+	}
+	a.bindMu.Unlock()
+	if sess != nil {
 		if st.AppID == "" && bound {
 			st.AppID = cc.AppID
 		}
 		return st
 	}
-	a.bindMu.Unlock()
 	switch {
 	case bound:
 		st.Phase = "bound"
@@ -109,93 +121,96 @@ func (a *App) BindState() server.BindState {
 // StartBind implements server.Binder: it starts a QR bind task for an unbound
 // channel. It is idempotent while a QR is waiting; a bound channel returns
 // the bound state unchanged (use RefreshBind to rebind).
-func (a *App) StartBind(ctx context.Context) (server.BindState, error) {
-	idx, cc, ok := a.bindTarget()
-	if !ok {
-		return a.BindState(), errors.New("配置中没有启用的 qqofficial 通道")
+func (a *App) StartBind(ctx context.Context, channelID string) (server.BindState, error) {
+	cc, ok := a.bindTarget(channelID)
+	if !ok || !cc.Enabled {
+		return a.BindState(channelID), errors.New("通道不存在或已禁用，无法扫码绑定")
 	}
-	if by := a.bindLockedBy(idx); by != "" {
-		return a.BindState(), bindLockedError(by)
+	if by := a.bindLockedBy(cc.ID); by != "" {
+		return a.BindState(cc.ID), bindLockedError(by)
 	}
 	a.bindMu.Lock()
-	sess := a.bindSess
-	if sess != nil && sess.channelID == cc.ID && (sess.phase == "waiting" || sess.phase == "saving") {
+	sess := a.bindSess[cc.ID]
+	if sess != nil && (sess.phase == "waiting" || sess.phase == "saving") {
 		a.bindMu.Unlock()
-		return a.BindState(), nil
+		return a.BindState(cc.ID), nil
 	}
 	a.bindMu.Unlock()
 	if cc.AppID != "" && cc.AppSecret != "" {
-		return a.BindState(), nil
+		return a.BindState(cc.ID), nil
 	}
 	if err := a.startBindSession(cc.ID); err != nil {
-		return a.BindState(), err
+		return a.BindState(cc.ID), err
 	}
-	return a.BindState(), nil
+	return a.BindState(cc.ID), nil
 }
 
 // RefreshBind implements server.Binder: it discards the current QR task (if
 // any) and creates a new one, even when the channel is already bound.
-func (a *App) RefreshBind(ctx context.Context) (server.BindState, error) {
-	idx, cc, ok := a.bindTarget()
-	if !ok {
-		return a.BindState(), errors.New("配置中没有启用的 qqofficial 通道")
+func (a *App) RefreshBind(ctx context.Context, channelID string) (server.BindState, error) {
+	cc, ok := a.bindTarget(channelID)
+	if !ok || !cc.Enabled {
+		return a.BindState(channelID), errors.New("通道不存在或已禁用，无法刷新二维码")
 	}
-	if by := a.bindLockedBy(idx); by != "" {
-		return a.BindState(), bindLockedError(by)
+	if by := a.bindLockedBy(cc.ID); by != "" {
+		return a.BindState(cc.ID), bindLockedError(by)
 	}
 	if err := a.startBindSession(cc.ID); err != nil {
-		return a.BindState(), err
+		return a.BindState(cc.ID), err
 	}
-	return a.BindState(), nil
+	return a.BindState(cc.ID), nil
 }
 
 // Unbind implements server.Binder: it cancels any bind task, removes stored
 // credentials from SQLite and stops the channel runtime.
-func (a *App) Unbind(ctx context.Context) (server.BindState, error) {
-	idx, cc, ok := a.bindTarget()
+func (a *App) Unbind(ctx context.Context, channelID string) (server.BindState, error) {
+	cc, ok := a.bindTarget(channelID)
 	if !ok {
-		return a.BindState(), errors.New("配置中没有启用的 qqofficial 通道")
+		return a.BindState(channelID), errors.New("通道不存在，无法解绑")
 	}
-	if by := a.bindLockedBy(idx); by != "" {
-		return a.BindState(), bindLockedError(by)
+	if by := a.bindLockedBy(cc.ID); by != "" {
+		return a.BindState(cc.ID), bindLockedError(by)
 	}
 	a.bindMu.Lock()
-	if a.bindSess != nil {
-		if a.bindSess.cancel != nil {
-			a.bindSess.cancel()
+	if sess := a.bindSess[cc.ID]; sess != nil {
+		if sess.cancel != nil {
+			sess.cancel()
 		}
-		a.bindSess = nil
+		delete(a.bindSess, cc.ID)
 	}
 	a.bindMu.Unlock()
 
 	a.bindOp.Lock()
 	defer a.bindOp.Unlock()
 
-	idKey := fmt.Sprintf("channels.%d.app_id", idx)
-	secKey := fmt.Sprintf("channels.%d.app_secret", idx)
+	idKey := "channels." + cc.ID + ".app_id"
+	secKey := "channels." + cc.ID + ".app_secret"
 	if err := a.db.DeleteSetting(ctx, idKey); err != nil {
-		return a.BindState(), err
+		return a.BindState(cc.ID), err
 	}
 	if err := a.db.DeleteSetting(ctx, secKey); err != nil {
-		return a.BindState(), err
+		return a.BindState(cc.ID), err
 	}
 	if err := a.cfgMgr.UnsetDynamic(idKey, secKey); err != nil {
-		return a.BindState(), err
+		return a.BindState(cc.ID), err
 	}
 	a.deactivateChannel(cc.ID)
 	a.log.Info("channel unbound", "channel", cc.ID)
-	return a.BindState(), nil
+	return a.BindState(cc.ID), nil
 }
 
-// startBindSession creates a bind task and launches the poll worker. The
-// previous session, if any, is cancelled.
+// startBindSession creates a bind task and launches the poll worker. Only the
+// previous session of the same channel is cancelled.
 func (a *App) startBindSession(channelID string) error {
 	a.bindMu.Lock()
-	if a.bindSess != nil && a.bindSess.cancel != nil {
-		a.bindSess.cancel()
+	if a.bindSess == nil {
+		a.bindSess = map[string]*bindSession{}
+	}
+	if prev := a.bindSess[channelID]; prev != nil && prev.cancel != nil {
+		prev.cancel()
 	}
 	sess := &bindSession{channelID: channelID, phase: "waiting"}
-	a.bindSess = sess
+	a.bindSess[channelID] = sess
 	a.bindMu.Unlock()
 
 	cctx, cancel := context.WithTimeout(a.baseCtx, 10*time.Second)
@@ -208,7 +223,7 @@ func (a *App) startBindSession(channelID string) error {
 
 	wctx, wcancel := context.WithCancel(a.baseCtx)
 	a.bindMu.Lock()
-	if a.bindSess != sess {
+	if a.bindSess[channelID] != sess {
 		a.bindMu.Unlock()
 		wcancel()
 		return errors.New("bind session superseded")
@@ -232,7 +247,7 @@ func (a *App) startBindSession(channelID string) error {
 func (a *App) bindSetFailed(sess *bindSession, reason string) {
 	a.bindMu.Lock()
 	defer a.bindMu.Unlock()
-	if a.bindSess != sess {
+	if a.bindSess[sess.channelID] != sess {
 		return
 	}
 	sess.phase = "failed"
@@ -243,7 +258,7 @@ func (a *App) bindSetFailed(sess *bindSession, reason string) {
 func (a *App) bindSetSaving(sess *bindSession) {
 	a.bindMu.Lock()
 	defer a.bindMu.Unlock()
-	if a.bindSess != sess {
+	if a.bindSess[sess.channelID] != sess {
 		return
 	}
 	sess.phase = "saving"
@@ -286,7 +301,7 @@ func (a *App) bindWorker(ctx context.Context, sess *bindSession, task qqofficial
 				return
 			}
 			a.bindMu.Lock()
-			if a.bindSess != sess {
+			if a.bindSess[sess.channelID] != sess {
 				a.bindMu.Unlock()
 				return
 			}
@@ -309,8 +324,8 @@ func (a *App) bindWorker(ctx context.Context, sess *bindSession, task qqofficial
 			}
 			a.log.Info("qq bot bound via QR", "channel", sess.channelID, "app_id", res.AppID)
 			a.bindMu.Lock()
-			if a.bindSess == sess {
-				a.bindSess = nil
+			if a.bindSess[sess.channelID] == sess {
+				delete(a.bindSess, sess.channelID)
 			}
 			a.bindMu.Unlock()
 			return
@@ -325,18 +340,18 @@ func (a *App) saveBinding(ctx context.Context, channelID, appID, appSecret strin
 	defer a.bindOp.Unlock()
 
 	cfg := a.cfgMgr.Current().Config()
-	idx := -1
-	for i, ch := range cfg.Channels {
+	found := false
+	for _, ch := range cfg.Channels {
 		if ch.ID == channelID {
-			idx = i
+			found = true
 			break
 		}
 	}
-	if idx < 0 {
+	if !found {
 		return fmt.Errorf("channel %s no longer exists in config", channelID)
 	}
-	idKey := fmt.Sprintf("channels.%d.app_id", idx)
-	secKey := fmt.Sprintf("channels.%d.app_secret", idx)
+	idKey := "channels." + channelID + ".app_id"
+	secKey := "channels." + channelID + ".app_secret"
 	if err := a.cfgMgr.CanSet(idKey); err != nil {
 		return err
 	}

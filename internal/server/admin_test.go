@@ -127,11 +127,11 @@ func (f *fakeAdmin) DeleteSession(_ context.Context, id string) error {
 	return f.sessionDeleteErr
 }
 
-func (f *fakeAdmin) PersonaView(context.Context) (server.PersonaView, error) {
+func (f *fakeAdmin) PersonaView(context.Context, string) (server.PersonaView, error) {
 	return server.PersonaView{Enabled: true, StickerLevel: "normal"}, nil
 }
 
-func (f *fakeAdmin) ReadPersonaFile(_ context.Context, path string) (server.PersonaFile, error) {
+func (f *fakeAdmin) ReadPersonaFile(_ context.Context, _, path string) (server.PersonaFile, error) {
 	f.personaPath = path
 	if path == "bad.md" {
 		return server.PersonaFile{}, server.NewBadRequest("unsupported persona file path")
@@ -139,15 +139,26 @@ func (f *fakeAdmin) ReadPersonaFile(_ context.Context, path string) (server.Pers
 	return server.PersonaFile{Path: path, Content: "hello", Exists: true}, nil
 }
 
-func (f *fakeAdmin) WritePersonaFile(_ context.Context, path, content string) (server.PersonaFile, error) {
+func (f *fakeAdmin) WritePersonaFile(_ context.Context, _, path, content string) (server.PersonaFile, error) {
 	f.personaPathW = path
 	return server.PersonaFile{Path: path, Content: content, Exists: true, Size: int64(len(content))}, nil
 }
 
-func (f *fakeAdmin) DeletePersonaFile(_ context.Context, path string) error {
+func (f *fakeAdmin) DeletePersonaFile(_ context.Context, _, path string) error {
 	f.personaPath = path
 	if path == "missing.md" {
 		return server.NewNotFound("lesson file not found")
+	}
+	return nil
+}
+
+func (f *fakeAdmin) CreateChannel(_ context.Context, req server.ChannelCreate) (server.ChannelView, error) {
+	return server.ChannelView{ID: req.ID, Deletable: true}, nil
+}
+
+func (f *fakeAdmin) DeleteChannel(_ context.Context, id string) error {
+	if id == "missing" {
+		return server.NewNotFound("channel not found")
 	}
 	return nil
 }

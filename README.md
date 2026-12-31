@@ -12,11 +12,12 @@ peanuts 是一个面向 QQ 的 AI 机器人平台：Go 单体服务 + 内嵌 Vue
 - **会话与 Agent**：每会话串行队列 + epoch（`/new` 重置、`/stop` 中断在途生成）；会话映射与消息历史持久化在 SQLite，重启保留；OpenAI 兼容流式工具循环，兼容 DeepSeek `deepseek-chat` / `deepseek-reasoner`（`reasoning_content` 单独解析，不混入回复）。
 - **人格文件**：`<data>/persona/direct.md`、`<data>/persona/group.md` 与 `persona/lessons/*.md` 自动热加载（保存即生效），缺失时仅使用内置基础规则。
 - **内置命令**：`/new`（`/reset` `/clear`）、`/stop`、`/status`（`/bot-status`）、`/model [名称]`、`/ping`、`/help`。
-- **Web 管理台**：admin token 登录、概览（运行状态/内存/通道健康/配置警告）、**接入绑定**（QQ 扫码绑定机器人、刷新二维码、解绑）、实时日志（SSE）、调试对话（不经过 QQ，直接测 Agent）。
+- **Web 管理台**：admin token 登录、概览（运行状态/内存/通道健康/配置警告）、**机器人**（在线增删多个 QQ 机器人）、**接入绑定**（按机器人扫码绑定、刷新二维码、解绑）、实时日志（SSE）、调试对话（不经过 QQ，直接测 Agent）。
+- **多机器人隔离**：每个机器人独立凭据、主人/黑白名单、人格与世界书、梗图档位/唤醒/静默窗口规则、会话与长期记忆；管理台按机器人切换编辑。
 - **配置检查**：`peanuts check` 校验配置并探测 LLM 与 QQ 通道连通性。
 - **部署**：systemd 单元、多阶段 Dockerfile 与 docker-compose。
 
-> 当前 P0–P2 功能均已实现（多平台模型热接入、唤醒词/静默窗口、人格 lessons 与世界书、长期记忆、梗图库、主动搭话、MCP 扩展、TTS、备份恢复等），P3（OneBot v11 适配器、多机器人实例等）为后续规划，详见 [docs/subsystems/overview.md](docs/subsystems/overview.md) 与 [docs/subsystems/README.md](docs/subsystems/README.md)。
+> 当前 P0–P2 功能均已实现（多平台模型热接入、唤醒词/静默窗口、人格 lessons 与世界书、长期记忆、梗图库、主动搭话、MCP 扩展、TTS、备份恢复等），多 QQ 机器人实例与 per-bot 数据隔离亦已落地，P3（OneBot v11 适配器等）为后续规划，详见 [docs/subsystems/overview.md](docs/subsystems/overview.md) 与 [docs/subsystems/README.md](docs/subsystems/README.md)。
 
 ## 快速开始
 
@@ -59,9 +60,9 @@ PowerShell：
 $env:DEEPSEEK_API_KEY = "sk-..."
 ```
 
-**QQ 机器人凭据不用手动填**：保持 `configs/config.example.yaml` 默认即可（不写 `app_id` / `app_secret`），启动后在管理台「接入绑定」页用手机 QQ 扫码，程序会自动创建绑定任务、轮询结果并把 AppID/AppSecret 写入 SQLite settings，同时热启动通道，重启后自动恢复。二维码过期会自动换新，也可在页面手动刷新或解绑。
+**QQ 机器人凭据不用手动填**：保持 `configs/config.example.yaml` 默认即可（不写 `app_id` / `app_secret`），启动后在管理台「机器人」页新增机器人，再到「接入绑定」页选中它用手机 QQ 扫码，程序会自动创建绑定任务、轮询结果并把 AppID/AppSecret 写入 SQLite settings（`channels.<id>.app_id/app_secret`），同时热启动对应通道，重启后自动恢复。二维码过期会自动换新，也可在页面手动刷新或解绑。每个机器人有独立的扫码任务，互不干扰。
 
-如果确实想在配置文件或环境变量里显式锁定凭据，可在 `channels[0]` 下填写 `app_id` / `app_secret`（或 `${QQ_BOT_APP_ID}` / `${QQ_BOT_APP_SECRET}`）；此时凭据来源为 file/env，管理台只读，无法扫码覆盖。
+如果确实想在配置文件或环境变量里显式锁定凭据，可在对应 `channels[]` 条目下填写 `app_id` / `app_secret`（或 `${QQ_BOT_APP_ID}` / `${QQ_BOT_APP_SECRET}`）；此时凭据来源为 file/env，管理台只读，无法扫码覆盖。
 
 要点：
 - 配置优先级：**默认值 < SQLite settings < `config.yaml` / 环境变量**；`config.yaml` 是只读启动基线，程序不会回写。
@@ -101,7 +102,14 @@ peanuts 0.1.0 配置检查
 
 浏览器打开 `http://127.0.0.1:8787`，输入 `<data>/admin.token` 的内容（或 `server.admin_token` 中显式配置的值）。token 保存在浏览器 localStorage；接口返回 401 时管理台会清除 token 并退回登录页。
 
-登录后进入「接入绑定」页会自动生成二维码，用手机 QQ 扫码完成机器人绑定；绑定成功后概览页的通道状态从「未绑定」变为「已连接」，无需重启服务。
+登录后进入「机器人」页可在线新增/删除机器人；「接入绑定」页顶部可切换当前机器人，选中后会自动生成二维码，用手机 QQ 扫码完成绑定；绑定成功后概览页的通道状态从「未绑定」变为「已连接」，无需重启服务。「人格」页按机器人编辑独立人格文件，「群规则」页可设置该机器人专属规则覆盖。
+
+### 多机器人与数据隔离
+
+- 管理台创建的机器人以 `bots.<id>` 条目存于 SQLite settings，`config.yaml` 中的通道只读、不可在页面删除；机器人 ID 只允许字母、数字、`-`、`_`。
+- 动态配置键按 ID 索引为 `channels.<id>.*`（凭据、`owners`、`access.*`、`rules.*` 等）；启动时自动把旧 `channels.0.*` 下标键迁移成 ID 键，管理台写入的下标别名也会被规范化。
+- 每个机器人的人格文件在 `<data>/bots/<id>/persona/`（`direct.md`、`group.md`、`sticker-levels.md`、`lessons/`、`worldbook/`），缺失的文件或目录回退到全局 `<data>/persona`；梗图档位、唤醒词与静默窗口可通过 `channels.<id>.rules.*` 单独覆盖全局规则。
+- 会话、消息、记忆切片与事实、peer 状态等底层表均以 `channel_id` 为复合键，天然按机器人隔离；删除机器人会清掉它的动态配置与凭据并停止通道，但保留人格文件与记忆数据，重建同名 ID 可恢复。
 
 ### 6. 配置模型提供方
 
@@ -155,7 +163,9 @@ QQ 通道默认 `c2c_mode: allowlist`、`group_mode: allowlist`，**名单为空
 
 管理台源码在 [web/](web)（Vue 3 + Vite + TypeScript + Naive UI + Pinia），构建后由 Go 通过 `//go:embed` 内嵌：
 - **概览**：版本、运行时长、内存与 goroutine、通道健康（连接状态/未绑定提示/最后事件/最后错误）、配置警告，5 秒轮询。
-- **接入绑定**：展示 QQ 扫码绑定二维码与绑定链接，2 秒轮询绑定状态，过期自动换码；支持重新绑定与解绑（文件/环境变量锁定时只读）。
+- **机器人**：在线新增/删除机器人、查看各通道状态，并跳转到指定机器人的绑定、人格与规则配置。
+- **接入绑定**：顶部切换当前机器人，展示其扫码绑定二维码与链接，2 秒轮询绑定状态，过期自动换码；支持重新绑定与解绑（文件/环境变量锁定时只读），通道配置按通道分别编辑。
+- **人格 / 群规则**：按机器人选择人格文件与专属规则覆盖；未覆盖的规则继承全局值。
 - **模型接入**：在页面新增/编辑/删除/测试 LLM 提供方并选择默认提供方与模型，支持 `openai-compatible`、`anthropic-compatible`；改动即时生效，无需重启。
 - **实时日志**：历史日志 + SSE 实时追加，支持级别与关键字过滤、自动滚动、复制。
 - **调试对话**：直接调用 Agent 运行时（会话隔离为 `debug/c2c/admin`），展示回复、模型、token 用量与轮次。
@@ -175,10 +185,13 @@ REST API（请求头 `Authorization: Bearer <admin_token>`）：
 | PATCH | `/api/v1/providers/{name}` | 修改提供方字段（`api_key` 为 `****` 表示不变） |
 | DELETE | `/api/v1/providers/{name}` | 删除由数据库定义的提供方（默认提供方或文件/环境锁定者不可删） |
 | POST | `/api/v1/providers/{name}/test` | 测试提供方连通性，失败返回 502 |
-| GET | `/api/v1/bind/qq` | 当前 QQ 绑定状态（phase/url/app_id/locked_by 等） |
-| POST | `/api/v1/bind/qq/start` | 为未绑定通道创建扫码任务（等待中幂等） |
-| POST | `/api/v1/bind/qq/refresh` | 丢弃当前任务并生成新二维码（可覆盖已绑定） |
-| POST | `/api/v1/bind/qq/unbind` | 取消任务、删除已保存凭据并停止通道 |
+| GET/POST | `/api/v1/channels` | 列出通道 / 新增机器人 `{"id":"qq-second"}` |
+| DELETE | `/api/v1/channels/{id}` | 删除管理台创建的机器人（config.yaml 通道返回 409） |
+| GET | `/api/v1/bind/qq[/{id}]` | 指定机器人的 QQ 绑定状态（不传 id 为兼容第一个通道） |
+| POST | `/api/v1/bind/qq[/{id}]/start` | 为未绑定通道创建扫码任务（等待中幂等） |
+| POST | `/api/v1/bind/qq[/{id}]/refresh` | 丢弃当前任务并生成新二维码（可覆盖已绑定） |
+| POST | `/api/v1/bind/qq[/{id}]/unbind` | 取消任务、删除已保存凭据并停止通道 |
+| GET/PUT/DELETE | `/api/v1/persona*?channel_id=<id>` | 按机器人读写人格文件（不带 `channel_id` 为全局人格） |
 
 扫码绑定错误语义：凭据被 `config.yaml`/环境变量锁定或没有可用通道返回 409（锁定响应带 `locked_by: file|env`），上游 QQ 接口失败返回 502，解绑时存储失败返回 500。
 
@@ -264,5 +277,6 @@ go test ./... -count=1
 - **P0（已完成）**：单二进制启动、QQ 官方 API 私聊/群 @ 多轮对话、会话重启保留、被动回复降级与 `msg_seq`、内置命令、Web 管理台（登录/概览/接入绑定/实时日志/调试对话）、黑名单/未授权零副作用、空闲内存实测约 16.5MB WorkingSet；DeepSeek `deepseek-chat` / `deepseek-reasoner` 已用真实 API 联调通过。
 - **QQ 扫码绑定（已完成）**：管理台「接入绑定」页 + `/api/v1/bind/qq*` 接口 + q.qq.com 绑定协议客户端（create_bind_task / poll_bind_result / AES-GCM 解密），凭据写入 SQLite settings 并热启动通道，重启自动恢复；支持过期自动换码、刷新、解绑与文件/env 锁定只读。
 - **多平台模型接入（已完成）**：`openai-compatible` / `anthropic-compatible` 提供方工厂、`agent.Manager` 热加载、`/api/v1/providers*` 接口与管理台「模型接入」页。
+- **多 QQ 机器人（已完成）**：管理台在线增删、`bots.<id>` 目录式配置与 `channels.<id>.*` 动态键迁移、per-channel 扫码绑定状态机、per-bot 人格/规则/会话/记忆隔离，管理台「机器人」页与按机器人切换的绑定/人格/规则页。
 - **P1 / P2（已完成）**：唤醒词引擎、静默窗口/分片合并、人格 lessons 与世界书、梗图库、记忆（FTS5 + 可选向量 + RRF）、媒体账本、管理台配置表单、主动搭话、MCP 扩展、TTS、备份恢复等，详见 [docs/subsystems/overview.md](docs/subsystems/overview.md) 与 [docs/subsystems/](docs/subsystems/README.md)。
-- **P3（规划中）**：OneBot v11 适配器、多机器人实例等。
+- **P3（规划中）**：OneBot v11 适配器、定时任务增强、插件市场/导入导出等。

@@ -33,7 +33,7 @@ type ChannelStatus struct {
 	LastEventAt *time.Time `json:"last_event_at,omitempty"`
 }
 
-// BindState is the QR bind state of the primary QQ channel.
+// BindState is the QR bind state of one QQ channel.
 type BindState struct {
 	ChannelID string     `json:"channel_id,omitempty"`
 	Phase     string     `json:"phase"` // idle | waiting | saving | bound | failed | unavailable
@@ -48,10 +48,11 @@ type BindState struct {
 // Binder drives QQ QR binding: start/refresh an ephemeral bind task, report
 // its state, and unbind stored credentials.
 type Binder interface {
-	BindState() BindState
-	StartBind(ctx context.Context) (BindState, error)
-	RefreshBind(ctx context.Context) (BindState, error)
-	Unbind(ctx context.Context) (BindState, error)
+	// channelID "" selects the first qqofficial channel (legacy routes).
+	BindState(channelID string) BindState
+	StartBind(ctx context.Context, channelID string) (BindState, error)
+	RefreshBind(ctx context.Context, channelID string) (BindState, error)
+	Unbind(ctx context.Context, channelID string) (BindState, error)
 }
 
 // DebugUsage is the token usage of a debug turn.
@@ -158,6 +159,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/bind/qq/start", s.withAuth(s.handleBindStart))
 	mux.HandleFunc("POST /api/v1/bind/qq/refresh", s.withAuth(s.handleBindRefresh))
 	mux.HandleFunc("POST /api/v1/bind/qq/unbind", s.withAuth(s.handleBindUnbind))
+	mux.HandleFunc("GET /api/v1/bind/qq/{id}", s.withAuth(s.handleBindState))
+	mux.HandleFunc("POST /api/v1/bind/qq/{id}/start", s.withAuth(s.handleBindStart))
+	mux.HandleFunc("POST /api/v1/bind/qq/{id}/refresh", s.withAuth(s.handleBindRefresh))
+	mux.HandleFunc("POST /api/v1/bind/qq/{id}/unbind", s.withAuth(s.handleBindUnbind))
 	mux.HandleFunc("GET /api/v1/config", s.withAuth(s.handleConfig))
 	mux.HandleFunc("PATCH /api/v1/settings", s.withAuth(s.handleSettingsPatch))
 	mux.HandleFunc("GET /api/v1/providers", s.withAuth(s.handleProvidersList))
@@ -167,6 +172,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/providers/{name}/test", s.withAuth(s.handleProviderProbe))
 	mux.HandleFunc("GET /api/v1/rules", s.withAuth(s.handleRules))
 	mux.HandleFunc("GET /api/v1/channels", s.withAuth(s.handleChannelsList))
+	mux.HandleFunc("POST /api/v1/channels", s.withAuth(s.handleChannelCreate))
+	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.withAuth(s.handleChannelDelete))
 	mux.HandleFunc("PATCH /api/v1/channels/{id}", s.withAuth(s.handleChannelPatch))
 	mux.HandleFunc("POST /api/v1/channels/{id}/restart", s.withAuth(s.handleChannelRestart))
 	mux.HandleFunc("GET /api/v1/sessions", s.withAuth(s.handleSessionsList))
@@ -510,7 +517,7 @@ func (s *Server) handleBindState(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "binding unavailable"})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.opts.Binder.BindState())
+	writeJSON(w, http.StatusOK, s.opts.Binder.BindState(strings.TrimSpace(r.PathValue("id"))))
 }
 
 func (s *Server) handleBindStart(w http.ResponseWriter, r *http.Request) {
@@ -530,20 +537,21 @@ func (s *Server) bindAction(w http.ResponseWriter, r *http.Request, action strin
 		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "binding unavailable"})
 		return
 	}
+	id := strings.TrimSpace(r.PathValue("id"))
 	var (
 		st  BindState
 		err error
 	)
 	switch action {
 	case "start":
-		st, err = s.opts.Binder.StartBind(r.Context())
+		st, err = s.opts.Binder.StartBind(r.Context(), id)
 	case "refresh":
-		st, err = s.opts.Binder.RefreshBind(r.Context())
+		st, err = s.opts.Binder.RefreshBind(r.Context(), id)
 	case "unbind":
-		st, err = s.opts.Binder.Unbind(r.Context())
+		st, err = s.opts.Binder.Unbind(r.Context(), id)
 	}
 	if err != nil {
-		cur := s.opts.Binder.BindState()
+		cur := s.opts.Binder.BindState(id)
 		status := http.StatusBadGateway
 		body := errorBody{Error: err.Error(), LockedBy: cur.LockedBy}
 		switch {

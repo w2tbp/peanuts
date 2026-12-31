@@ -85,6 +85,7 @@ type App struct {
 	extToolNames   map[string]bool
 	stickers       *sticker.Library
 	persona        *persona.FileLoader
+	personaRouter  *botPersonaRouter
 	streamSeq      atomic.Uint64
 	personaFiles   personaPaths
 	interceptDedup *pipeline.Dedup
@@ -103,12 +104,12 @@ type App struct {
 	channels []*channelRuntime
 	runCtx   context.Context
 
-	// bindMu guards bindSess and the bind worker lifecycle; bindOp serializes
-	// credential persistence against unbind.
+	// bindMu guards bindSess (one QR task per channel ID) and the bind worker
+	// lifecycle; bindOp serializes credential persistence against unbind.
 	bindMu     sync.Mutex
 	bindOp     sync.Mutex
 	bindClient *qqofficial.QRConnect
-	bindSess   *bindSession
+	bindSess   map[string]*bindSession
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -164,6 +165,17 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	settings, err := db.LoadSettings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("app: load settings: %w", err)
+	}
+	if updates, unsets := config.MigrateLegacyChannelKeys(fileBytes, settings); len(updates) > 0 || len(unsets) > 0 {
+		if err := db.UpdateSettings(ctx, updates, unsets); err != nil {
+			return nil, fmt.Errorf("app: migrate channel settings: %w", err)
+		}
+		for k, v := range updates {
+			settings[k] = v
+		}
+		for _, k := range unsets {
+			delete(settings, k)
+		}
 	}
 	cfgMgr, err := config.Load(fileBytes, config.Options{DB: settings})
 	if err != nil {
@@ -296,6 +308,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Log:               log,
 	})
 	a.persona = personaLoader
+	a.personaRouter = newBotPersonaRouter(a, pc.Enabled)
 	stickersDir := resolveStickerDir(opts.DataDir, cfg.Stickers.Dir)
 	a.stickers = sticker.New(stickersDir)
 	backupConfigPath := filepath.Join(opts.DataDir, "config.yaml")
@@ -401,9 +414,13 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Sessions:     db,
 		Tools:        tools,
 		Persona:      personaLoader,
+		PersonaFor:   a.personaRouter.For,
 		Stickers:     a.stickers,
 		StickerLevel: func() string {
 			return a.cfgMgr.Current().Config().Rules.StickerLevel
+		},
+		StickerLevelFor: func(channelID string) string {
+			return a.channelRules(channelID).StickerLevel
 		},
 		Presets:       agentPresets(cfg),
 		DefaultPreset: defaultPresetName(cfg),
@@ -591,13 +608,7 @@ func (a *App) setupChannels(cfg *config.Config) error {
 			Active:      quiet.Active,
 			Silent:      a.groupSilent,
 			Untriggered: history.RecordUntriggered,
-			Words: func() pipeline.WakeWordTables {
-				wc := a.cfgMgr.Current().Config().Rules.Wake
-				if !wc.Enabled {
-					return pipeline.WakeWordTables{}
-				}
-				return pipeline.WakeWordTables{Strong: wc.Strong, Weak: wc.Weak, Excludes: wc.Excludes}
-			},
+			WordsFor:    a.wakeWordsFor,
 			AppID: func(channelID string) string {
 				for _, cc := range a.cfgMgr.Current().Config().Channels {
 					if cc.ID == channelID {

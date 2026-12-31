@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { NButton, NInput, NInputNumber, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { NButton, NInput, NInputNumber, NSelect, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
 import QRCode from 'qrcode'
 import { ApiError, apiFetch } from '../api'
 import SettingField from '../components/SettingField.vue'
+import { useBotsStore } from '../stores/bots'
 import type { BindState, ChannelPatch, ChannelView, ChannelsView } from '../types'
 import { errorText } from '../utils/config'
 import { formatTime } from '../utils/format'
@@ -23,6 +24,7 @@ interface ChannelForm {
 }
 
 const message = useMessage()
+const bots = useBotsStore()
 const state = ref<BindState | null>(null)
 const error = ref('')
 const busy = ref('')
@@ -84,8 +86,18 @@ function apply(next: BindState) {
   }
 }
 
+function bindPath(action?: string): string {
+  const id = bots.selected?.id ?? ''
+  const base = id ? `/api/v1/bind/qq/${encodeURIComponent(id)}` : '/api/v1/bind/qq'
+  return action ? `${base}/${action}` : base
+}
+
 async function loadState() {
-  const next = await apiFetch<BindState>('/api/v1/bind/qq')
+  if (!bots.selected) {
+    apply({ phase: 'unavailable', bound: false, reason: '尚未配置机器人，请先到「机器人」页新增。' })
+    return { phase: 'unavailable', bound: false } as BindState
+  }
+  const next = await apiFetch<BindState>(bindPath())
   apply(next)
   return next
 }
@@ -105,7 +117,7 @@ async function runAction(action: 'start' | 'refresh' | 'unbind') {
   busy.value = action
   error.value = ''
   try {
-    const next = await apiFetch<BindState>(`/api/v1/bind/qq/${action}`, { method: 'POST' })
+    const next = await apiFetch<BindState>(bindPath(action), { method: 'POST' })
     apply(next)
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) return
@@ -121,7 +133,7 @@ async function runAction(action: 'start' | 'refresh' | 'unbind') {
 }
 
 function onUnbind() {
-  if (!window.confirm('解绑会删除已保存的机器人凭据并停止通道，确定继续？')) return
+  if (!window.confirm(`解绑 ${bots.selected?.id ?? ''} 会删除已保存的机器人凭据并停止通道，确定继续？`)) return
   void runAction('unbind')
 }
 
@@ -295,18 +307,41 @@ function stateLabel(state: string): string {
   }
 }
 
-onMounted(async () => {
-  void loadChannels()
+async function initState() {
   try {
     const next = await loadState()
-    if (next.phase === 'idle') {
-      await runAction('start')
-    }
+    if (next.phase === 'idle') await runAction('start')
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) return
     error.value = errorText(e)
   }
+}
+
+let ready = false
+onMounted(async () => {
+  try {
+    await bots.load()
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return
+    channelsError.value = errorText(e)
+  }
+  void loadChannels()
+  ready = true
+  await initState()
 })
+
+watch(
+  () => bots.selectedId,
+  () => {
+    if (!ready) return
+    stopPolling()
+    qrUrl = ''
+    qrDataUrl.value = ''
+    error.value = ''
+    void initState()
+    void loadChannels()
+  },
+)
 
 onBeforeUnmount(stopPolling)
 
@@ -327,7 +362,21 @@ const lockedLabel = computed(() => (state.value?.locked_by === 'env' ? '环境�
       <div class="card">
         <div class="card-title bind-head">
           <span>QQ 机器人接入</span>
+          <span class="toolbar-spacer" />
+          <n-select
+            :value="bots.selectedId"
+            :options="bots.options"
+            :disabled="!bots.options.length"
+            size="small"
+            style="width: 220px"
+            placeholder="选择机器人"
+            @update:value="bots.select"
+          />
           <n-tag v-if="state.channel_id" size="small" :bordered="false">{{ state.channel_id }}</n-tag>
+        </div>
+        <div class="muted" style="margin-bottom: 10px">
+          每个机器人独立扫码绑定；新增/删除机器人请到
+          <router-link to="/bots" class="inline-link">机器人</router-link> 页。
         </div>
 
         <template v-if="phase === 'bound'">
@@ -464,7 +513,7 @@ const lockedLabel = computed(() => (state.value?.locked_by === 'env' ? '环境�
               <n-tag size="tiny" :bordered="false">{{ f.ch.kind }}</n-tag>
               <n-tag v-if="f.ch.bound" size="tiny" type="success" :bordered="false">已绑定</n-tag>
               <n-tag v-else size="tiny" type="warning" :bordered="false">未绑定</n-tag>
-              <span class="muted">channels.{{ f.ch.index }}</span>
+              <span class="muted">channels.{{ f.ch.id }}</span>
               <span class="toolbar-spacer" />
               <n-button
                 size="tiny"

@@ -144,12 +144,13 @@ Agent.Run（循环，≤ max_tool_iterations）
 ├── peanuts.db           # SQLite 主库（+ -wal/-shm）
 ├── media/               # 媒体缓存（按日期分目录，TTL 清理）
 ├── stickers/            # 梗图库
-├── persona/             # 人格文件
+├── persona/             # 全局人格文件（bot 缺失文件时的回退）
 │   ├── direct.md        # 私聊人格
 │   ├── group.md         # 群聊人格
 │   ├── sticker-levels.md # 梗图积极度档位改写文案（首次启动可自动生成）
 │   ├── lessons/         # 经验教训 *.md
 │   └── worldbook/       # 世界书 *.md（front matter keywords/scope，命中才注入）
+├── bots/<id>/persona/   # 每个机器人独立人格（dir/group/lessons/worldbook/sticker-levels）
 ├── logs/                # 滚动日志文件（可选）
 └── backups/             # 备份 zip（数据库快照 + config.yaml + persona/ + stickers/）
 ```
@@ -252,7 +253,9 @@ peanuts/
 
 ### 6.4 P3 — 扩展与多实例
 
-OneBot v11 适配器（仅新增 `channel/onebot11` 实现）、多机器人实例（多通道并存、per-bot 数据隔离）、定时任务增强、插件市场/导入导出。
+OneBot v11 适配器（仅新增 `channel/onebot11` 实现）、定时任务增强、插件市场/导入导出。
+
+> 多机器人实例已提前落地：管理台 `bots.<id>` 目录在线增删、`channels.<id>.*` 动态键（含旧下标键启动迁移）、per-channel 扫码绑定状态机、`<data>/bots/<id>/persona` 人格与按 bot 规则覆盖；会话/消息/记忆表以 `channel_id` 为复合键天然隔离。见 [config-and-settings.md](config-and-settings.md)、[channel-qq.md](channel-qq.md)、[persona-and-memory.md](persona-and-memory.md)。
 
 ## 7. 测试与质量门禁
 

@@ -109,6 +109,15 @@ func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
 		"channels.0.owners",
 		"channels.0.streaming",
 		"channels.0.text_chunk_limit",
+		"channels.0.rules.sticker_level",
+		"channels.0.rules.wake.enabled",
+		"channels.0.rules.wake.strong",
+		"channels.0.rules.wake.weak",
+		"channels.0.rules.wake.excludes",
+		"channels.0.rules.quiet_window.idle_ms",
+		"channels.0.rules.quiet_window.empty_shell_ms",
+		"channels.0.rules.quiet_window.max_wait_ms",
+		"channels.0.rules.quiet_window.max_fragments",
 		"memory.enabled",
 		"memory.consolidate.enabled",
 		"memory.consolidate.schedule",
@@ -142,8 +151,8 @@ func TestDynamicKeysAndSnapshotCopies(t *testing.T) {
 	if !sort.StringsAreSorted(keys) {
 		t.Errorf("DynamicKeys should be sorted")
 	}
-	if len(keys) != len(DynamicKeys(0))+12 {
-		t.Errorf("per-channel dynamic key count = %d, want 12", len(keys)-len(DynamicKeys(0)))
+	if len(keys) != len(DynamicKeys(0))+len(channelFields) {
+		t.Errorf("per-channel dynamic key count = %d, want %d", len(keys)-len(DynamicKeys(0)), len(channelFields))
 	}
 
 	snap := m.Current()

@@ -114,7 +114,7 @@ type MemoryRecaller interface {
 }
 
 type RuntimeOptions struct {
-	Provider     Provider
+	Provider Provider
 	// ProviderFn, when set, supplies the current Provider on each use so
 	// admin changes to llm.providers apply without a restart.
 	ProviderFn   func() Provider
@@ -123,13 +123,19 @@ type RuntimeOptions struct {
 	Sessions     session.Store
 	Tools        tool.Registry
 	Persona      persona.Loader
-	Stickers     StickerCatalog
-	Memory       MemoryRecaller
+	// PersonaFor, when set, resolves the persona loader by channel ID so each
+	// bot can have its own persona/worldbook/lessons files.
+	PersonaFor func(channelID string) persona.Loader
+	Stickers   StickerCatalog
+	Memory     MemoryRecaller
 	// StickerLevel returns the current rules.sticker_level (off|quiet|normal|
 	// active); it is read per turn so admin changes apply without restart.
 	StickerLevel func() string
-	Deliverer    Deliverer
-	Usage        usage.Store
+	// StickerLevelFor resolves the level per bot, falling back to
+	// StickerLevel when it returns an empty string.
+	StickerLevelFor func(channelID string) string
+	Deliverer       Deliverer
+	Usage           usage.Store
 	// Presets maps preset names to prompt snippets and tool whitelists; an
 	// empty session preset follows DefaultPreset when one is set.
 	Presets           map[string]Preset
@@ -182,31 +188,33 @@ type callAcc struct {
 // Runtime assembles context, runs the streaming tool loop, persists messages
 // and records usage. It also implements command's Runtime and ModelCatalog.
 type Runtime struct {
-	provider       Provider
-	providerFn     func() Provider
-	defaultModel   string
-	models         []string
-	sessions       session.Store
-	tools          tool.Registry
-	persona        persona.Loader
-	stickers       StickerCatalog
-	memory         MemoryRecaller
-	stickerLevel   func() string
-	tuning         func() RuntimeTuning
-	onEpochChanged func(sessionID string, epoch int)
-	presets        map[string]Preset
-	defaultPreset  string
-	deliverer      Deliverer
-	usage          usage.Store
-	historyLimit   int
-	maxToolIter    int
-	maxToolFiles   int
-	timeout        time.Duration
-	contextWindow  int
-	compressRatio  float64
-	keepRecent     int
-	log            *slog.Logger
-	now            func() time.Time
+	provider        Provider
+	providerFn      func() Provider
+	defaultModel    string
+	models          []string
+	sessions        session.Store
+	tools           tool.Registry
+	persona         persona.Loader
+	personaFor      func(channelID string) persona.Loader
+	stickers        StickerCatalog
+	memory          MemoryRecaller
+	stickerLevel    func() string
+	stickerLevelFor func(channelID string) string
+	tuning          func() RuntimeTuning
+	onEpochChanged  func(sessionID string, epoch int)
+	presets         map[string]Preset
+	defaultPreset   string
+	deliverer       Deliverer
+	usage           usage.Store
+	historyLimit    int
+	maxToolIter     int
+	maxToolFiles    int
+	timeout         time.Duration
+	contextWindow   int
+	compressRatio   float64
+	keepRecent      int
+	log             *slog.Logger
+	now             func() time.Time
 
 	mu     sync.Mutex
 	active map[string]*runHandle
@@ -243,32 +251,34 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 		models = []string{opts.DefaultModel}
 	}
 	return &Runtime{
-		provider:       opts.Provider,
-		providerFn:     opts.ProviderFn,
-		defaultModel:   opts.DefaultModel,
-		models:         models,
-		sessions:       opts.Sessions,
-		tools:          opts.Tools,
-		persona:        opts.Persona,
-		stickers:       opts.Stickers,
-		memory:         opts.Memory,
-		stickerLevel:   opts.StickerLevel,
-		tuning:         opts.Tuning,
-		onEpochChanged: opts.OnEpochChanged,
-		presets:        opts.Presets,
-		defaultPreset:  opts.DefaultPreset,
-		deliverer:      opts.Deliverer,
-		usage:          opts.Usage,
-		historyLimit:   opts.HistoryLimit,
-		maxToolIter:    opts.MaxToolIterations,
-		maxToolFiles:   opts.MaxToolFiles,
-		timeout:        opts.ProcessingTimeout,
-		contextWindow:  ctxOpts.WindowTokens,
-		compressRatio:  ctxOpts.CompressAtRatio,
-		keepRecent:     ctxOpts.KeepRecent,
-		log:            opts.Logger,
-		now:            opts.Now,
-		active:         make(map[string]*runHandle),
+		provider:        opts.Provider,
+		providerFn:      opts.ProviderFn,
+		defaultModel:    opts.DefaultModel,
+		models:          models,
+		sessions:        opts.Sessions,
+		tools:           opts.Tools,
+		persona:         opts.Persona,
+		personaFor:      opts.PersonaFor,
+		stickers:        opts.Stickers,
+		memory:          opts.Memory,
+		stickerLevel:    opts.StickerLevel,
+		stickerLevelFor: opts.StickerLevelFor,
+		tuning:          opts.Tuning,
+		onEpochChanged:  opts.OnEpochChanged,
+		presets:         opts.Presets,
+		defaultPreset:   opts.DefaultPreset,
+		deliverer:       opts.Deliverer,
+		usage:           opts.Usage,
+		historyLimit:    opts.HistoryLimit,
+		maxToolIter:     opts.MaxToolIterations,
+		maxToolFiles:    opts.MaxToolFiles,
+		timeout:         opts.ProcessingTimeout,
+		contextWindow:   ctxOpts.WindowTokens,
+		compressRatio:   ctxOpts.CompressAtRatio,
+		keepRecent:      ctxOpts.KeepRecent,
+		log:             opts.Logger,
+		now:             opts.Now,
+		active:          make(map[string]*runHandle),
 	}
 }
 
@@ -1058,10 +1068,22 @@ func (r *Runtime) ContextUsage(ctx context.Context, sess session.Session) (int, 
 func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time) string {
 	base := persona.BaseRules
 	level := persona.StickerNormal
-	if r.stickerLevel != nil {
+	if r.stickerLevelFor != nil {
+		if l := r.stickerLevelFor(req.Session.ChannelID); l != "" {
+			level = l
+		} else if r.stickerLevel != nil {
+			level = r.stickerLevel()
+		}
+	} else if r.stickerLevel != nil {
 		level = r.stickerLevel()
 	}
-	if r.persona != nil {
+	loader := r.persona
+	if r.personaFor != nil {
+		if p := r.personaFor(req.Session.ChannelID); p != nil {
+			loader = p
+		}
+	}
+	if loader != nil {
 		var (
 			p   persona.Prompt
 			err error
@@ -1070,12 +1092,12 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 		if req.Proactive && strings.TrimSpace(req.ProactiveHint) != "" {
 			personaText = req.ProactiveHint
 		}
-		if tl, ok := r.persona.(persona.TextLoader); ok {
+		if tl, ok := loader.(persona.TextLoader); ok {
 			p, err = tl.LoadWithLevelText(ctx, req.Session.Scope, level, personaText)
-		} else if sl, ok := r.persona.(persona.StickerLoader); ok {
+		} else if sl, ok := loader.(persona.StickerLoader); ok {
 			p, err = sl.LoadWithLevel(ctx, req.Session.Scope, level)
 		} else {
-			p, err = r.persona.Load(ctx, req.Session.Scope)
+			p, err = loader.Load(ctx, req.Session.Scope)
 		}
 		if err != nil {
 			r.log.Warn("persona load failed", "err", err)

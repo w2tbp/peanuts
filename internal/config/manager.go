@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,18 +76,55 @@ var dynamicExact = map[string]bool{
 	"tools.qq_send.mode":                true,
 }
 
+// Channel keys are indexed by channel ID so adding/removing a bot never
+// shifts another bot's credentials or access lists. Numeric IDs are still
+// accepted as legacy aliases (they resolve to the same array index).
 var dynamicChannelRe = regexp.MustCompile(
-	`^channels\.\d+\.(enabled|app_id|app_secret|streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny))$`,
+	`^channels\.([A-Za-z0-9_-]+)\.(enabled|app_id|app_secret|streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny)|rules\.(sticker_level|wake\.(enabled|strong|weak|excludes)|quiet_window\.(idle_ms|empty_shell_ms|max_wait_ms|max_fragments)))$`,
 )
+
+var dynamicBotRe = regexp.MustCompile(`^bots\.([A-Za-z0-9_-]+)$`)
 
 var dynamicProviderRe = regexp.MustCompile(
 	`^llm\.providers\.([A-Za-z0-9_-]+)\.(type|base_url|api_key|models)$`,
 )
 
+var channelIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 var providerFields = []string{"type", "base_url", "api_key", "models"}
 
+var channelFields = []string{
+	"enabled", "app_id", "app_secret", "streaming", "text_chunk_limit", "owners",
+	"access.c2c_mode", "access.c2c_allow", "access.c2c_deny",
+	"access.group_mode", "access.group_allow", "access.group_deny",
+	"rules.sticker_level", "rules.wake.enabled", "rules.wake.strong",
+	"rules.wake.weak", "rules.wake.excludes",
+	"rules.quiet_window.idle_ms", "rules.quiet_window.empty_shell_ms",
+	"rules.quiet_window.max_wait_ms", "rules.quiet_window.max_fragments",
+}
+
 func isDynamicKey(key string) bool {
-	return dynamicExact[key] || dynamicChannelRe.MatchString(key) || dynamicProviderRe.MatchString(key)
+	return dynamicExact[key] || dynamicChannelRe.MatchString(key) ||
+		dynamicBotRe.MatchString(key) || dynamicProviderRe.MatchString(key)
+}
+
+// ChannelIDFromKey reports the channel ID (or legacy numeric index) addressed
+// by a dynamic channel key.
+func ChannelIDFromKey(key string) (string, bool) {
+	sub := dynamicChannelRe.FindStringSubmatch(key)
+	if sub == nil {
+		return "", false
+	}
+	return sub[1], true
+}
+
+// BotIDFromKey reports the ID of a bot catalog entry key.
+func BotIDFromKey(key string) (string, bool) {
+	sub := dynamicBotRe.FindStringSubmatch(key)
+	if sub == nil {
+		return "", false
+	}
+	return sub[1], true
 }
 
 // ProviderNameFromKey reports the provider name for a dynamic provider key.
@@ -98,26 +136,26 @@ func ProviderNameFromKey(key string) (string, bool) {
 	return sub[1], true
 }
 
-// DynamicKeys returns every dynamic setting key for a config with
-// channelCount channels, sorted alphabetically.
+// DynamicKeys returns every dynamic setting key for channelCount channels
+// with synthetic numeric IDs (kept for callers that only need key shapes).
 func DynamicKeys(channelCount int) []string {
-	return DynamicKeysFor(channelCount, nil)
+	ids := make([]string, channelCount)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i)
+	}
+	return DynamicKeysFor(ids, nil)
 }
 
-// DynamicKeysFor also includes fields of every configured LLM provider.
-func DynamicKeysFor(channelCount int, providers map[string]ProviderConfig) []string {
-	out := make([]string, 0, len(dynamicExact)+channelCount*12+len(providers)*len(providerFields))
+// DynamicKeysFor returns dynamic keys for the given channel IDs, plus fields
+// of every configured LLM provider.
+func DynamicKeysFor(channelIDs []string, providers map[string]ProviderConfig) []string {
+	out := make([]string, 0, len(dynamicExact)+len(channelIDs)*len(channelFields)+len(providers)*len(providerFields))
 	for k := range dynamicExact {
 		out = append(out, k)
 	}
-	for i := 0; i < channelCount; i++ {
-		prefix := fmt.Sprintf("channels.%d.", i)
-		for _, field := range []string{
-			"enabled", "app_id", "app_secret", "streaming", "text_chunk_limit", "owners",
-			"access.c2c_mode", "access.c2c_allow", "access.c2c_deny",
-			"access.group_mode", "access.group_allow", "access.group_deny",
-		} {
-			out = append(out, prefix+field)
+	for _, id := range channelIDs {
+		for _, field := range channelFields {
+			out = append(out, "channels."+id+"."+field)
 		}
 	}
 	for name := range providers {
@@ -127,6 +165,19 @@ func DynamicKeysFor(channelCount int, providers map[string]ProviderConfig) []str
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ValidChannelID reports whether an ID can safely be used as a settings key
+// segment and as a per-bot data directory name.
+func ValidChannelID(id string) bool { return channelIDRe.MatchString(id) }
+
+// ChannelIDs returns the IDs of all effective channels in order.
+func ChannelIDs(c *Config) []string {
+	ids := make([]string, 0, len(c.Channels))
+	for _, ch := range c.Channels {
+		ids = append(ids, ch.ID)
+	}
+	return ids
 }
 
 type Options struct {
@@ -248,6 +299,19 @@ func Load(file []byte, opts Options) (*Manager, error) {
 			fileSources[path] = "file"
 		}
 	})
+	// Channel keys are addressed by ID in the admin API and settings DB.
+	// Keep the numeric form as a legacy alias for file/env lock checks.
+	for i, id := range channelIDsFromMap(fileMap) {
+		if id == "" {
+			continue
+		}
+		numPrefix := "channels." + strconv.Itoa(i) + "."
+		for path, src := range fileSources {
+			if rest, ok := strings.CutPrefix(path, numPrefix); ok {
+				fileSources["channels."+id+"."+rest] = src
+			}
+		}
+	}
 
 	defaultMap, err := structToMap(Defaults())
 	if err != nil {
@@ -327,6 +391,23 @@ func (m *Manager) CanSet(key string) error {
 	}
 	if by := m.fileSources[key]; by != "" {
 		return &LockedError{Key: key, By: by}
+	}
+	if id, ok := ChannelIDFromKey(key); ok {
+		channels := m.Current().Config().Channels
+		found := false
+		if idx, err := strconv.Atoi(id); err == nil {
+			found = idx >= 0 && idx < len(channels)
+		} else {
+			for _, ch := range channels {
+				if ch.ID == id {
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: unknown channel %s", ErrNotDynamic, id)
+		}
 	}
 	return nil
 }
@@ -427,15 +508,51 @@ func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, error) {
 	merged := cloneMap(m.base)
 	applied := map[string]bool{}
 
+	// bots.<id> catalog entries are channels created from the admin console.
+	// They are appended to the baseline channel list before per-channel keys
+	// are applied so ID-keyed settings can address them in the same snapshot.
 	for _, key := range sortedRawKeys(db) {
-		if !isDynamicKey(key) {
+		id, ok := BotIDFromKey(key)
+		if !ok {
 			continue
 		}
 		var val any
 		if err := yaml.Unmarshal(db[key], &val); err != nil {
 			return nil, fmt.Errorf("settings key %s: %w", key, err)
 		}
-		if err := setPath(merged, key, val); err != nil {
+		entry, ok := val.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("settings key %s: expected a mapping", key)
+		}
+		if channelIndexByID(merged, id) >= 0 {
+			continue
+		}
+		entry["id"] = id
+		if _, ok := entry["kind"]; !ok {
+			entry["kind"] = "qqofficial"
+		}
+		arr, _ := merged["channels"].([]any)
+		merged["channels"] = append(arr, entry)
+		applied[key] = true
+	}
+
+	for _, key := range sortedRawKeys(db) {
+		if !isDynamicKey(key) || dynamicBotRe.MatchString(key) {
+			continue
+		}
+		var val any
+		if err := yaml.Unmarshal(db[key], &val); err != nil {
+			return nil, fmt.Errorf("settings key %s: %w", key, err)
+		}
+		path := key
+		if id, ok := ChannelIDFromKey(key); ok {
+			idx := channelIndexByID(merged, id)
+			if idx < 0 {
+				continue // stale key for a removed bot; ignore instead of shifting
+			}
+			path = "channels." + strconv.Itoa(idx) + "." + key[len("channels."+id+"."):]
+		}
+		if err := setPath(merged, path, val); err != nil {
 			return nil, fmt.Errorf("settings key %s: %w", key, err)
 		}
 		applied[key] = true
@@ -464,6 +581,40 @@ func (m *Manager) resolve(db map[string]json.RawMessage) (*Snapshot, error) {
 		sources[k] = "db"
 	}
 	return &Snapshot{cfg: cfg, raw: cloneMap(merged), sources: sources, warnings: warnings}, nil
+}
+
+func channelIDsFromMap(m map[string]any) []string {
+	arr, _ := m["channels"].([]any)
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		ch, ok := item.(map[string]any)
+		if !ok {
+			out = append(out, "")
+			continue
+		}
+		id, _ := ch["id"].(string)
+		out = append(out, id)
+	}
+	return out
+}
+
+// channelIndexByID resolves a channel ID (or legacy numeric index) to the
+// position in the effective channels array.
+func channelIndexByID(root map[string]any, id string) int {
+	arr, _ := root["channels"].([]any)
+	if idx, err := strconv.Atoi(id); err == nil && idx >= 0 && idx < len(arr) {
+		return idx
+	}
+	for i, item := range arr {
+		ch, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cid, _ := ch["id"].(string); cid == id {
+			return i
+		}
+	}
+	return -1
 }
 
 // normalizeChannels fills per-channel defaults that cannot come from the
@@ -596,10 +747,22 @@ func validate(c *Config) (warnings []string, err error) {
 		if strings.TrimSpace(ch.ID) == "" {
 			return nil, fmt.Errorf("%s.id is required", prefix)
 		}
+		if !channelIDRe.MatchString(ch.ID) {
+			return nil, fmt.Errorf("%s.id %q must contain only letters, digits, '-' or '_'", prefix, ch.ID)
+		}
 		if seen[ch.ID] {
 			return nil, fmt.Errorf("%s.id %q is duplicated", prefix, ch.ID)
 		}
 		seen[ch.ID] = true
+		if ch.Rules != nil {
+			if lvl := ch.Rules.StickerLevel; lvl != "" && lvl != "off" && lvl != "quiet" && lvl != "normal" && lvl != "active" {
+				return nil, fmt.Errorf("%s.rules.sticker_level %q must be off|quiet|normal|active", prefix, lvl)
+			}
+			q := ch.Rules.QuietWindow
+			if q.IdleMS < 0 || q.EmptyShellMS < 0 || q.MaxWaitMS < 0 || q.MaxFragments < 0 {
+				return nil, fmt.Errorf("%s.rules.quiet_window values must be >= 0", prefix)
+			}
+		}
 		if ch.Kind != "qqofficial" {
 			return nil, fmt.Errorf("%s.kind %q is unsupported (only qqofficial)", prefix, ch.Kind)
 		}

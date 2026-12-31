@@ -21,11 +21,13 @@ const previewScope = ref<'direct' | 'group'>('direct')
 const newLesson = ref('')
 
 const dirty = computed(() => editor.value !== saved.value)
-const isLesson = computed(() => selected.value.startsWith('lessons/'))
+const fileKind = computed(() => (selected.value.startsWith('lessons/') ? 'lessons' : selected.value.startsWith('worldbook/') ? 'worldbook' : ''))
+const deletable = computed(() => fileKind.value !== '')
 const fileList = computed<PersonaFileInfo[]>(() => {
   const list = view.value?.files ?? []
   if (selected.value && !list.some((f) => f.path === selected.value)) {
-    return [...list, { path: selected.value, kind: 'lessons', exists: false, size: 0 }]
+    const kind = selected.value.startsWith('worldbook/') ? 'worldbook' : 'lessons'
+    return [...list, { path: selected.value, kind, exists: false, size: 0 }]
   }
   return list
 })
@@ -41,6 +43,8 @@ function kindLabel(kind: string): string {
       return '档位文案'
     case 'lessons':
       return '经验'
+    case 'worldbook':
+      return '世界书'
     default:
       return kind
   }
@@ -135,10 +139,11 @@ async function saveFile() {
   }
 }
 
-async function createLesson() {
+async function createPersonaFile(kind: 'lessons' | 'worldbook') {
+  const label = kind === 'worldbook' ? '世界书' : '经验'
   const name = newLesson.value.trim()
   if (!name) {
-    message.warning('请输入经验文件名')
+    message.warning(`请输入${label}文件名`)
     return
   }
   if (name.length > 120 || !name.toLowerCase().endsWith('.md') || name.length <= 3) {
@@ -150,7 +155,7 @@ async function createLesson() {
     return
   }
   if (dirty.value && !window.confirm('当前文件有未保存修改，切换会丢弃这些修改，确定继续？')) return
-  const path = `lessons/${name}`
+  const path = `${kind}/${name}`
   newLesson.value = ''
   if (view.value?.files.some((f) => f.path === path && f.exists)) {
     selected.value = path
@@ -163,10 +168,11 @@ async function createLesson() {
   saved.value = ''
 }
 
-async function deleteLesson() {
+async function deleteFile() {
   if (deleting.value) return
-  if (!isLesson.value || !fileInfo.value?.exists) return
-  if (!window.confirm(`删除经验文件 ${selected.value}？此操作不可恢复。`)) return
+  if (!deletable.value || !fileInfo.value?.exists) return
+  const label = fileKind.value === 'worldbook' ? '世界书' : '经验'
+  if (!window.confirm(`删除${label}文件 ${selected.value}？此操作不可恢复。`)) return
   deleting.value = true
   error.value = ''
   try {
@@ -177,7 +183,7 @@ async function deleteLesson() {
     fileInfo.value = null
     await loadView()
     await loadFile()
-    message.success('已删除经验文件')
+    message.success(`已删除${label}文件`)
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) return
     error.value = errorText(e)
@@ -211,7 +217,7 @@ function discard() {
           <n-tag size="small" :bordered="false">梗图档位：{{ stickerLabel(view.sticker_level) }}</n-tag>
         </div>
         <div class="muted">
-          人格文件会在保存后清空缓存并立即生效；私聊使用 direct.md，群聊使用 group.md，lessons 下的经验对两种场景共享。
+          人格文件会在保存后清空缓存并立即生效；私聊使用 direct.md，群聊使用 group.md，lessons 下的经验对两种场景共享；worldbook 下的世界书按关键词和范围命中后才注入。
         </div>
         <div v-if="!view.enabled" class="warning-item">人格功能当前在配置中关闭（persona.enabled = false），修改文件不会生效。</div>
       </div>
@@ -237,10 +243,11 @@ function discard() {
           <n-input
             v-model:value="newLesson"
             size="small"
-            placeholder="新经验文件名，例如 语气习惯.md"
-            @keyup.enter="createLesson"
+            placeholder="新文件名，例如 语气习惯.md"
+            @keyup.enter="createPersonaFile('lessons')"
           />
-          <n-button size="small" @click="createLesson">新建经验</n-button>
+          <n-button size="small" @click="createPersonaFile('lessons')">新建经验</n-button>
+          <n-button size="small" @click="createPersonaFile('worldbook')">新建世界书</n-button>
         </div>
       </div>
 
@@ -256,6 +263,9 @@ function discard() {
           <n-spin size="small" />
         </div>
         <template v-else>
+          <div v-if="fileKind === 'worldbook'" class="muted" style="margin-bottom: 8px">
+            世界书文件使用 YAML front matter，例如 keywords: [咖啡, 拿铁] 与 scope: group（all / c2c / group）；消息命中关键词时正文才会注入提示词。
+          </div>
           <n-input
             v-model:value="editor"
             type="textarea"
@@ -266,8 +276,8 @@ function discard() {
           <div class="persona-editor-foot">
             <span class="muted">{{ editor.length }} 字符 · 上限 512 KB</span>
             <span class="toolbar-spacer" />
-            <n-button v-if="isLesson && fileInfo?.exists" size="small" type="error" ghost :loading="deleting" :disabled="saving || deleting" @click="deleteLesson">
-              删除经验
+            <n-button v-if="deletable && fileInfo?.exists" size="small" type="error" ghost :loading="deleting" :disabled="saving || deleting" @click="deleteFile">
+              删除{{ fileKind === 'worldbook' ? '世界书' : '经验' }}
             </n-button>
             <n-button size="small" quaternary :disabled="!dirty || saving" @click="discard">放弃修改</n-button>
             <n-button size="small" type="primary" :loading="saving" :disabled="!dirty || saving || deleting" @click="saveFile">

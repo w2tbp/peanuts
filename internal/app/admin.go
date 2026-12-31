@@ -36,6 +36,7 @@ type personaPaths struct {
 	direct        string
 	group         string
 	lessons       string
+	worldbook     string
 	stickerLevels string
 }
 
@@ -657,20 +658,30 @@ func (a *App) resolvePersonaPath(path string) (kind, full string, err error) {
 		}
 		return "sticker_levels", a.personaFiles.stickerLevels, nil
 	}
-	const lessonsPrefix = "lessons/"
-	if !strings.HasPrefix(path, lessonsPrefix) {
-		return "", "", server.NewBadRequest("unsupported persona file path")
+	for _, sub := range []struct {
+		prefix string
+		kind   string
+		dir    string
+		label  string
+	}{
+		{"lessons/", "lessons", a.personaFiles.lessons, "lesson"},
+		{"worldbook/", "worldbook", a.personaFiles.worldbook, "worldbook"},
+	} {
+		if !strings.HasPrefix(path, sub.prefix) {
+			continue
+		}
+		name := strings.TrimPrefix(path, sub.prefix)
+		if name == "" || len(name) > 120 || name == "." || name == ".." ||
+			strings.HasPrefix(name, ".") || strings.ContainsAny(name, "/\\:") ||
+			!strings.HasSuffix(strings.ToLower(name), ".md") || len(name) <= 3 {
+			return "", "", server.NewBadRequest("invalid " + sub.label + " file name")
+		}
+		if sub.dir == "" {
+			return "", "", server.NewBadRequest("persona " + sub.kind + " dir is not configured")
+		}
+		return sub.kind, filepath.Join(sub.dir, name), nil
 	}
-	name := strings.TrimPrefix(path, lessonsPrefix)
-	if name == "" || len(name) > 120 || name == "." || name == ".." ||
-		strings.HasPrefix(name, ".") || strings.ContainsAny(name, "/\\:") ||
-		!strings.HasSuffix(strings.ToLower(name), ".md") || len(name) <= 3 {
-		return "", "", server.NewBadRequest("invalid lesson file name")
-	}
-	if a.personaFiles.lessons == "" {
-		return "", "", server.NewBadRequest("persona lessons dir is not configured")
-	}
-	return "lessons", filepath.Join(a.personaFiles.lessons, name), nil
+	return "", "", server.NewBadRequest("unsupported persona file path")
 }
 
 func statPersonaFile(full string) (exists bool, size int64, updated *time.Time) {
@@ -700,8 +711,18 @@ func (a *App) PersonaView(ctx context.Context) (server.PersonaView, error) {
 	add(personaPathDirect, "direct", a.personaFiles.direct)
 	add(personaPathGroup, "group", a.personaFiles.group)
 	add(personaPathStickerLevels, "sticker_levels", a.personaFiles.stickerLevels)
-	if a.personaFiles.lessons != "" {
-		entries, err := os.ReadDir(a.personaFiles.lessons)
+	for _, sub := range []struct {
+		prefix string
+		kind   string
+		dir    string
+	}{
+		{"lessons/", "lessons", a.personaFiles.lessons},
+		{"worldbook/", "worldbook", a.personaFiles.worldbook},
+	} {
+		if sub.dir == "" {
+			continue
+		}
+		entries, err := os.ReadDir(sub.dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return server.PersonaView{}, err
 		}
@@ -710,7 +731,7 @@ func (a *App) PersonaView(ctx context.Context) (server.PersonaView, error) {
 			if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
 				continue
 			}
-			add("lessons/"+name, "lessons", filepath.Join(a.personaFiles.lessons, name))
+			add(sub.prefix+name, sub.kind, filepath.Join(sub.dir, name))
 		}
 	}
 	if a.persona != nil {
@@ -776,12 +797,12 @@ func (a *App) DeletePersonaFile(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if kind != "lessons" {
-		return server.NewBadRequest("only lesson files can be deleted")
+	if kind != "lessons" && kind != "worldbook" {
+		return server.NewBadRequest("only lesson or worldbook files can be deleted")
 	}
 	if err := os.Remove(full); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return server.NewNotFound("lesson file not found")
+			return server.NewNotFound(kind + " file not found")
 		}
 		return err
 	}

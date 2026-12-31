@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"peanuts/internal/channel"
 )
 
@@ -73,18 +75,25 @@ type StickerLoader interface {
 // StickerBlocks maps a level name (quiet/active) to its replacement text.
 type StickerBlocks map[string]string
 
+// TextLoader is implemented by loaders that can inject keyword-triggered
+// worldbook entries based on the current user input.
+type TextLoader interface {
+	LoadWithLevelText(ctx context.Context, scope channel.Scope, level, text string) (Prompt, error)
+}
+
 type cachedFile struct {
 	mtime   time.Time
 	size    int64
 	content string
 }
 
-// FileLoader reads direct/group persona files, lessons/*.md and
-// sticker-levels.md, hot-reloading when mtime or size changes.
+// FileLoader reads direct/group persona files, lessons/*.md, worldbook/*.md
+// and sticker-levels.md, hot-reloading when mtime or size changes.
 type FileLoader struct {
 	directFile        string
 	groupFile         string
 	lessonsDir        string
+	worldbookDir      string
 	stickerLevelsFile string
 	enabled           bool
 	log               *slog.Logger
@@ -98,6 +107,7 @@ type FileLoaderOptions struct {
 	DirectFile        string
 	GroupFile         string
 	LessonsDir        string
+	WorldbookDir      string
 	StickerLevelsFile string
 	Enabled           bool
 	Log               *slog.Logger
@@ -111,6 +121,7 @@ func NewFileLoaderOptions(opts FileLoaderOptions) *FileLoader {
 		directFile:        opts.DirectFile,
 		groupFile:         opts.GroupFile,
 		lessonsDir:        opts.LessonsDir,
+		worldbookDir:      opts.WorldbookDir,
 		stickerLevelsFile: opts.StickerLevelsFile,
 		enabled:           opts.Enabled,
 		log:               opts.Log,
@@ -133,6 +144,7 @@ func NewFileLoader(directFile, groupFile, lessonsDir string, log *slog.Logger) *
 var (
 	_ Loader        = (*FileLoader)(nil)
 	_ StickerLoader = (*FileLoader)(nil)
+	_ TextLoader    = (*FileLoader)(nil)
 )
 
 // ClearCache drops cached file contents so the next Load re-reads from disk.
@@ -150,6 +162,14 @@ func (l *FileLoader) Load(ctx context.Context, scope channel.Scope) (Prompt, err
 // sticker anchor line for level. A disabled loader returns an empty prompt so
 // the runtime falls back to BaseRules alone (generic assistant).
 func (l *FileLoader) LoadWithLevel(ctx context.Context, scope channel.Scope, level string) (Prompt, error) {
+	return l.LoadWithLevelText(ctx, scope, level, "")
+}
+
+// LoadWithLevelText assembles BaseRules + scope persona + lessons + matched
+// worldbook entries and rewrites the sticker anchor line for level. Worldbook
+// entries are injected only when one of their keywords appears in text and
+// their scope matches the conversation.
+func (l *FileLoader) LoadWithLevelText(ctx context.Context, scope channel.Scope, level, text string) (Prompt, error) {
 	if err := ctx.Err(); err != nil {
 		return Prompt{}, err
 	}
@@ -180,9 +200,20 @@ func (l *FileLoader) LoadWithLevel(ctx context.Context, scope channel.Scope, lev
 	}
 	if len(lessons) > 0 {
 		b.WriteString("\n\n# 经验与教训")
-		for _, text := range lessons {
+		for _, lesson := range lessons {
 			b.WriteString("\n\n")
-			b.WriteString(text)
+			b.WriteString(lesson)
+		}
+	}
+
+	entries := l.worldbook(scope, text)
+	if len(entries) > 0 {
+		b.WriteString("\n\n# 世界书")
+		for _, entry := range entries {
+			b.WriteString("\n\n### ")
+			b.WriteString(entry.Name)
+			b.WriteString("\n")
+			b.WriteString(entry.Body)
 		}
 	}
 	out := ApplyStickerLevel(b.String(), level, l.stickerLevels())
@@ -331,6 +362,149 @@ func (l *FileLoader) lessons() ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+type worldbookEntry struct {
+	Name string
+	Body string
+}
+
+// worldbook returns entries from worldbookDir/*.md whose front matter
+// keywords appear in text. Files without valid keywords are skipped.
+//
+// Entry format:
+//
+//	---
+//	keywords: [咖啡, 拿铁]
+//	scope: group   # all | c2c | group
+//	---
+//	条目正文
+func (l *FileLoader) worldbook(scope channel.Scope, text string) []worldbookEntry {
+	if l.worldbookDir == "" || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(l.worldbookDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			l.log.Warn("worldbook dir read failed", "dir", l.worldbookDir, "err", err)
+		}
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	lowerText := strings.ToLower(text)
+	var out []worldbookEntry
+	for _, name := range names {
+		content, err := l.read(filepath.Join(l.worldbookDir, name))
+		if err != nil {
+			l.log.Warn("worldbook load failed", "name", name, "err", err)
+			continue
+		}
+		keywords, entryScope, body, ok := parseWorldbook(content)
+		if !ok || body == "" {
+			continue
+		}
+		if entryScope != "all" && entryScope != string(scope) {
+			continue
+		}
+		if !matchesKeywords(lowerText, keywords) {
+			continue
+		}
+		out = append(out, worldbookEntry{
+			Name: strings.TrimSuffix(name, filepath.Ext(name)),
+			Body: body,
+		})
+	}
+	return out
+}
+
+func parseWorldbook(content string) (keywords []string, scope, body string, ok bool) {
+	text := strings.TrimPrefix(content, "\ufeff")
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "---" {
+		return nil, "", "", false
+	}
+	end := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return nil, "", "", false
+	}
+	var meta struct {
+		Keywords any    `yaml:"keywords"`
+		Scope    string `yaml:"scope"`
+	}
+	if err := yaml.Unmarshal([]byte(strings.Join(lines[1:end], "\n")), &meta); err != nil {
+		return nil, "", "", false
+	}
+	keywords = normalizeKeywords(meta.Keywords)
+	if len(keywords) == 0 {
+		return nil, "", "", false
+	}
+	scope = strings.ToLower(strings.TrimSpace(meta.Scope))
+	if scope == "" {
+		scope = "all"
+	}
+	switch scope {
+	case "all", string(channel.ScopeC2C), string(channel.ScopeGroup):
+	default:
+		return nil, "", "", false
+	}
+	body = strings.TrimSpace(strings.Join(lines[end+1:], "\n"))
+	return keywords, scope, body, true
+}
+
+func normalizeKeywords(v any) []string {
+	var raw []string
+	switch t := v.(type) {
+	case string:
+		raw = strings.FieldsFunc(t, func(r rune) bool {
+			return r == ',' || r == '，' || r == '、' || r == ';' || r == '；'
+		})
+	case []any:
+		for _, item := range t {
+			if s, ok := item.(string); ok {
+				raw = append(raw, s)
+			}
+		}
+	case []string:
+		raw = append(raw, t...)
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, kw := range raw {
+		kw = strings.TrimSpace(kw)
+		if kw == "" {
+			continue
+		}
+		lower := strings.ToLower(kw)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		out = append(out, kw)
+	}
+	return out
+}
+
+func matchesKeywords(lowerText string, keywords []string) bool {
+	for _, kw := range keywords {
+		if strings.Contains(lowerText, strings.ToLower(kw)) {
+			return true
+		}
+	}
+	return false
 }
 
 // read returns the file content, re-reading only when mtime or size changed.

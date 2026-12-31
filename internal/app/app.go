@@ -297,12 +297,14 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		direct:        resolveDataPath(opts.DataDir, pc.DirectFile),
 		group:         resolveDataPath(opts.DataDir, pc.GroupFile),
 		lessons:       resolveDataPath(opts.DataDir, pc.LessonsDir),
+		worldbook:     resolveDataPath(opts.DataDir, pc.WorldbookDir),
 		stickerLevels: resolveDataPath(opts.DataDir, pc.StickerLevelsFile),
 	}
 	personaLoader := persona.NewFileLoaderOptions(persona.FileLoaderOptions{
 		DirectFile:        a.personaFiles.direct,
 		GroupFile:         a.personaFiles.group,
 		LessonsDir:        a.personaFiles.lessons,
+		WorldbookDir:      a.personaFiles.worldbook,
 		StickerLevelsFile: a.personaFiles.stickerLevels,
 		Enabled:           pc.Enabled,
 		Log:               log,
@@ -711,6 +713,7 @@ func ensureDataDirs(dataDir string) error {
 	subs := []string{
 		dataDir,
 		filepath.Join(dataDir, "persona", "lessons"),
+		filepath.Join(dataDir, "persona", "worldbook"),
 		filepath.Join(dataDir, "media"),
 		filepath.Join(dataDir, "stickers"),
 		filepath.Join(dataDir, "logs"),

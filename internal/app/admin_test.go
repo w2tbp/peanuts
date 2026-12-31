@@ -456,6 +456,28 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 	} else {
 		requireAdminError(t, err, http.StatusNotFound, "", "")
 	}
+	if _, err := a.WritePersonaFile(ctx, "worldbook/咖啡.md", "---\nkeywords: [咖啡]\nscope: all\n---\n咖啡设定"); err != nil {
+		t.Fatalf("write worldbook: %v", err)
+	}
+	view, _ = a.PersonaView(ctx)
+	foundWorldbook := false
+	for _, f := range view.Files {
+		if f.Path == "worldbook/咖啡.md" && f.Kind == "worldbook" && f.Exists {
+			foundWorldbook = true
+		}
+	}
+	if !foundWorldbook {
+		t.Errorf("worldbook file not listed: %+v", view.Files)
+	}
+	if err := a.DeletePersonaFile(ctx, "worldbook/咖啡.md"); err != nil {
+		t.Fatalf("delete worldbook: %v", err)
+	}
+	if _, err := a.ReadPersonaFile(ctx, "worldbook/咖啡.md"); err != nil || func() bool {
+		f, _ := a.ReadPersonaFile(ctx, "worldbook/咖啡.md")
+		return f.Exists
+	}() {
+		t.Errorf("worldbook still exists after delete")
+	}
 	if err := a.DeletePersonaFile(ctx, "direct.md"); err == nil {
 		t.Error("expected delete direct to fail")
 	} else {
@@ -466,7 +488,7 @@ func TestAdminPersonaFilesAndPreview(t *testing.T) {
 	for _, p := range []string{
 		"", "../direct.md", "lessons/../x.md", "lessons/sub/x.md",
 		"lessons/.hidden.md", "lessons/x.txt", "lessons/", "persona/direct.md",
-		"direct.md ", "lessons/a\\b.md",
+		"direct.md ", "lessons/a\\b.md", "worldbook/../x.md", "worldbook/bad.txt", "worldbook/",
 	} {
 		if _, err := a.ReadPersonaFile(ctx, p); err == nil {
 			t.Errorf("path %q should be rejected", p)

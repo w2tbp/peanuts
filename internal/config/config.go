@@ -103,6 +103,7 @@ type PersonaConfig struct {
 	DirectFile        string `yaml:"direct_file"`
 	GroupFile         string `yaml:"group_file"`
 	LessonsDir        string `yaml:"lessons_dir"`
+	WorldbookDir      string `yaml:"worldbook_dir"`
 	StickerLevelsFile string `yaml:"sticker_levels_file"`
 }
 
@@ -223,6 +224,7 @@ func Defaults() Config {
 			DirectFile:        "persona/direct.md",
 			GroupFile:         "persona/group.md",
 			LessonsDir:        "persona/lessons",
+			WorldbookDir:      "persona/worldbook",
 			StickerLevelsFile: "persona/sticker-levels.md",
 		},
 		Memory: MemoryConfig{

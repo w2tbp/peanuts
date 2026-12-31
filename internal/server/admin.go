@@ -187,7 +187,7 @@ type SessionAdmin interface {
 // PersonaFileInfo is a listed persona file.
 type PersonaFileInfo struct {
 	Path      string     `json:"path"`
-	Kind      string     `json:"kind"` // direct | group | sticker_levels | lessons
+	Kind      string     `json:"kind"` // direct | group | sticker_levels | lessons | worldbook
 	Exists    bool       `json:"exists"`
 	Size      int64      `json:"size"`
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`

@@ -1023,7 +1023,13 @@ func (r *Runtime) buildSystem(ctx context.Context, req RunRequest, now time.Time
 			p   persona.Prompt
 			err error
 		)
-		if sl, ok := r.persona.(persona.StickerLoader); ok {
+		personaText := req.Text
+		if req.Proactive && strings.TrimSpace(req.ProactiveHint) != "" {
+			personaText = req.ProactiveHint
+		}
+		if tl, ok := r.persona.(persona.TextLoader); ok {
+			p, err = tl.LoadWithLevelText(ctx, req.Session.Scope, level, personaText)
+		} else if sl, ok := r.persona.(persona.StickerLoader); ok {
 			p, err = sl.LoadWithLevel(ctx, req.Session.Scope, level)
 		} else {
 			p, err = r.persona.Load(ctx, req.Session.Scope)

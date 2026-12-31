@@ -219,3 +219,95 @@ func TestFileLoaderDisabledReturnsEmptyPrompt(t *testing.T) {
 		t.Fatalf("disabled persona prompt = %q, want empty", p.System)
 	}
 }
+
+func TestFileLoaderWorldbookKeywordAndScope(t *testing.T) {
+	dir := t.TempDir()
+	group := filepath.Join(dir, "group.md")
+	worldbook := filepath.Join(dir, "worldbook")
+	writeFile(t, group, "群聊人格")
+	writeFile(t, filepath.Join(worldbook, "b-coffee.md"), `---
+keywords: [咖啡, 拿铁]
+scope: group
+---
+咖啡相关知识：拿铁是咖啡加牛奶。
+`)
+	writeFile(t, filepath.Join(worldbook, "a-direct.md"), `---
+keywords: 咖啡
+scope: c2c
+---
+私聊咖啡知识。
+`)
+	writeFile(t, filepath.Join(worldbook, "c-all.md"), `---
+keywords:
+  - 甜点
+  - 蛋糕
+  - Cake
+---
+通用甜点知识。
+`)
+	writeFile(t, filepath.Join(worldbook, "d-nokeywords.md"), `---
+scope: all
+---
+缺少关键词，不应注入。
+`)
+	writeFile(t, filepath.Join(worldbook, "e-invalid.md"), `没有 front matter。`)
+
+	loader := persona.NewFileLoaderOptions(persona.FileLoaderOptions{
+		DirectFile:        filepath.Join(dir, "direct.md"),
+		GroupFile:         group,
+		WorldbookDir:      worldbook,
+		StickerLevelsFile: filepath.Join(dir, "levels.md"),
+		Enabled:           true,
+		Log:               slog.New(slog.DiscardHandler),
+	})
+	ctx := context.Background()
+
+	p, err := loader.LoadWithLevelText(ctx, channel.ScopeGroup, persona.StickerNormal, "想喝 COFFEE 吗")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if strings.Contains(p.System, "COFFEE") && strings.Contains(p.System, "咖啡知识") {
+		t.Fatalf("english keyword should not match chinese entry: %q", p.System)
+	}
+	if strings.Contains(p.System, "私聊咖啡知识") {
+		t.Fatalf("c2c worldbook leaked into group prompt: %q", p.System)
+	}
+
+	p, err = loader.LoadWithLevelText(ctx, channel.ScopeGroup, persona.StickerNormal, "今天想喝咖啡")
+	if err != nil {
+		t.Fatalf("load coffee: %v", err)
+	}
+	if !strings.Contains(p.System, "# 世界书") || !strings.Contains(p.System, "### b-coffee\n咖啡相关知识") {
+		t.Fatalf("matched worldbook missing: %q", p.System)
+	}
+	if strings.Contains(p.System, "私聊咖啡知识") || strings.Contains(p.System, "通用甜点知识") {
+		t.Fatalf("unexpected worldbook entries: %q", p.System)
+	}
+	if strings.Contains(p.System, "缺少关键词") || strings.Contains(p.System, "没有 front matter") {
+		t.Fatalf("invalid worldbook injected: %q", p.System)
+	}
+
+	// Case-insensitive ASCII match and list keywords for c2c scope.
+	p, _ = loader.LoadWithLevelText(ctx, channel.ScopeC2C, persona.StickerNormal, "来份 Cake")
+	if !strings.Contains(p.System, "通用甜点知识") || strings.Contains(p.System, "咖啡相关知识") {
+		t.Fatalf("c2c worldbook prompt = %q", p.System)
+	}
+
+	// No keyword hit: worldbook section omitted entirely.
+	p, _ = loader.LoadWithLevelText(ctx, channel.ScopeGroup, persona.StickerNormal, "随便聊聊")
+	if strings.Contains(p.System, "# 世界书") || strings.Contains(p.System, "咖啡相关知识") {
+		t.Fatalf("worldbook injected without keyword: %q", p.System)
+	}
+
+	// Hot reload: editing the file updates the injected body next load.
+	writeFile(t, filepath.Join(worldbook, "b-coffee.md"), `---
+keywords: [咖啡]
+scope: group
+---
+咖啡知识（已热更新）。
+`)
+	p, _ = loader.LoadWithLevelText(ctx, channel.ScopeGroup, persona.StickerNormal, "咖啡")
+	if !strings.Contains(p.System, "已热更新") || strings.Contains(p.System, "拿铁是咖啡加牛奶") {
+		t.Fatalf("worldbook hot reload failed: %q", p.System)
+	}
+}

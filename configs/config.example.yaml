@@ -83,6 +83,7 @@ persona:
   direct_file: persona/direct.md
   group_file: persona/group.md
   lessons_dir: persona/lessons
+  worldbook_dir: persona/worldbook  # 世界书目录：*.md 以 front matter 声明 keywords/scope，命中当前消息才注入
   sticker_levels_file: persona/sticker-levels.md  # quiet/active 档位改写文案（首次启动自动生成）
 
 memory:

@@ -1,63 +1,65 @@
 # 脚本工具
 
-两个等价的任务入口，避免每次手敲一长串命令；都从仓库根目录解析路径，任意目录下调用都可以。
+单一跨平台任务入口：[`dev/main.go`](dev/main.go)（`package main`，仅用 Go 标准库、零额外依赖）。Windows / Linux / macOS 共用同一份实现，不需要分别维护 `.ps1` 与 `.sh`。
 
-| 平台 | 入口 | 示例 |
-| :--- | :--- | :--- |
-| Windows / PowerShell | `scripts/peanuts.ps1` | `powershell -ExecutionPolicy Bypass -File ./scripts/peanuts.ps1 build` |
-| Linux / macOS / Git Bash | `scripts/peanuts.sh` | `./scripts/peanuts.sh build` |
+```bash
+go run ./scripts/dev <task> [action] [flags]
+```
 
-子任务（两个脚本一致）：
+`go run` 会先编译该入口；也可先 `go build -o build/dev.exe ./scripts/dev` 生成独立可执行文件后直接运行。入口从自身源码位置向上查找 `go.mod` 定位仓库根目录。
+
+## 任务
 
 | 任务 | 作用 |
 | :--- | :--- |
-| `build` | 需要时 `npm install` → `npm run build` 生成 `web/dist` → `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=<version>"` 输出到 `build/peanuts.exe`（非 Windows 为 `build/peanuts`）。 |
-| `check` | 确保二进制与 `data/config.yaml` 存在（缺失则自动构建/复制示例），然后 `peanuts check --data data` 探测 LLM 与 QQ 通道。 |
-| `serve` | 同样的前置准备 + 前台启动 `peanuts serve --data data`，并打印管理台地址与 admin token 路径。 |
-| `test` | `go vet ./...` → `go test ./... -count=1`（`-Race` 时改跑 `go test -race`）→ `npm run build`。 |
-| `deploy` | 准备 `deploy/peanuts.env` 与 `deploy/data/config.yaml`，再执行 `docker compose up -d --build`；第二个参数可选 `up`（默认）/ `down` / `logs` / `ps`。 |
+| `build` | 需要时 `npm install` → `npm run build` 生成 `web/dist` → `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=<version>"`，按 `runtime.GOOS` 输出到 `build/peanuts.exe`（Windows）或 `build/peanuts`（其他平台）。 |
+| `check` | 确保二进制与 `<data-dir>/config.yaml` 存在（缺失则自动构建/复制示例），再执行 `peanuts check --data <data-dir>` 探测 LLM 与 QQ 通道。 |
+| `serve` | 同样的前置准备，前台启动 `peanuts serve --data <data-dir>`；`-check` 可先跑一遍检查。 |
+| `test` | `go vet ./...` → `go test ./... -count=1`（`-race` 切换 race）→ 检查 `web/node_modules` 并在缺失时 `npm install` → `npm run build`。 |
+| `deploy` | 首次运行生成 `deploy/peanuts.env` 与 `deploy/data/config.yaml` 后**直接中止**，提示填密钥与改监听地址；第二次起按动作执行 `docker compose`：第二个位置参数 `up`（默认）/ `down` / `logs` / `ps`。 |
 
-参数对照：
+## flags 与环境变量
 
-| 用途 | PowerShell | Bash 环境变量 |
+`-flag` 显式传入时覆盖同名环境变量；未传则回退到环境变量。
+
+| 用途 | flag | 环境变量 |
 | :--- | :--- | :--- |
-| 只构建后端（跳过前端） | `-SkipWeb` | `SKIP_WEB=1` |
-| `serve` 前先跑 `check` | `-Check` | `CHECK=1` |
-| 测试启用 `-race` | `-Race` | `RACE=1` |
-| 构建版本号 | `-Version 0.1.0` | `VERSION=0.1.0` |
-| 自定义数据目录 | `-DataDir D:\peanuts-data` | `DATA_DIR=/opt/peanuts/data` |
-| deploy 动作 | `./peanuts.ps1 deploy logs` | `./peanuts.sh deploy logs` |
+| 只构建后端（跳过前端） | `-skip-web` | `SKIP_WEB=1` |
+| `serve` 前先跑 `check` | `-check` | `CHECK=1` |
+| `test` 启用 `-race` | `-race` | `RACE=1` |
+| 构建版本号（默认 `dev`） | `-version 0.1.0` | `VERSION=0.1.0` |
+| 数据目录（默认 `data`） | `-data-dir D:\peanuts-data` | `DATA_DIR=/opt/peanuts/data` |
 
-常用流程：
+布尔环境变量接受 `1` / `true` / `yes` / `on`（大小写不敏感），其他值视为 false。位置参数必须写在第一个 flag 之前：`go run ./scripts/dev deploy logs -race`。
 
-```powershell
-# Windows：首次构建 + 校验 + 前台运行
-./scripts/peanuts.ps1 build
-./scripts/peanuts.ps1 check
-./scripts/peanuts.ps1 serve
-
-# 只改了 Go 代码，快速重建并运行
-./scripts/peanuts.ps1 build -SkipWeb
-./scripts/peanuts.ps1 serve
-
-# 提交前自检
-./scripts/peanuts.ps1 test
-
-# Docker 部署
-./scripts/peanuts.ps1 deploy
-./scripts/peanuts.ps1 deploy logs
-```
+## 常用流程
 
 ```bash
-# Linux / Git Bash
-./scripts/peanuts.sh build
-CHECK=1 ./scripts/peanuts.sh serve
-./scripts/peanuts.sh deploy up
+# 首次构建、校验、前台运行
+go run ./scripts/dev build
+go run ./scripts/dev check
+go run ./scripts/dev serve
+
+# 只改了 Go 代码，快速重建并运行
+go run ./scripts/dev build -skip-web
+CHECK=1 go run ./scripts/dev serve
+
+# 提交前自检
+go run ./scripts/dev test
+
+# Docker 部署（首次会先生成示例文件并中止，填好后再执行第二次）
+go run ./scripts/dev deploy
+go run ./scripts/dev deploy up
+go run ./scripts/dev deploy logs
 ```
 
-注意事项：
+## 实现要点与注意事项
 
-- `DEEPSEEK_API_KEY` 优先用当前 shell 的环境变量；PowerShell 脚本会回退读取 Windows 用户环境变量，Bash 脚本会回退读取 `deploy/peanuts.env`（或 Git Bash 下的用户环境变量）。脚本不会打印密钥。
-- `deploy` 首次运行会复制 `peanuts.env.example` → `peanuts.env`、`configs/config.example.yaml` → `deploy/data/config.yaml`；容器内需把 `server.listen` 改为 `0.0.0.0:8787`，并按要求设置 `deploy/data` 归属（详见 [README.md](../README.md) 的部署章节）。
-- `serve` 是前台运行，Ctrl+C 优雅退出；需要后台常驻请用 `deploy` 或自行配置 systemd / 任务计划。
-- `test` 默认不跑 `-race`，因为本仓库使用纯 Go SQLite 且部分环境缺 C 编译器；需要时显式加 `-Race` / `RACE=1`。
+- `CGO_ENABLED=0` 只通过 `cmd.Env = withEnv(os.Environ(), "CGO_ENABLED", "0")` 注入 `go build` 子进程，不修改父进程环境，因此 `build` 之后再跑 `test -race` 不会被污染。
+- `DEEPSEEK_API_KEY` 依次回退：当前环境 → `deploy/peanuts.env`（解析 `KEY=VALUE`，忽略注释/空行与引号）→ Windows 用户级环境变量；仍为空只打印警告，密钥不打印、不写入日志。
+- `deploy up` 首次只生成占位示例并退出，避免用空密钥拉起容器；提示填真实密钥并把容器内 `server.listen` 改为 `0.0.0.0:8787`，同时设置 `deploy/data` 归属（见 [README.md](../README.md) 部署章节）。
+- `serve` 前台运行，Ctrl+C 优雅退出；需要后台常驻请用 `deploy` 或 systemd / 任务计划。
+- **生产服务器若未安装 Go**，无需使用本入口：直接进入 `deploy/` 执行 `docker compose up -d --build`（或 `docker compose logs -f` / `down` / `ps`），Dockerfile 内部自行完成前后端构建。
+- `test` 默认不启用 `-race`，因为仓库使用纯 Go SQLite 且部分环境缺 C 编译器；需要时显式加 `-race` / `RACE=1`。
+
+入口的参数解析、环境变量回退与示例文件生成逻辑由 [`dev/main_test.go`](dev/main_test.go) 覆盖，`go test ./...` 会一并执行。

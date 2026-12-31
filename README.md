@@ -23,7 +23,7 @@ peanuts 是一个面向 QQ 的 AI 机器人平台：Go 单体服务 + 内嵌 Vue
 
 ### 1. 构建
 
-需要 Go ≥ 1.26；重新构建前端还需要 Node ≥ 18 与 npm。不想手敲命令可直接用 [scripts/](scripts/README.md) 的任务入口：`./scripts/peanuts.ps1 build`（Windows）或 `./scripts/peanuts.sh build`（Linux / Git Bash），效果等价于下面的命令，且会自动在 `web/node_modules` 缺失时先 `npm install`。
+需要 Go ≥ 1.26；重新构建前端还需要 Node ≥ 18 与 npm。不想手敲命令可直接用 [scripts/](scripts/README.md) 的单一 Go 任务入口 `go run ./scripts/dev build`（仅标准库、跨平台），效果等价于下面的命令，且会自动在 `web/node_modules` 缺失时先 `npm install`。
 
 ```bash
 # 构建管理台产物（仓库只跟踪 web/dist/.gitkeep，首次构建必须执行）
@@ -37,7 +37,7 @@ mkdir -p build
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.1.0" -o build/peanuts ./cmd/peanuts
 ```
 
-Windows 下输出为 `build/peanuts.exe`，后文命令请按平台替换为 `./build/peanuts.exe`。脚本还可用 `./scripts/peanuts.ps1 check|serve|test|deploy`（Bash 版同任务名）完成配置检查、启动、验收与 Docker 部署，详见 [scripts/README.md](scripts/README.md)。`build/` 目录已加入 `.gitignore`，所有编译产物都放在这里，不要放在仓库根目录。该构建参数与 [deploy/Dockerfile](deploy/Dockerfile) 一致。
+Windows 下输出为 `build/peanuts.exe`，后文命令请按平台替换为 `./build/peanuts.exe`。同一入口还提供 `go run ./scripts/dev check|serve|test|deploy [up|down|logs|ps]` 完成配置检查、启动、验收与 Docker 部署，详见 [scripts/README.md](scripts/README.md)。生产服务器若未安装 Go，可直接进入 `deploy/` 执行 `docker compose`。`build/` 目录已加入 `.gitignore`，所有编译产物都放在这里，不要放在仓库根目录。该构建参数与 [deploy/Dockerfile](deploy/Dockerfile) 一致。
 
 ### 2. 准备配置与密钥
 
@@ -246,7 +246,7 @@ peanuts/
 │   ├── storage/            # 唯一 SQL 归属（SQLite 迁移与各领域持久化）
 │   └── usage/              # 用量模型
 ├── web/                    # Vue 3 管理台（构建产物内嵌进二进制）
-├── scripts/                # 构建/检查/运行/测试/部署任务入口（ps1 + sh）
+├── scripts/dev/            # 单一跨平台 Go 任务入口（main.go + 单测）
 ├── build/                  # 编译产物目录（gitignore，如 build/peanuts.exe）
 ├── configs/config.example.yaml
 ├── deploy/                 # systemd / Dockerfile / docker-compose / env 模板
@@ -269,7 +269,7 @@ go vet ./...
 go test ./... -count=1
 ```
 
-等价的一键自检：`./scripts/peanuts.ps1 test`（Windows）或 `./scripts/peanuts.sh test`；`scripts/` 下还提供 `build` / `check` / `serve` / `deploy` 任务，见 [scripts/README.md](scripts/README.md)。
+等价的一键自检：`go run ./scripts/dev test`；入口还提供 `build` / `check` / `serve` / `deploy` 任务，见 [scripts/README.md](scripts/README.md)。
 
 - 使用纯 Go SQLite（`modernc.org/sqlite`，`CGO_ENABLED=0`），默认环境不支持 `go test -race`。
 - 前端开发：先启动后端 `./build/peanuts serve --data data`，再执行 `cd web && npm run dev`（`http://localhost:5173`，`/api` 代理到 `http://127.0.0.1:8787`）；修改后执行 `npm run build`（`vue-tsc --noEmit && vite build`）更新内嵌产物。

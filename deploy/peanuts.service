@@ -26,7 +26,7 @@ ExecStart=/opt/peanuts/peanuts serve --data /opt/peanuts/data
 EnvironmentFile=/opt/peanuts/peanuts.env
 Restart=always
 RestartSec=3
-TimeoutStopSec=20
+TimeoutStopSec=30
 KillSignal=SIGTERM
 
 # 资源预算：空闲目标 30-60MB、正常对话 60-120MB，256M 为硬上限（见 docs/DESIGN.md §9）

@@ -15,7 +15,12 @@ var (
 	ErrClosed    = errors.New("session: manager closed")
 )
 
-const defaultMaxQueue = 20
+const (
+	defaultMaxQueue = 20
+	// defaultIdleTTL bounds how long an idle session stays in the in-memory
+	// cache and how long an idle serial queue worker is kept alive.
+	defaultIdleTTL = 30 * time.Minute
+)
 
 // Job is a unit of work executed serially per session.
 type Job func(ctx context.Context) error
@@ -26,6 +31,11 @@ type Options struct {
 	// newly created session queues (admin agent.max_queue changes).
 	MaxQueueFn func() int
 	Logger     *slog.Logger
+	// IdleTTL bounds idle in-memory cache entries and idle queue workers.
+	// Zero applies defaultIdleTTL; a negative value disables idle eviction.
+	IdleTTL time.Duration
+	// Now overrides time.Now for tests.
+	Now func() time.Time
 }
 
 type queuedJob struct {
@@ -47,21 +57,26 @@ type QueueStatus struct {
 func (s QueueStatus) Busy() bool { return s.Pending > 0 || s.Running > 0 }
 
 // Manager owns the session cache, epoch/model mutations and the per-session
-// serial queue. Queues are drained and in-flight jobs cancelled on Close.
+// serial queue. Shutdown stops intake and drains accepted jobs before
+// cancelling leftovers; Close cancels immediately.
 type Manager struct {
 	store      Store
 	maxQueue   int
 	maxQueueFn func() int
+	idleTTL    time.Duration
+	now        func() time.Time
 	log        *slog.Logger
 	ctx        context.Context
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
+	jobWG      sync.WaitGroup
 
-	mu     sync.Mutex
-	closed bool
-	byKey  map[string]Session
-	byID   map[string]Session
-	queues map[string]*sessionQueue
+	mu      sync.Mutex
+	closed  bool
+	byKey   map[string]Session
+	byID    map[string]Session
+	touched map[string]time.Time
+	queues  map[string]*sessionQueue
 }
 
 func NewManager(parent context.Context, store Store, opts Options) *Manager {
@@ -74,18 +89,54 @@ func NewManager(parent context.Context, store Store, opts Options) *Manager {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.IdleTTL == 0 {
+		opts.IdleTTL = defaultIdleTTL
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 	ctx, cancel := context.WithCancel(parent)
-	return &Manager{
+	m := &Manager{
 		store:      store,
 		maxQueue:   opts.MaxQueue,
 		maxQueueFn: opts.MaxQueueFn,
+		idleTTL:    opts.IdleTTL,
+		now:        opts.Now,
 		log:        opts.Logger,
 		ctx:        ctx,
 		cancel:     cancel,
 		byKey:      make(map[string]Session),
 		byID:       make(map[string]Session),
+		touched:    make(map[string]time.Time),
 		queues:     make(map[string]*sessionQueue),
 	}
+	if m.idleTTL > 0 {
+		m.wg.Add(1)
+		go m.janitor()
+	}
+	return m
+}
+
+// Shutdown stops accepting jobs, waits for already accepted jobs to finish
+// until ctx is done, then cancels whatever is left and waits for workers.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		m.jobWG.Wait()
+		close(done)
+	}()
+	var err error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	m.cancel()
+	m.wg.Wait()
+	return err
 }
 
 // Close stops accepting jobs, cancels in-flight jobs and waits for workers.
@@ -97,24 +148,77 @@ func (m *Manager) Close() {
 	m.wg.Wait()
 }
 
+func (m *Manager) janitor() {
+	defer m.wg.Done()
+	interval := m.idleTTL / 2
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-ticker.C:
+			m.mu.Lock()
+			m.evictIdleCacheLocked()
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) evictIdleCacheLocked() {
+	if m.idleTTL <= 0 {
+		return
+	}
+	now := m.now()
+	for id, touched := range m.touched {
+		if now.Sub(touched) < m.idleTTL {
+			continue
+		}
+		if s, ok := m.byID[id]; ok {
+			key := s.Key().String()
+			if cur, exists := m.byKey[key]; exists && cur.ID == id {
+				delete(m.byKey, key)
+			}
+		}
+		delete(m.byID, id)
+		delete(m.touched, id)
+	}
+}
+
 func (m *Manager) putCache(s Session) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.evictIdleCacheLocked()
 	m.byKey[s.Key().String()] = s
 	m.byID[s.ID] = s
+	m.touched[s.ID] = m.now()
 }
 
 func (m *Manager) cachedByKey(key string) (Session, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.evictIdleCacheLocked()
 	s, ok := m.byKey[key]
+	if ok {
+		m.touched[s.ID] = m.now()
+	}
 	return s, ok
 }
 
 func (m *Manager) cachedByID(id string) (Session, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.evictIdleCacheLocked()
 	s, ok := m.byID[id]
+	if ok {
+		m.touched[id] = m.now()
+	}
 	return s, ok
 }
 
@@ -189,6 +293,7 @@ func (m *Manager) SetEpoch(id string, epoch int) {
 	s.Epoch = epoch
 	m.byID[id] = s
 	m.byKey[s.Key().String()] = s
+	m.touched[id] = m.now()
 }
 
 // SetModel stores a per-session model override (empty string clears it).
@@ -238,6 +343,7 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 		delete(m.byKey, s.Key().String())
 	}
 	delete(m.byID, id)
+	delete(m.touched, id)
 	m.mu.Unlock()
 	return nil
 }
@@ -296,57 +402,98 @@ func (m *Manager) enqueue(sessionID string, j queuedJob) error {
 		q = &sessionQueue{ch: make(chan queuedJob, limit)}
 		m.queues[sessionID] = q
 		m.wg.Add(1)
-		go m.runQueue(q)
+		go m.runQueue(sessionID, q)
 	}
+	m.jobWG.Add(1)
 	select {
 	case q.ch <- j:
 		return nil
 	default:
+		m.jobWG.Done()
 		return ErrQueueFull
 	}
 }
 
-func (m *Manager) runQueue(q *sessionQueue) {
+func (m *Manager) runQueue(sessionID string, q *sessionQueue) {
 	defer m.wg.Done()
 	for {
-		select {
-		case <-m.ctx.Done():
-			m.drainQueue(q)
-			return
-		default:
+		var idleC <-chan time.Time
+		var timer *time.Timer
+		if m.idleTTL > 0 {
+			timer = time.NewTimer(m.idleTTL)
+			idleC = timer.C
 		}
 		select {
 		case <-m.ctx.Done():
+			stopTimer(timer)
 			m.drainQueue(q)
 			return
 		case j := <-q.ch:
-			if err := m.ctx.Err(); err != nil {
-				if j.done != nil {
-					j.done <- err
-				}
-				m.drainQueue(q)
+			stopTimer(timer)
+			m.runJob(q, j)
+		case <-idleC:
+			if m.evictIdleQueue(sessionID, q) {
 				return
 			}
-			q.running.Store(1)
-			err := j.fn(m.ctx)
-			q.running.Store(0)
-			if err != nil && m.ctx.Err() == nil {
-				m.log.Warn("session job failed", "err", err)
-			}
-			if j.done != nil {
-				j.done <- err
-			}
+		}
+	}
+}
+
+func (m *Manager) runJob(q *sessionQueue, j queuedJob) {
+	defer m.jobWG.Done()
+	if err := m.ctx.Err(); err != nil {
+		if j.done != nil {
+			j.done <- err
+		}
+		return
+	}
+	q.running.Store(1)
+	err := j.fn(m.ctx)
+	q.running.Store(0)
+	if err != nil && m.ctx.Err() == nil {
+		m.log.Warn("session job failed", "err", err)
+	}
+	if j.done != nil {
+		j.done <- err
+	}
+}
+
+// evictIdleQueue removes an idle queue so its worker can exit. It reports
+// true when the worker owns the removal (or the queue was already replaced).
+func (m *Manager) evictIdleQueue(sessionID string, q *sessionQueue) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.queues[sessionID] != q {
+		return true
+	}
+	if len(q.ch) > 0 || q.running.Load() != 0 {
+		return false
+	}
+	delete(m.queues, sessionID)
+	return true
+}
+
+func stopTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
 		}
 	}
 }
 
 func (m *Manager) drainQueue(q *sessionQueue) {
+	err := m.ctx.Err()
 	for {
 		select {
 		case j := <-q.ch:
 			if j.done != nil {
-				j.done <- m.ctx.Err()
+				j.done <- err
 			}
+			m.jobWG.Done()
 		default:
 			return
 		}

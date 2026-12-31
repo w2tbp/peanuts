@@ -146,8 +146,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		return nil, fmt.Errorf("app: open storage: %w", err)
 	}
 	success := false
+	var created *App
 	defer func() {
 		if !success {
+			if created != nil && created.sessions != nil {
+				created.sessions.Close()
+			}
 			_ = db.Close()
 		}
 	}()
@@ -195,6 +199,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		baseCancel:     baseCancel,
 		interceptDedup: pipeline.NewDedup(10*time.Minute, 0),
 	}
+	created = a
 	a.mediaMgr = media.New(media.Options{
 		Root:       filepath.Join(opts.DataDir, "media"),
 		MaxMB:      cfg.Media.MaxMB,
@@ -385,7 +390,9 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 	a.extMgr = extMgr
 
-	a.sessions = session.NewManager(baseCtx, db, session.Options{
+	// Sessions are decoupled from baseCtx so graceful shutdown can stop
+	// channels first and drain accepted turns before cancelling them.
+	a.sessions = session.NewManager(context.Background(), db, session.Options{
 		MaxQueue: cfg.Agent.MaxQueue,
 		MaxQueueFn: func() int {
 			return a.cfgMgr.Current().Config().Agent.MaxQueue
@@ -837,7 +844,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.extMgr.Start(runCtx)
 	}
 
-	a.wg.Add(2)
+	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		if err := a.server.Run(runCtx); err != nil {
@@ -849,6 +856,7 @@ func (a *App) Run(ctx context.Context) error {
 		defer a.wg.Done()
 		a.scheduler.Run(runCtx)
 	}()
+	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		a.mediaMgr.CleanupLoop(runCtx, time.Hour)
@@ -876,8 +884,11 @@ func (a *App) Run(ctx context.Context) error {
 	return a.Err()
 }
 
-// Close releases all resources. It is idempotent and safe to call after Run
-// returns.
+const shutdownDrainTimeout = 15 * time.Second
+
+// Close releases all resources. It stops channels first, waits up to 15s for
+// accepted turns to finish, then cancels anything left and closes resources.
+// It is idempotent and safe to call after Run returns.
 func (a *App) Close() error {
 	a.closeOnce.Do(func() {
 		a.baseCancel()
@@ -885,7 +896,11 @@ func (a *App) Close() error {
 			a.mw.quiet.Close()
 		}
 		if a.sessions != nil {
-			a.sessions.Close()
+			drainCtx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
+			if err := a.sessions.Shutdown(drainCtx); err != nil {
+				a.log.Warn("session drain timed out, in-flight jobs cancelled", "err", err)
+			}
+			cancel()
 		}
 		a.wg.Wait()
 		if a.extMgr != nil {

@@ -270,19 +270,19 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			a.memoryMgr.EnqueueBackfill(sid)
 		}
 		if err != nil {
-			if jobCtx.Err() != nil || ctx.Err() != nil {
+			if jobCtx.Err() != nil {
 				return nil
 			}
 			a.log.Warn("agent turn failed", "channel", cr.id, "session", sid, "err", err)
-			if rerr := a.sendText(ctx, cr, ev.Scope, ev.PeerID, ref, agent.FriendlyError(err)); rerr != nil {
+			if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, agent.FriendlyError(err)); rerr != nil {
 				a.log.Warn("send error reply failed", "channel", cr.id, "err", rerr)
 			}
 			return nil
 		}
-		if res.Stopped || strings.TrimSpace(res.Text) == "" || ctx.Err() != nil {
+		if res.Stopped || strings.TrimSpace(res.Text) == "" || jobCtx.Err() != nil {
 			return nil
 		}
-		if rerr := a.sendText(ctx, cr, ev.Scope, ev.PeerID, ref, res.Text); rerr != nil {
+		if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, res.Text); rerr != nil {
 			a.log.Warn("send reply failed", "channel", cr.id, "session", sid, "err", rerr)
 		}
 		return nil

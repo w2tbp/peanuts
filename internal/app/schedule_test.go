@@ -363,6 +363,10 @@ func TestAppGroupSilentRhythmAndQuietConfig(t *testing.T) {
 		t.Fatalf("/quiet reply = %+v", out)
 	}
 	gref := schedule.Ref{ChannelID: "qq-main", Scope: channel.ScopeGroup, PeerID: "g1"}
+	waitFor(t, 2*time.Second, "bot activity after /quiet reply", func() bool {
+		st, err := a.db.GetPeerState(ctx, gref)
+		return err == nil && !st.LastBotAt.IsZero()
+	})
 	st, err := a.db.GetPeerState(ctx, gref)
 	if err != nil || st.Rhythm != schedule.RhythmQuiet || st.LastUserAt.IsZero() || st.LastBotAt.IsZero() {
 		t.Fatalf("state after /quiet = %+v err=%v", st, err)

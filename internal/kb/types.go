@@ -3,6 +3,7 @@ package kb
 import (
 	"context"
 	"errors"
+	"regexp"
 	"time"
 )
 
@@ -24,9 +25,17 @@ const (
 )
 
 var (
-	ErrDisabled = errors.New("kb: disabled")
-	ErrNotFound = errors.New("kb: document not found")
+	ErrDisabled        = errors.New("kb: disabled")
+	ErrNotFound        = errors.New("kb: document not found")
+	ErrAlreadyIndexing = errors.New("kb: document is already indexing")
+
+	kbIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 )
+
+// ValidKBID reports whether id is a safe knowledge base identifier.
+func ValidKBID(id string) bool {
+	return kbIDRe.MatchString(id)
+}
 
 // Doc describes one imported document in the knowledge base.
 type Doc struct {

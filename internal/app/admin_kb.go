@@ -90,6 +90,9 @@ func (a *App) ImportKBDoc(ctx context.Context, req server.KBImportRequest) (serv
 	if a.kbMgr == nil {
 		return server.KBImportResponse{}, server.NewBadRequest("知识库服务未初始化")
 	}
+	if kbID := strings.TrimSpace(req.KBID); kbID != "" && !kb.ValidKBID(kbID) {
+		return server.KBImportResponse{}, server.NewBadRequest("无效的 kb_id")
+	}
 	sourcePath := strings.TrimSpace(req.SourcePath)
 	if sourcePath != "" && strings.TrimSpace(req.Content) == "" {
 		ext := strings.ToLower(filepath.Ext(sourcePath))
@@ -124,6 +127,9 @@ func (a *App) ReindexKBDoc(ctx context.Context, id int64) (server.KBDocView, err
 		if errors.Is(err, kb.ErrNotFound) {
 			return server.KBDocView{}, server.NewNotFound("文档不存在")
 		}
+		if errors.Is(err, kb.ErrAlreadyIndexing) {
+			return server.KBDocView{}, server.NewBadRequest("文档正在索引中，请稍后再试")
+		}
 		return server.KBDocView{}, server.NewBadRequest(err.Error())
 	}
 	return kbDocToView(doc), nil
@@ -146,6 +152,9 @@ func (a *App) DeleteKBDoc(ctx context.Context, id int64) error {
 func (a *App) SearchKB(ctx context.Context, req server.KBSearchRequest) (server.KBSearchResponse, error) {
 	if a.kbMgr == nil {
 		return server.KBSearchResponse{}, server.NewBadRequest("知识库服务未初始化")
+	}
+	if kbID := strings.TrimSpace(req.KBID); kbID != "" && !kb.ValidKBID(kbID) {
+		return server.KBSearchResponse{}, server.NewBadRequest("无效的 kb_id")
 	}
 	q := strings.TrimSpace(req.Query)
 	if q == "" {

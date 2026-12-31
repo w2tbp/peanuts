@@ -6,13 +6,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -72,6 +75,8 @@ type Service struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	wg       sync.WaitGroup
+	mu       sync.Mutex
+	inFlight map[int64]bool
 }
 
 func NewService(opts Options) *Service {
@@ -119,7 +124,24 @@ func NewService(opts Options) *Service {
 		log:          log,
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
+		inFlight:     make(map[int64]bool),
 	}
+}
+
+func (s *Service) tryAcquireInFlight(docID int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlight[docID] {
+		return false
+	}
+	s.inFlight[docID] = true
+	return true
+}
+
+func (s *Service) releaseInFlight(docID int64) {
+	s.mu.Lock()
+	delete(s.inFlight, docID)
+	s.mu.Unlock()
 }
 
 // Enabled reports whether KB RAG is currently enabled.
@@ -205,9 +227,13 @@ func (s *Service) ImportAsync(ctx context.Context, req ImportRequest) (ImportRes
 	if err != nil || skipped {
 		return ImportResult{Doc: doc, Skipped: skipped}, err
 	}
+	if !s.tryAcquireInFlight(doc.ID) {
+		return ImportResult{Doc: doc, Skipped: true}, nil
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer s.releaseInFlight(doc.ID)
 		if err := s.indexDocument(s.bgCtx, doc.ID, doc.KBID, content); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("kb async index failed", "doc_id", doc.ID, "title", doc.Title, "err", err)
 		}
@@ -227,18 +253,35 @@ func (s *Service) Reindex(ctx context.Context, docID int64) (Doc, error) {
 	if !ok {
 		return Doc{}, ErrNotFound
 	}
+	if doc.Status == StatusIndexing {
+		return Doc{}, ErrAlreadyIndexing
+	}
+	if !s.tryAcquireInFlight(doc.ID) {
+		return Doc{}, ErrAlreadyIndexing
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			s.releaseInFlight(doc.ID)
+		}
+	}
 	if strings.TrimSpace(doc.SourcePath) == "" {
+		release()
 		return Doc{}, fmt.Errorf("kb: document %d has no source_path for reindex", docID)
 	}
 	raw, err := os.ReadFile(doc.SourcePath)
 	if err != nil {
+		release()
 		return Doc{}, fmt.Errorf("kb: read source file: %w", err)
 	}
 	content := string(raw)
 	if err := s.store.DeleteKBDocChunks(ctx, doc.ID); err != nil {
+		release()
 		return Doc{}, err
 	}
 	if err := s.store.UpdateKBDocStatus(ctx, doc.ID, StatusIndexing, "", 0, 0, 0); err != nil {
+		release()
 		return Doc{}, err
 	}
 	doc.Status = StatusIndexing
@@ -250,6 +293,7 @@ func (s *Service) Reindex(ctx context.Context, docID int64) (Doc, error) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer s.releaseInFlight(doc.ID)
 		if err := s.indexDocument(s.bgCtx, doc.ID, doc.KBID, content); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("kb reindex failed", "doc_id", doc.ID, "title", doc.Title, "err", err)
 		}
@@ -264,6 +308,8 @@ func (s *Service) prepareImport(ctx context.Context, req ImportRequest) (Doc, st
 	kbID := strings.TrimSpace(req.KBID)
 	if kbID == "" {
 		kbID = DefaultKBID
+	} else if !ValidKBID(kbID) {
+		return Doc{}, "", false, fmt.Errorf("kb: invalid kb_id %q", kbID)
 	}
 	content := req.Content
 	sourcePath := strings.TrimSpace(req.SourcePath)
@@ -292,7 +338,7 @@ func (s *Service) prepareImport(ctx context.Context, req ImportRequest) (Doc, st
 	hash := sha256Hex(content)
 	if existing, ok, err := s.store.FindKBDocByHash(ctx, kbID, hash); err != nil {
 		return Doc{}, "", false, err
-	} else if ok && existing.Status == StatusReady {
+	} else if ok && (existing.Status == StatusReady || existing.Status == StatusIndexing) {
 		return existing, "", true, nil
 	}
 
@@ -300,9 +346,13 @@ func (s *Service) prepareImport(ctx context.Context, req ImportRequest) (Doc, st
 	// copy so Reindex works later.
 	if sourcePath == "" && s.dataDir != "" {
 		sourcesDir := filepath.Join(s.dataDir, "sources")
-		if err := os.MkdirAll(sourcesDir, 0o755); err == nil {
+		if err := os.MkdirAll(sourcesDir, 0o755); err != nil {
+			s.log.Warn("kb persist source file failed", "kb_id", kbID, "dir", sourcesDir, "err", err)
+		} else {
 			dst := filepath.Join(sourcesDir, fmt.Sprintf("%s-%s.txt", kbID, hash[:16]))
-			if err := os.WriteFile(dst, []byte(content), 0o600); err == nil {
+			if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+				s.log.Warn("kb persist source file failed", "kb_id", kbID, "path", dst, "err", err)
+			} else {
 				sourcePath = dst
 			}
 		}
@@ -409,6 +459,13 @@ func isRetryableEmbedError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "http 429") ||
 		strings.Contains(msg, "http 500") ||
@@ -503,7 +560,10 @@ func (s *Service) search(ctx context.Context, q Query) (SearchResult, error) {
 				KBID:       kbID,
 				MaxChapter: q.MaxChapter,
 			}, func(c Chunk) error {
-				if len(c.Vector) == 0 {
+				if len(c.Vector) == 0 || len(c.Vector) != len(qVec) {
+					return nil
+				}
+				if c.EmbedModel != "" && s.embedder.Model() != "" && c.EmbedModel != s.embedder.Model() {
 					return nil
 				}
 				sim := memory.Cosine(qVec, c.Vector)

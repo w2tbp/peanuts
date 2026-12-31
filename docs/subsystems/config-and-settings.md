@@ -1,0 +1,59 @@
+# 配置与热更新子系统契约
+
+规则入口见 [AGENTS.md](../../AGENTS.md)，模板见 [README.md](README.md)。
+
+## 1. 责任与源码真相
+
+- **负责**：配置结构、默认值、校验、`${VAR}` 展开、默认值/SQLite `settings`/`config.yaml` 三层合并、动态键白名单与文件/env 锁定判定、热发布快照。
+- **不负责**：各业务模块对配置值的具体消费（由消费方读取当前快照）；管理台回写 `config.yaml`（永不回写）。
+- **源码**：
+  - `internal/config/config.go`：`Config`、`ProviderConfig`（`EffectiveBaseURL` / `UsesAnthropic`）、`SupportedProviderTypes()`、`Defaults()`。
+  - `internal/config/manager.go`：`Load`、`Manager`、`Snapshot`、`resolve`、`validate`、`CheckDynamic`、`ApplyDynamic`、`SetDynamic`、`SetDynamicMany`、`UnsetDynamic`、`DynamicKeysFor`、`LockedError`。
+  - `internal/config/merge.go`：三层合并与来源标记。
+  - `internal/storage/settings.go`：`settings` 表读写。
+  - `internal/app/admin.go`：`Config()`、`UpdateSettings()`（管理端门面与 `channels.N.*` 热启停）。
+
+## 2. 运行时路径
+
+1. 启动：`config.Load(file, Options)` 解析 YAML（含 `${VAR}` / `${VAR:-default}`）→ 读取 SQLite `settings` → `resolve()` 按 `内置默认值 → SQLite settings → config.yaml/env` 合并并校验 → 原子保存 `Snapshot`（`Manager.Current()`）。
+2. 读取：模块通过 `cfgMgr.Current().Config()` 取当前快照；`Snapshot.Source(key)` / `Sources()` 给出 `default|db|file|env`。
+3. 写入：`PATCH /api/v1/settings` → `App.UpdateSettings` → `CheckDynamic` / `ApplyDynamic` 校验动态键白名单与锁定 → 单事务写入 `settings` 并热发布新快照；涉及 `channels.N.*` 时同步热启停或重启对应通道。
+4. 提供方相关动态键：`llm.providers.<name>.{type,base_url,api_key,models}`、`llm.default_provider`、`llm.default_model`（见 `ProviderNameFromKey` / `DynamicKeysFor`），消费方 `agent.Manager` 按配置哈希自动重建。
+
+## 3. 状态与存储
+
+- SQLite 表：`settings(key TEXT PK, value_json TEXT, updated_at INTEGER)`；`schema_migrations` 记录迁移版本。
+- 内存：`Manager.snap`（不可变快照原子替换）；`LockedError` 携带 `locked_by` 来源。
+- `config.yaml` 只读基线，文件内容与 DB 值不互相改写。
+
+## 3.1 配置结构与示例
+
+完整字段、默认值与注释以 `configs/config.example.yaml` 为准（示例配置本身可被 `peanuts check` 直接加载校验），默认值集中在 `internal/config/config.go` 的 `Defaults()`。顶层结构：
+
+- `server`：`listen`（默认 `127.0.0.1:8787`）、`admin_token`（留空则首次启动生成并写 `<data>/admin.token`）。
+- `log`：`level`（`debug|info|warn|error`）、`format`（`text|json`）。
+- `llm`：`default_provider`、`default_model`、`providers.<name>.{type,base_url,api_key,models}`；`type` 取 `openai-compatible`（必填 `base_url`）或 `anthropic-compatible`（必填 `base_url`、`api_key`）；未显式写 `default_provider/default_model` 时自动取唯一提供方及其首个模型。
+- `agent`：`max_tool_iterations`（8）、`processing_timeout`（30m）、`max_queue`（20）、`history_limit`（10）、`stream_throttle_ms`（1500）、`show_reasoning`（false）、`context.{compress_at_ratio,keep_recent,window_tokens}`。
+- `channels[]`：`id`、`kind`、`enabled`、`app_id`/`app_secret`（通常扫码写入 SQLite）、`streaming`、`text_chunk_limit`、`access.{c2c_mode,c2c_allow,c2c_deny,group_mode,group_allow,group_deny}`、`owners`。
+- `rules`：`wake.{enabled,strong,weak,excludes}`、`quiet_window.{idle_ms,empty_shell_ms,max_wait_ms,max_fragments}`、`sticker_level`（`off|quiet|normal|active`）。
+- `persona`：`enabled`、`direct_file`、`group_file`、`lessons_dir`、`worldbook_dir`、`sticker_levels_file`。
+- `presets`：会话预设表（`/preset` 切换工具白名单与提示词片段；未列或为空 = 不限制）。
+- `memory`：`enabled`、`embedder.{type,base_url,api_key,model,dims}`（默认 `none`）、`retrieval.{top_k,rrf_k}`、`consolidate.{enabled,schedule}`。
+- `media`：`enabled`、`max_mb`、`ttl_hours`、`daily_limit`、`vision.{enabled,provider,model}`。
+- `tts`：`enabled`、`provider`（开启时必填，须存在于 `llm.providers`）、`model`、`voice`、`format`（`mp3|opus|aac|flac|wav`）、`speed`（0.25–4.0）、`max_chars`（1–2000）。
+- `stickers`：`dir`（档位唯一配置位置为 `rules.sticker_level`）。
+- `tools`：`qq_send.mode`（`auto|tool`）、`send_file.{restrict_paths,extra_roots,max_files}`、`ask_question.timeout`、`approval.ttl`。
+- `schedule`：`enabled`、`threshold`、`cooldown_minutes`、`hourly_cap`、`quiet_start`、`quiet_end`、`goodnight_minutes`。
+
+## 4. 约束与失败行为
+
+- 优先级定死：`default → SQLite settings → config.yaml/env`；文件/env 显式设置的动态键锁定为只读，`PATCH /settings` 返回 400 并注明 `locked_by: file|env`。
+- `PATCH /settings` 只接受动态键白名单 ∩ 未锁定键；`"****"` 掩码忽略，JSON `null` 等同 unset。
+- 密钥类字段在读取接口一律脱敏为 `****`，不得写入日志或提交到 git。
+- 启动校验失败直接退出，错误信息定位字段路径（如 `channels[0].access.c2c_mode`）；`tools.qq_send.mode` 仅接受 `auto|tool`。
+- 基础设施项（监听地址、日志级别/格式等）改动需重启；通道凭据默认存 SQLite 并热启停，文件/env 提供时只读。
+
+## 5. 验证
+
+- 测试：`internal/config/manager_test.go`、`manager_dynamic_test.go`、`provider_dynamic_test.go`、`tts_test.go`、`internal/app/admin_test.go`、`internal/app/admin_providers_test.go`。
+- 最小命令：`go test ./internal/config ./internal/app`。

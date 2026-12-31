@@ -2,13 +2,13 @@
 
 peanuts 是一个面向 QQ 的 AI 机器人平台：Go 单体服务 + 内嵌 Vue 3 管理台，单二进制部署、低内存占用。当前实现 QQ 官方机器人 API（AppID/AppSecret）接入与 OpenAI 兼容 LLM（DeepSeek 已实测），接入、管线、会话、Agent、存储、管理台按领域分层，便于后续扩展通道与记忆/人格/梗图等模块。
 
-详细架构、数据模型与里程碑见 [docs/DESIGN.md](docs/DESIGN.md)。
+架构总览见 [docs/subsystems/overview.md](docs/subsystems/overview.md)，子系统工程契约见 [docs/subsystems/README.md](docs/subsystems/README.md)，开发规则与代码规范见 [AGENTS.md](AGENTS.md) 与 [docs/code-standards.md](docs/code-standards.md)，踩坑记录见 [LESSONS.md](LESSONS.md)。
 
 ## 特性
 
 - **单二进制、低占用**：Go 1.26（纯 Go SQLite，`CGO_ENABLED=0`）+ 前端内嵌；发布版二进制约 12MB，实测空闲进程 WorkingSet 约 16.5MB、Go 堆约 2.2MB，无需 Node/Python 常驻。
 - **QQ 官方 API 接入**：App access token 缓存刷新、WebSocket 网关鉴权/心跳/断线重连与 resume、事件归一化、文本与 Markdown 出站、被动回复锚点与 `msg_seq` 统一分配（含超时/超限降级主动消息）、长文本自动分段；**管理台扫码绑定机器人**，无需手动填写 AppID/AppSecret。
-- **固定顺序消息管线**：`dedup → access → tier → command → history → wake → trigger`；黑名单/未授权消息零落盘、零下载、零回复。
+- **固定顺序消息管线**：`dedup → access → tier → command → history → wake → attachment → quietwindow → fragmentmerge → trigger`；黑名单/未授权消息零落盘、零下载、零回复。
 - **会话与 Agent**：每会话串行队列 + epoch（`/new` 重置、`/stop` 中断在途生成）；会话映射与消息历史持久化在 SQLite，重启保留；OpenAI 兼容流式工具循环，兼容 DeepSeek `deepseek-chat` / `deepseek-reasoner`（`reasoning_content` 单独解析，不混入回复）。
 - **人格文件**：`<data>/persona/direct.md`、`<data>/persona/group.md` 与 `persona/lessons/*.md` 自动热加载（保存即生效），缺失时仅使用内置基础规则。
 - **内置命令**：`/new`（`/reset` `/clear`）、`/stop`、`/status`（`/bot-status`）、`/model [名称]`、`/ping`、`/help`。
@@ -16,19 +16,19 @@ peanuts 是一个面向 QQ 的 AI 机器人平台：Go 单体服务 + 内嵌 Vue
 - **配置检查**：`peanuts check` 校验配置并探测 LLM 与 QQ 通道连通性。
 - **部署**：systemd 单元、多阶段 Dockerfile 与 docker-compose。
 
-> 当前为 P0 范围。配置中 `memory` / `stickers` / `schedule` / `rules.wake` 词表等字段已预留，对应功能按设计文档 P1–P3 逐步实现；P0 群聊仅 @ 触发，不启用唤醒词与静默窗口。
+> 当前 P0–P2 功能均已实现（多平台模型热接入、唤醒词/静默窗口、人格 lessons 与世界书、长期记忆、梗图库、主动搭话、MCP 扩展、TTS、备份恢复等），P3（OneBot v11 适配器、多机器人实例等）为后续规划，详见 [docs/subsystems/overview.md](docs/subsystems/overview.md) 与 [docs/subsystems/README.md](docs/subsystems/README.md)。
 
 ## 快速开始
 
 ### 1. 构建
 
-需要 Go ≥ 1.26；重新构建前端还需要 Node ≥ 18 与 pnpm 9。
+需要 Go ≥ 1.26；重新构建前端还需要 Node ≥ 18 与 npm。
 
 ```bash
 # 构建管理台产物（仓库只跟踪 web/dist/.gitkeep，首次构建必须执行）
 cd web
-pnpm install
-pnpm build
+npm install
+npm run build
 cd ..
 
 # 构建后端（内嵌 web/dist），产物统一输出到 build/ 目录
@@ -131,7 +131,7 @@ QQ 通道默认 `c2c_mode: allowlist`、`group_mode: allowlist`，**名单为空
 - 获取 openid 的最快方式：把 `log.level` 设为 `debug` 启动，给机器人发一条消息，从日志的 `qq dispatch` 行查看 openid / group_openid；或调试期临时将对应模式设为 `open`。
 - 身份层级：`stranger < member < admin < owner`。`/help` 按身份过滤显示；`/model` 查看所有 member 可用，切换仅 owner。
 
-群聊触发（P0）：仅 @机器人 触发对话（引用/回复不单独触发），其余群消息只写入历史上下文；私聊始终触发。斜杠命令 `/...` 零延迟短路，不进入历史、不触发模型。
+群聊触发：@机器人、引用机器人消息、强唤醒词独立成词或弱唤醒词 + 呼格信号可触发对话，其余群消息只写入历史上下文；静默窗口内同一发送者的连续分片会攒批合并。私聊始终触发。斜杠命令 `/...` 零延迟短路，不进入历史、不触发模型。
 
 ## 命令行
 
@@ -224,7 +224,7 @@ peanuts/
 │   │   └── qqofficial/     # QQ 官方 API 适配器（token/网关/REST/事件归一化）
 │   ├── pipeline/           # 固定顺序消息管线及中间件
 │   ├── session/            # 会话映射、每会话串行队列、epoch
-│   ├── agent/              # OpenAI 兼容流式供应商 + 工具循环运行时
+│   ├── agent/              # LLM Provider 工厂、热加载 Manager、OpenAI/Anthropic 客户端 + 工具循环运行时
 │   ├── tool/               # 工具注册表与内置工具（qq_send）
 │   ├── persona/            # 人格文件加载与热更新
 │   ├── command/            # 斜杠命令路由与内置命令
@@ -236,7 +236,9 @@ peanuts/
 ├── build/                  # 编译产物目录（gitignore，如 build/peanuts.exe）
 ├── configs/config.example.yaml
 ├── deploy/                 # systemd / Dockerfile / docker-compose / env 模板
-└── docs/DESIGN.md          # 详细设计文档
+└── docs/
+    ├── code-standards.md   # 代码与测试规范
+    └── subsystems/         # 项目总览与各子系统工程契约（见 subsystems/README.md）
 ```
 
 分层约束（详见设计文档）：
@@ -254,11 +256,13 @@ go test ./... -count=1
 ```
 
 - 使用纯 Go SQLite（`modernc.org/sqlite`，`CGO_ENABLED=0`），默认环境不支持 `go test -race`。
-- 前端开发：先启动后端 `./build/peanuts serve --data data`，再执行 `cd web && pnpm dev`（`http://localhost:5173`，`/api` 代理到 `http://127.0.0.1:8787`）；修改后执行 `pnpm build`（`vue-tsc --noEmit && vite build`）更新内嵌产物。
-- 实测资源占用与内存预算见 [docs/DESIGN.md](docs/DESIGN.md) §9。
+- 前端开发：先启动后端 `./build/peanuts serve --data data`，再执行 `cd web && npm run dev`（`http://localhost:5173`，`/api` 代理到 `http://127.0.0.1:8787`）；修改后执行 `npm run build`（`vue-tsc --noEmit && vite build`）更新内嵌产物。
+- 实测资源占用与内存预算见 [docs/subsystems/overview.md](docs/subsystems/overview.md) 的「部署与资源预算」。
 
 ## 当前进度
 
 - **P0（已完成）**：单二进制启动、QQ 官方 API 私聊/群 @ 多轮对话、会话重启保留、被动回复降级与 `msg_seq`、内置命令、Web 管理台（登录/概览/接入绑定/实时日志/调试对话）、黑名单/未授权零副作用、空闲内存实测约 16.5MB WorkingSet；DeepSeek `deepseek-chat` / `deepseek-reasoner` 已用真实 API 联调通过。
 - **QQ 扫码绑定（已完成）**：管理台「接入绑定」页 + `/api/v1/bind/qq*` 接口 + q.qq.com 绑定协议客户端（create_bind_task / poll_bind_result / AES-GCM 解密），凭据写入 SQLite settings 并热启动通道，重启自动恢复；支持过期自动换码、刷新、解绑与文件/env 锁定只读。
-- **P1 / P2 / P3（规划中）**：唤醒词引擎、静默窗口/分片合并、人格 lessons、梗图库、记忆（FTS5 + 可选向量 + RRF）、媒体账本、管理台配置表单、主动搭话、MCP 扩展、OneBot v11 适配器与多通道等，详见 [docs/DESIGN.md](docs/DESIGN.md) §10。
+- **多平台模型接入（已完成）**：`openai-compatible` / `anthropic-compatible` 提供方工厂、`agent.Manager` 热加载、`/api/v1/providers*` 接口与管理台「模型接入」页。
+- **P1 / P2（已完成）**：唤醒词引擎、静默窗口/分片合并、人格 lessons 与世界书、梗图库、记忆（FTS5 + 可选向量 + RRF）、媒体账本、管理台配置表单、主动搭话、MCP 扩展、TTS、备份恢复等，详见 [docs/subsystems/overview.md](docs/subsystems/overview.md) 与 [docs/subsystems/](docs/subsystems/README.md)。
+- **P3（规划中）**：OneBot v11 适配器、多机器人实例等。

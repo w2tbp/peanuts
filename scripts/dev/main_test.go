@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -213,5 +216,89 @@ func TestPrepareDeployBootstrapOnce(t *testing.T) {
 	created, err = prepareDeploy(root)
 	if err != nil || len(created) != 0 {
 		t.Errorf("second prepareDeploy = %v, %v", created, err)
+	}
+}
+
+func TestHandleParseErrorHelp(t *testing.T) {
+	_, err := parseInvocation([]string{"-h"}, mapLookup(nil))
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseInvocation(-h) = %v, want flag.ErrHelp", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := handleParseError(err, &stdout, &stderr); code != 0 {
+		t.Errorf("help exit code = %d, want 0", code)
+	}
+	if !strings.Contains(stdout.String(), "用法:") {
+		t.Errorf("help stdout = %q", stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("help stderr should be empty, got %q", stderr.String())
+	}
+}
+
+func TestHandleParseErrorInvalid(t *testing.T) {
+	_, err := parseInvocation([]string{"-bogus"}, mapLookup(nil))
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseInvocation(-bogus) = %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := handleParseError(err, &stdout, &stderr); code != 2 {
+		t.Errorf("error exit code = %d, want 2", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("error stdout should be empty, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "错误:") || !strings.Contains(stderr.String(), "用法:") {
+		t.Errorf("error stderr = %q", stderr.String())
+	}
+}
+
+func newDeployFixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "deploy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "configs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "deploy", "peanuts.env.example"), []byte("DEEPSEEK_API_KEY=\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "configs", "config.example.yaml"), []byte("server: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestDeployUpBootstrapsExamples(t *testing.T) {
+	root := newDeployFixture(t)
+	if err := deployTask(root, invocation{task: "deploy", action: "up"}); err != nil {
+		t.Fatalf("deploy up on fresh dir: %v", err)
+	}
+	for _, rel := range []string{"deploy/peanuts.env", "deploy/data/config.yaml"} {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("missing bootstrapped %s: %v", rel, err)
+		}
+	}
+}
+
+func TestDeployNonUpDoesNotBootstrap(t *testing.T) {
+	for _, action := range []string{"down", "logs", "ps"} {
+		t.Run(action, func(t *testing.T) {
+			root := newDeployFixture(t)
+			err := deployTask(root, invocation{task: "deploy", action: action})
+			if err == nil {
+				t.Fatalf("deploy %s on fresh dir should fail", action)
+			}
+			if !strings.Contains(err.Error(), "尚未初始化") || !strings.Contains(err.Error(), "deploy up") {
+				t.Errorf("error = %v", err)
+			}
+			for _, rel := range []string{"deploy/peanuts.env", "deploy/data/config.yaml"} {
+				if _, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("deploy %s must not create %s (stat err=%v)", action, rel, statErr)
+				}
+			}
+		})
 	}
 }

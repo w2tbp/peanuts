@@ -115,8 +115,8 @@ func parseInvocation(args []string, lookup envLookup) (invocation, error) {
 	return inv, nil
 }
 
-func usage() {
-	fmt.Fprint(os.Stderr, `用法: go run ./scripts/dev <task> [action] [flags]
+func usage(w io.Writer) {
+	fmt.Fprint(w, `用法: go run ./scripts/dev <task> [action] [flags]
 
 任务:
   build    构建管理台前端（可跳过）+ Go 单二进制到 build/peanuts[.exe]
@@ -132,6 +132,18 @@ flags（-flag 覆盖同名环境变量）:
   -version    VERSION=x.y.z  构建版本号（默认 dev）
   -data-dir   DATA_DIR=path  数据目录（默认 data）
 `)
+}
+
+// handleParseError returns the exit code for a parseInvocation error: -h/-help
+// prints usage to stdout and exits 0; other errors print to stderr and exit 2.
+func handleParseError(err error, stdout, stderr io.Writer) int {
+	if errors.Is(err, flag.ErrHelp) {
+		usage(stdout)
+		return 0
+	}
+	fmt.Fprintf(stderr, "错误: %v\n", err)
+	usage(stderr)
+	return 2
 }
 
 func fail(err error) {
@@ -391,18 +403,42 @@ func prepareDeploy(root string) ([]string, error) {
 	return created, nil
 }
 
-func deployTask(root string, inv invocation) error {
-	created, err := prepareDeploy(root)
-	if err != nil {
-		return err
-	}
-	if len(created) > 0 {
-		for _, f := range created {
-			fmt.Printf("已生成 %s\n", f)
+// missingDeployFiles lists the deploy bootstrap files that do not exist yet.
+func missingDeployFiles(root string) []string {
+	deploy := filepath.Join(root, "deploy")
+	var missing []string
+	for _, p := range []string{
+		filepath.Join(deploy, "peanuts.env"),
+		filepath.Join(deploy, "data", "config.yaml"),
+	} {
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, p)
 		}
-		fmt.Println("请先填入真实密钥，并把容器内 server.listen 改为 0.0.0.0:8787，然后重新执行 deploy up。")
-		fmt.Println("生产服务器若未安装 Go，可直接进入 deploy/ 执行 docker compose。")
-		return nil
+	}
+	return missing
+}
+
+func deployTask(root string, inv invocation) error {
+	if inv.action != "up" {
+		// Only "up" bootstraps example files; other actions must not create
+		// placeholder config files in an uninitialized deploy directory.
+		if missing := missingDeployFiles(root); len(missing) > 0 {
+			return fmt.Errorf("deploy 尚未初始化，缺少 %s；请先执行 go run ./scripts/dev deploy up 生成示例文件",
+				strings.Join(missing, "、"))
+		}
+	} else {
+		created, err := prepareDeploy(root)
+		if err != nil {
+			return err
+		}
+		if len(created) > 0 {
+			for _, f := range created {
+				fmt.Printf("已生成 %s\n", f)
+			}
+			fmt.Println("请先填入真实密钥，并把容器内 server.listen 改为 0.0.0.0:8787，然后重新执行 deploy up。")
+			fmt.Println("生产服务器若未安装 Go，可直接进入 deploy/ 执行 docker compose。")
+			return nil
+		}
 	}
 	if err := need("docker"); err != nil {
 		return err
@@ -457,9 +493,7 @@ func execute(root, goos string, inv invocation, lookup envLookup) error {
 func main() {
 	inv, err := parseInvocation(os.Args[1:], os.LookupEnv)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
-		usage()
-		os.Exit(2)
+		os.Exit(handleParseError(err, os.Stdout, os.Stderr))
 	}
 	root, err := findRoot()
 	if err != nil {

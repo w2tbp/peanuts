@@ -14,6 +14,7 @@ const KEYS = [
   'agent.max_queue',
   'agent.history_limit',
   'agent.stream_throttle_ms',
+  'agent.show_reasoning',
   'agent.context.compress_at_ratio',
   'agent.context.keep_recent',
   'agent.context.window_tokens',
@@ -92,6 +93,7 @@ function draftFrom(v: ConfigView): Record<string, any> {
     'agent.max_queue': asNumber(getPath(c, 'agent.max_queue')),
     'agent.history_limit': asNumber(getPath(c, 'agent.history_limit')),
     'agent.stream_throttle_ms': asNumber(getPath(c, 'agent.stream_throttle_ms')),
+    'agent.show_reasoning': asBool(getPath(c, 'agent.show_reasoning')),
     'agent.context.compress_at_ratio': asNumber(getPath(c, 'agent.context.compress_at_ratio')),
     'agent.context.keep_recent': asNumber(getPath(c, 'agent.context.keep_recent')),
     'agent.context.window_tokens': asNumber(getPath(c, 'agent.context.window_tokens')),
@@ -386,6 +388,17 @@ async function resetKey(key: string) {
             :show-button="false"
             :disabled="locked('agent.stream_throttle_ms')"
           />
+        </SettingField>
+        <SettingField
+          label="展示思考过程"
+          hint="开启后，推理模型返回的思考内容会以可折叠的「思考过程」区块显示在回复前；默认关闭。"
+          :source="source('agent.show_reasoning')"
+          :locked-by="lockedBy('agent.show_reasoning')"
+          :resettable="canReset('agent.show_reasoning')"
+          :resetting="resettingKey === 'agent.show_reasoning'"
+          @reset="resetKey('agent.show_reasoning')"
+        >
+          <n-switch v-model:value="draft['agent.show_reasoning']" :disabled="locked('agent.show_reasoning')" />
         </SettingField>
         <SettingField
           label="压缩触发比例"

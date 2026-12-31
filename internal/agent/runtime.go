@@ -77,6 +77,9 @@ type RunResult struct {
 	Usage      Usage
 	Iterations int
 	Stopped    bool
+	// Reasoning is the accumulated reasoning_content streamed by reasoning
+	// models during the turn; it is never persisted to the transcript.
+	Reasoning string
 	// Delivered summarizes messages actually sent through qq_send during the
 	// turn: text content, or a short marker for cards and media (proactive
 	// mode uses it to decide whether the model spoke).
@@ -428,14 +431,15 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	}
 
 	var (
-		total      Usage
-		runErr     error
-		finalText  string
-		iterations int
-		toolRounds int
-		stopped    bool
-		mediaSent  int
-		delivered  []string
+		total        Usage
+		runErr       error
+		finalText    string
+		iterations   int
+		toolRounds   int
+		stopped      bool
+		mediaSent    int
+		delivered    []string
+		reasoningBuf strings.Builder
 	)
 
 	for {
@@ -484,8 +488,11 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 					sink.Text(chunk.DeltaText)
 				}
 			}
-			if chunk.Reasoning != "" && req.Stream {
-				sink.Reasoning(chunk.Reasoning)
+			if chunk.Reasoning != "" {
+				reasoningBuf.WriteString(chunk.Reasoning)
+				if req.Stream {
+					sink.Reasoning(chunk.Reasoning)
+				}
 			}
 			if tc := chunk.ToolCall; tc != nil {
 				acc := calls[tc.Index]
@@ -579,6 +586,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	res.Iterations = iterations
 	res.Usage = total
 	res.Text = finalText
+	res.Reasoning = reasoningBuf.String()
 	res.Delivered = delivered
 
 	if !stopped && runErr == nil && finalText != "" && r.sessions != nil && !req.Proactive {

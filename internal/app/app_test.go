@@ -59,15 +59,16 @@ type ttsCall struct {
 }
 
 type fakeLLM struct {
-	srv          *httptest.Server
-	mu           sync.Mutex
-	calls        []llmCall
-	status       int
-	toolHook     func(call llmCall) (fakeToolCall, bool)
-	streamChunks []string
-	ttsCalls     []ttsCall
-	ttsStatus    int
-	ttsAudio     []byte
+	srv             *httptest.Server
+	mu              sync.Mutex
+	calls           []llmCall
+	status          int
+	toolHook        func(call llmCall) (fakeToolCall, bool)
+	streamChunks    []string
+	reasoningChunks []string
+	ttsCalls        []ttsCall
+	ttsStatus       int
+	ttsAudio        []byte
 }
 
 func newFakeLLM(t *testing.T) *fakeLLM {
@@ -89,6 +90,12 @@ func (f *fakeLLM) setStatus(code int) {
 func (f *fakeLLM) setStreamChunks(chunks []string) {
 	f.mu.Lock()
 	f.streamChunks = append([]string(nil), chunks...)
+	f.mu.Unlock()
+}
+
+func (f *fakeLLM) setReasoningChunks(chunks []string) {
+	f.mu.Lock()
+	f.reasoningChunks = append([]string(nil), chunks...)
 	f.mu.Unlock()
 }
 
@@ -174,6 +181,7 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	status := f.status
 	hook := f.toolHook
 	chunks := append([]string(nil), f.streamChunks...)
+	reasoningChunks := append([]string(nil), f.reasoningChunks...)
 	f.mu.Unlock()
 	if status != 0 {
 		w.WriteHeader(status)
@@ -201,6 +209,19 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	flusher, _ := w.(http.Flusher)
+	for _, part := range reasoningChunks {
+		chunk := map[string]any{
+			"choices": []any{map[string]any{
+				"index": 0,
+				"delta": map[string]any{"reasoning_content": part},
+			}},
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
 	if len(chunks) == 0 {
 		chunks = []string{"回复:" + lastUserText(call.Messages)}
 	}

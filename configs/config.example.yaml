@@ -28,6 +28,7 @@ agent:
   max_queue: 20
   history_limit: 10
   stream_throttle_ms: 1500
+  show_reasoning: false  # 开启后推理模型的思考内容以 <details> 折叠块展示在回复前（默认不展示）
   context:
     compress_at_ratio: 0.75
     keep_recent: 20

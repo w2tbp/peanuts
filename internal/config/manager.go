@@ -41,6 +41,7 @@ var dynamicExact = map[string]bool{
 	"agent.max_queue":                   true,
 	"agent.history_limit":               true,
 	"agent.stream_throttle_ms":          true,
+	"agent.show_reasoning":              true,
 	"agent.context.compress_at_ratio":   true,
 	"agent.context.keep_recent":         true,
 	"agent.context.window_tokens":       true,

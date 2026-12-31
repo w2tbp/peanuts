@@ -48,6 +48,7 @@ type AgentConfig struct {
 	MaxQueue          int           `yaml:"max_queue"`
 	HistoryLimit      int           `yaml:"history_limit"`
 	StreamThrottleMS  int           `yaml:"stream_throttle_ms"`
+	ShowReasoning     bool          `yaml:"show_reasoning"`
 	Context           ContextConfig `yaml:"context"`
 }
 

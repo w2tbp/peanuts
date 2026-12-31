@@ -211,7 +211,7 @@ func TestRuntimeTextTurnPersistsAndRecordsUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if res.Text != "你好，世界" || res.Model != "deepseek-chat" || res.Provider != "fake" || res.Iterations != 1 || res.Stopped {
+	if res.Text != "你好，世界" || res.Model != "deepseek-chat" || res.Provider != "fake" || res.Iterations != 1 || res.Stopped || res.Reasoning != "先想想" {
 		t.Fatalf("result = %+v", res)
 	}
 	if res.Usage != (agent.Usage{InputTokens: 10, OutputTokens: 4, CachedTokens: 2}) {

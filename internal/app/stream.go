@@ -22,27 +22,29 @@ type streamFinish struct {
 }
 
 type streamEvent struct {
-	delta  string
-	finish *streamFinish
+	delta     string
+	reasoning string
+	finish    *streamFinish
 }
 
 // streamSink collects incremental model output and forwards throttled
 // snapshots to a streaming dispatcher. A single worker goroutine owns the
 // buffer and timer so sends stay ordered; Close/Abort flush and stop it.
 type streamSink struct {
-	ctx       context.Context
-	in        chan streamEvent
-	throttle  time.Duration
-	charLimit int
-	send      streamSender
-	log       *slog.Logger
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	streamed  atomic.Bool
-	finalErr  error
+	ctx           context.Context
+	in            chan streamEvent
+	throttle      time.Duration
+	charLimit     int
+	showReasoning bool
+	send          streamSender
+	log           *slog.Logger
+	wg            sync.WaitGroup
+	closeOnce     sync.Once
+	streamed      atomic.Bool
+	finalErr      error
 }
 
-func newStreamSink(ctx context.Context, throttle time.Duration, charLimit int, send streamSender, log *slog.Logger) *streamSink {
+func newStreamSink(ctx context.Context, throttle time.Duration, charLimit int, showReasoning bool, send streamSender, log *slog.Logger) *streamSink {
 	if charLimit <= 0 {
 		charLimit = streamFlushRunes
 	}
@@ -50,12 +52,13 @@ func newStreamSink(ctx context.Context, throttle time.Duration, charLimit int, s
 		log = slog.Default()
 	}
 	s := &streamSink{
-		ctx:       ctx,
-		in:        make(chan streamEvent, 64),
-		throttle:  throttle,
-		charLimit: charLimit,
-		send:      send,
-		log:       log,
+		ctx:           ctx,
+		in:            make(chan streamEvent, 64),
+		throttle:      throttle,
+		charLimit:     charLimit,
+		showReasoning: showReasoning,
+		send:          send,
+		log:           log,
 	}
 	s.wg.Add(1)
 	go s.run()
@@ -72,7 +75,29 @@ func (s *streamSink) Text(delta string) {
 	}
 }
 
-func (s *streamSink) Reasoning(string) {}
+func (s *streamSink) Reasoning(delta string) {
+	if delta == "" || !s.showReasoning {
+		return
+	}
+	select {
+	case s.in <- streamEvent{reasoning: delta}:
+	case <-s.ctx.Done():
+	}
+}
+
+// formatReasoningReply renders reasoning as a collapsible block ahead of the
+// reply when enabled. Reasoning without visible reply text is dropped so a
+// tool-only or empty turn never leaks chain-of-thought to the chat.
+func formatReasoningReply(text, reasoning string, show bool) string {
+	if !show {
+		return text
+	}
+	r := strings.TrimSpace(reasoning)
+	if r == "" || strings.TrimSpace(text) == "" {
+		return text
+	}
+	return "<details>\n<summary>思考过程</summary>\n\n" + r + "\n\n</details>\n\n" + text
+}
 
 // Streamed reports whether at least one incremental update was sent.
 func (s *streamSink) Streamed() bool { return s.streamed.Load() }
@@ -107,6 +132,7 @@ func (s *streamSink) finish(f streamFinish) {
 func (s *streamSink) run() {
 	defer s.wg.Done()
 	var buf strings.Builder
+	var reasoning strings.Builder
 	var lastFlushed string
 	var pendingRunes int
 	var timer *time.Timer
@@ -130,7 +156,7 @@ func (s *streamSink) run() {
 		if failed {
 			return
 		}
-		text := buf.String()
+		text := formatReasoningReply(buf.String(), reasoning.String(), s.showReasoning)
 		if strings.TrimSpace(text) == "" || text == lastFlushed {
 			return
 		}
@@ -158,10 +184,11 @@ func (s *streamSink) run() {
 			}
 			return
 		}
-		if strings.TrimSpace(f.text) == "" {
+		text := formatReasoningReply(f.text, reasoning.String(), s.showReasoning)
+		if strings.TrimSpace(text) == "" {
 			return
 		}
-		if err := s.send(s.ctx, f.text, true); err != nil {
+		if err := s.send(s.ctx, text, true); err != nil {
 			s.finalErr = err
 		}
 	}
@@ -172,6 +199,9 @@ func (s *streamSink) run() {
 			if !ok {
 				stopTimer()
 				return
+			}
+			if evt.reasoning != "" {
+				reasoning.WriteString(evt.reasoning)
 			}
 			if evt.delta != "" {
 				buf.WriteString(evt.delta)

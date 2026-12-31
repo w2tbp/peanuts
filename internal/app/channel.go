@@ -258,6 +258,7 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 		return
 	}
 	sid := sess.ID
+	showReasoning := a.showReasoning()
 	useStream := a.streamingEnabled(cr, ev.Scope)
 	streamKey := ""
 	if useStream {
@@ -271,7 +272,7 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 		var sink *streamSink
 		var sinkArg agent.StreamSink
 		if useStream {
-			sink = newStreamSink(jobCtx, a.streamThrottle(), streamFlushRunes, func(sctx context.Context, text string, final bool) error {
+			sink = newStreamSink(jobCtx, a.streamThrottle(), streamFlushRunes, showReasoning, func(sctx context.Context, text string, final bool) error {
 				return a.sendStreamPart(sctx, cr, ev.Scope, ev.PeerID, ref, streamKey, text, final)
 			}, a.log.With("channel", cr.id, "session", sid))
 			sinkArg = sink
@@ -313,14 +314,14 @@ func (a *App) dispatchTrigger(ctx context.Context, cr *channelRuntime, tr *pipel
 			if ferr := sink.Close(res.Text); ferr != nil {
 				a.log.Warn("send streaming reply failed", "channel", cr.id, "session", sid, "err", ferr)
 				if !sink.Streamed() && jobCtx.Err() == nil {
-					if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, res.Text); rerr != nil {
+					if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, formatReasoningReply(res.Text, res.Reasoning, showReasoning)); rerr != nil {
 						a.log.Warn("send reply fallback failed", "channel", cr.id, "session", sid, "err", rerr)
 					}
 				}
 			}
 			return nil
 		}
-		if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, res.Text); rerr != nil {
+		if rerr := a.sendText(jobCtx, cr, ev.Scope, ev.PeerID, ref, formatReasoningReply(res.Text, res.Reasoning, showReasoning)); rerr != nil {
 			a.log.Warn("send reply failed", "channel", cr.id, "session", sid, "err", rerr)
 		}
 		return nil
@@ -452,6 +453,10 @@ func (a *App) streamingEnabled(cr *channelRuntime, scope channel.Scope) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) showReasoning() bool {
+	return a.cfgMgr.Current().Config().Agent.ShowReasoning
 }
 
 func (a *App) streamThrottle() time.Duration {

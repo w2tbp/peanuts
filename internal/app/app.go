@@ -73,8 +73,7 @@ type App struct {
 	bus            *kernel.MemoryBus
 	db             *storage.DB
 	cfgMgr         *config.Manager
-	provider       *agent.OpenAI
-	visionProv     *agent.OpenAI
+	providerMgr    *agent.Manager
 	mediaMgr       *media.Manager
 	ttsSvc         *tts.Service
 	backupMgr      *backup.Manager
@@ -220,63 +219,50 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		log.Warn("config warning", "warning", w)
 	}
 
-	// LLM provider (config validation guarantees the default provider exists).
-	var prov agent.Provider
-	if pc, ok := cfg.LLM.Providers[cfg.LLM.DefaultProvider]; ok && strings.TrimSpace(pc.BaseURL) != "" {
-		a.provider = agent.NewOpenAI(agent.OpenAIConfig{
-			Name:    cfg.LLM.DefaultProvider,
-			BaseURL: pc.BaseURL,
-			APIKey:  pc.APIKey,
-			Models:  pc.Models,
-			Logger:  log,
-		})
-		prov = a.provider
-	} else {
-		log.Warn("llm default provider not usable; agent runs will report not configured")
+	// LLM providers are built from live configuration so provider additions,
+	// credential edits and default switches take effect without a restart.
+	a.providerMgr = agent.NewManager(func() *config.Config {
+		return a.cfgMgr.Current().Config()
+	}, agent.FactoryOptions{Logger: log})
+	if _, err := a.providerMgr.Named(cfg.LLM.DefaultProvider); err != nil {
+		log.Warn("llm default provider not usable; agent runs will report not configured", "err", err)
 	}
 	var visionDescriber tool.ImageDescriber
 	if vc := cfg.Media.Vision; vc.Enabled {
 		model := strings.TrimSpace(vc.Model)
 		vpc, ok := cfg.LLM.Providers[vc.Provider]
-		if !ok || strings.TrimSpace(vpc.BaseURL) == "" || model == "" {
+		if !ok || vpc.EffectiveBaseURL() == "" || model == "" {
 			log.Warn("vision provider not usable; describe_image tool disabled", "provider", vc.Provider)
 		} else {
-			vp := a.provider
-			if vp == nil || vc.Provider != cfg.LLM.DefaultProvider {
-				vp = agent.NewOpenAI(agent.OpenAIConfig{
-					Name:    vc.Provider,
-					BaseURL: vpc.BaseURL,
-					APIKey:  vpc.APIKey,
-					Models:  vpc.Models,
-					Logger:  log,
-				})
-				a.visionProv = vp
-			}
 			visionDescriber = media.NewVision(media.VisionOptions{
-				Caller: vp,
+				Caller: &dynamicVisionCaller{mgr: a.providerMgr, name: vc.Provider},
 				Model:  model,
 				Logger: log,
 			})
 		}
 	}
 
-	// TTS providers are built for every configured LLM provider so voice
+	// TTS providers are built from current provider config on demand so voice
 	// synthesis can be enabled from the admin console without a restart.
-	ttsProviders := make(map[string]tts.Provider, len(cfg.LLM.Providers))
-	for name, pc := range cfg.LLM.Providers {
-		if strings.TrimSpace(pc.BaseURL) == "" {
-			continue
-		}
-		ttsProviders[name] = tts.NewOpenAI(tts.OpenAIOptions{
-			Name:    name,
-			BaseURL: pc.BaseURL,
-			APIKey:  pc.APIKey,
-			Logger:  log,
-		})
-	}
 	a.ttsSvc = tts.NewService(tts.ServiceOptions{
-		Root:      filepath.Join(opts.DataDir, "media", "tts"),
-		Providers: ttsProviders,
+		Root: filepath.Join(opts.DataDir, "media", "tts"),
+		ProvidersFn: func() map[string]tts.Provider {
+			cur := a.cfgMgr.Current().Config().LLM.Providers
+			out := make(map[string]tts.Provider, len(cur))
+			for name, pc := range cur {
+				base := pc.EffectiveBaseURL()
+				if base == "" || pc.UsesAnthropic() {
+					continue
+				}
+				out[name] = tts.NewOpenAI(tts.OpenAIOptions{
+					Name:    name,
+					BaseURL: base,
+					APIKey:  pc.APIKey,
+					Logger:  log,
+				})
+			}
+			return out
+		},
 		Settings: func() tts.Settings {
 			tc := a.cfgMgr.Current().Config().TTS
 			return tts.Settings{
@@ -409,7 +395,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Logger: log,
 	})
 	rtOpts := agent.RuntimeOptions{
-		Provider:     prov,
+		ProviderFn:   a.providerMgr.Current,
 		DefaultModel: cfg.LLM.DefaultModel,
 		Models:       providerModels(cfg),
 		Sessions:     db,
@@ -509,6 +495,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Binder:         a,
 		Debug:          a,
 		ConfigAdmin:    a,
+		ProviderAdmin:  a,
 		ChannelAdmin:   a,
 		SessionAdmin:   a,
 		PersonaAdmin:   a,
@@ -920,11 +907,8 @@ func (a *App) Close() error {
 		if a.extMgr != nil {
 			_ = a.extMgr.Close()
 		}
-		if a.provider != nil {
-			a.provider.Wait()
-		}
-		if a.visionProv != nil {
-			a.visionProv.Wait()
+		if a.providerMgr != nil {
+			a.providerMgr.Wait()
 		}
 		if a.db != nil {
 			a.closeErr = a.db.Close()
@@ -971,10 +955,36 @@ func (a *App) currentWarnings() []string {
 // ProbeLLM checks the default LLM provider is reachable and returns the
 // number of models reported by GET /models.
 func (a *App) ProbeLLM(ctx context.Context) (int, error) {
-	if a.provider == nil {
+	p := a.providerMgr.Current()
+	if p == nil {
 		return 0, errors.New("llm provider is not configured")
 	}
-	return a.provider.Probe(ctx)
+	if prober, ok := p.(agent.Prober); ok {
+		return prober.Probe(ctx)
+	}
+	models, err := p.ListModels(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(models), nil
+}
+
+// dynamicVisionCaller resolves the configured vision provider on every call.
+type dynamicVisionCaller struct {
+	mgr  *agent.Manager
+	name string
+}
+
+func (c *dynamicVisionCaller) CompleteImage(ctx context.Context, model, prompt string, image []byte, mimeType string) (string, error) {
+	p, err := c.mgr.Named(c.name)
+	if err != nil {
+		return "", err
+	}
+	caller, ok := p.(media.ImageCaller)
+	if !ok {
+		return "", fmt.Errorf("provider %q does not support image completion", c.name)
+	}
+	return caller.CompleteImage(ctx, model, prompt, image, mimeType)
 }
 
 // ChannelProbe is the outcome of probing one configured channel.

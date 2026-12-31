@@ -88,6 +88,7 @@ type Options struct {
 	Debug      DebugChatter
 	// Admin interfaces for the P1 console pages; nil disables the group.
 	ConfigAdmin    ConfigAdmin
+	ProviderAdmin  ProviderAdmin
 	ChannelAdmin   ChannelAdmin
 	SessionAdmin   SessionAdmin
 	PersonaAdmin   PersonaAdmin
@@ -159,6 +160,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/bind/qq/unbind", s.withAuth(s.handleBindUnbind))
 	mux.HandleFunc("GET /api/v1/config", s.withAuth(s.handleConfig))
 	mux.HandleFunc("PATCH /api/v1/settings", s.withAuth(s.handleSettingsPatch))
+	mux.HandleFunc("GET /api/v1/providers", s.withAuth(s.handleProvidersList))
+	mux.HandleFunc("POST /api/v1/providers", s.withAuth(s.handleProviderCreate))
+	mux.HandleFunc("PATCH /api/v1/providers/{name}", s.withAuth(s.handleProviderPatch))
+	mux.HandleFunc("DELETE /api/v1/providers/{name}", s.withAuth(s.handleProviderDelete))
+	mux.HandleFunc("POST /api/v1/providers/{name}/test", s.withAuth(s.handleProviderProbe))
 	mux.HandleFunc("GET /api/v1/rules", s.withAuth(s.handleRules))
 	mux.HandleFunc("GET /api/v1/channels", s.withAuth(s.handleChannelsList))
 	mux.HandleFunc("PATCH /api/v1/channels/{id}", s.withAuth(s.handleChannelPatch))

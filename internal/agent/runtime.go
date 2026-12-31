@@ -109,6 +109,9 @@ type MemoryRecaller interface {
 
 type RuntimeOptions struct {
 	Provider     Provider
+	// ProviderFn, when set, supplies the current Provider on each use so
+	// admin changes to llm.providers apply without a restart.
+	ProviderFn   func() Provider
 	DefaultModel string
 	Models       []string
 	Sessions     session.Store
@@ -174,6 +177,7 @@ type callAcc struct {
 // and records usage. It also implements command's Runtime and ModelCatalog.
 type Runtime struct {
 	provider       Provider
+	providerFn     func() Provider
 	defaultModel   string
 	models         []string
 	sessions       session.Store
@@ -234,6 +238,7 @@ func NewRuntime(opts RuntimeOptions) *Runtime {
 	}
 	return &Runtime{
 		provider:       opts.Provider,
+		providerFn:     opts.ProviderFn,
 		defaultModel:   opts.DefaultModel,
 		models:         models,
 		sessions:       opts.Sessions,
@@ -265,6 +270,15 @@ var _ interface {
 	Stop(sessionID string) bool
 	Busy(sessionID string) bool
 } = (*Runtime)(nil)
+
+func (r *Runtime) providerFor() Provider {
+	if r.providerFn != nil {
+		if p := r.providerFn(); p != nil {
+			return p
+		}
+	}
+	return r.provider
+}
 
 func (r *Runtime) currentTuning() RuntimeTuning {
 	t := RuntimeTuning{
@@ -347,7 +361,8 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 	if sess.ID == "" {
 		return res, errors.New("agent: run request missing session id")
 	}
-	if r.provider == nil {
+	prov := r.providerFor()
+	if prov == nil {
 		return res, ErrNotConfigured
 	}
 	model := r.modelFor(sess)
@@ -355,7 +370,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 		return res, ErrNotConfigured
 	}
 	res.Model = model
-	res.Provider = r.provider.Name()
+	res.Provider = prov.Name()
 	start := r.now()
 
 	timeout := r.currentTuning().ProcessingTimeout
@@ -456,7 +471,7 @@ func (r *Runtime) Run(ctx context.Context, req RunRequest, sink StreamSink) (Run
 			break
 		}
 		iterations++
-		stream, err := r.provider.Chat(runCtx, Request{
+		stream, err := prov.Chat(runCtx, Request{
 			Model:    model,
 			Messages: messages,
 			Tools:    specs,
@@ -826,7 +841,8 @@ func (r *Runtime) compact(ctx context.Context, sess session.Session) (session.Se
 	if r.sessions == nil {
 		return sess, 0, errors.New("agent: session store unavailable")
 	}
-	if r.provider == nil {
+	prov := r.providerFor()
+	if prov == nil {
 		return sess, 0, ErrNotConfigured
 	}
 	model := r.modelFor(sess)
@@ -864,7 +880,7 @@ func (r *Runtime) compact(ctx context.Context, sess session.Session) (session.Se
 		rec := usage.Record{
 			SessionID:    sess.ID,
 			ChannelID:    sess.ChannelID,
-			Provider:     r.provider.Name(),
+			Provider:     prov.Name(),
 			Model:        model,
 			InputTokens:  u.InputTokens,
 			OutputTokens: u.OutputTokens,
@@ -884,7 +900,11 @@ func (r *Runtime) compact(ctx context.Context, sess session.Session) (session.Se
 }
 
 func (r *Runtime) summarize(ctx context.Context, model, transcript string) (string, Usage, error) {
-	stream, err := r.provider.Chat(ctx, Request{
+	prov := r.providerFor()
+	if prov == nil {
+		return "", Usage{}, ErrNotConfigured
+	}
+	stream, err := prov.Chat(ctx, Request{
 		Model: model,
 		Messages: []Message{
 			{Role: "system", Content: summarizeSystemPrompt},

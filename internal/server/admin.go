@@ -48,6 +48,11 @@ func NewConflict(msg string) error {
 	return &AdminError{Status: http.StatusConflict, Message: msg}
 }
 
+// NewBadGateway builds a 502 AdminError for upstream provider failures.
+func NewBadGateway(msg string) error {
+	return &AdminError{Status: http.StatusBadGateway, Message: msg}
+}
+
 // ConfigView is the effective config with per-key sources and editability.
 type ConfigView struct {
 	Config   map[string]any    `json:"config"`

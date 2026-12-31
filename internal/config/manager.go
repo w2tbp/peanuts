@@ -79,14 +79,34 @@ var dynamicChannelRe = regexp.MustCompile(
 	`^channels\.\d+\.(enabled|app_id|app_secret|streaming|text_chunk_limit|owners|access\.(c2c_mode|c2c_allow|c2c_deny|group_mode|group_allow|group_deny))$`,
 )
 
+var dynamicProviderRe = regexp.MustCompile(
+	`^llm\.providers\.([A-Za-z0-9_-]+)\.(type|base_url|api_key|models)$`,
+)
+
+var providerFields = []string{"type", "base_url", "api_key", "models"}
+
 func isDynamicKey(key string) bool {
-	return dynamicExact[key] || dynamicChannelRe.MatchString(key)
+	return dynamicExact[key] || dynamicChannelRe.MatchString(key) || dynamicProviderRe.MatchString(key)
+}
+
+// ProviderNameFromKey reports the provider name for a dynamic provider key.
+func ProviderNameFromKey(key string) (string, bool) {
+	sub := dynamicProviderRe.FindStringSubmatch(key)
+	if sub == nil {
+		return "", false
+	}
+	return sub[1], true
 }
 
 // DynamicKeys returns every dynamic setting key for a config with
 // channelCount channels, sorted alphabetically.
 func DynamicKeys(channelCount int) []string {
-	out := make([]string, 0, len(dynamicExact)+channelCount*12)
+	return DynamicKeysFor(channelCount, nil)
+}
+
+// DynamicKeysFor also includes fields of every configured LLM provider.
+func DynamicKeysFor(channelCount int, providers map[string]ProviderConfig) []string {
+	out := make([]string, 0, len(dynamicExact)+channelCount*12+len(providers)*len(providerFields))
 	for k := range dynamicExact {
 		out = append(out, k)
 	}
@@ -98,6 +118,11 @@ func DynamicKeys(channelCount int) []string {
 			"access.group_mode", "access.group_allow", "access.group_deny",
 		} {
 			out = append(out, prefix+field)
+		}
+	}
+	for name := range providers {
+		for _, field := range providerFields {
+			out = append(out, "llm.providers."+name+"."+field)
 		}
 	}
 	sort.Strings(out)
@@ -248,6 +273,18 @@ func Load(file []byte, opts Options) (*Manager, error) {
 	snap, err := m.resolve(m.db)
 	if err != nil {
 		return nil, err
+	}
+	// Persist implicitly chosen defaults into the in-memory baseline so later
+	// dynamic setting updates (e.g. adding a second provider) keep them.
+	if v := snap.Config().LLM.DefaultProvider; v != "" {
+		if cur, _ := getPath(m.base, "llm.default_provider"); cur == "" {
+			_ = setPath(m.base, "llm.default_provider", v)
+		}
+	}
+	if v := snap.Config().LLM.DefaultModel; v != "" {
+		if cur, _ := getPath(m.base, "llm.default_model"); cur == "" {
+			_ = setPath(m.base, "llm.default_model", v)
+		}
 	}
 	m.snap.Store(snap)
 	m.warnings = append(m.warnings, snap.Warnings()...)
@@ -496,6 +533,15 @@ func validAccessMode(m string) bool {
 	return m == "open" || m == "allowlist" || m == "disabled"
 }
 
+func validProviderType(t string) bool {
+	for _, s := range SupportedProviderTypes() {
+		if t == s {
+			return true
+		}
+	}
+	return false
+}
+
 func validate(c *Config) (warnings []string, err error) {
 	if strings.TrimSpace(c.Server.Listen) == "" {
 		return nil, fmt.Errorf("config: server.listen must not be empty")
@@ -509,6 +555,13 @@ func validate(c *Config) (warnings []string, err error) {
 		return nil, fmt.Errorf("config: log.format %q must be text|json", c.Log.Format)
 	}
 
+	if c.LLM.DefaultProvider == "" && len(c.LLM.Providers) == 1 {
+		// A single configured provider becomes the implicit default so the
+		// admin console can switch defaults without file-locked keys.
+		for name := range c.LLM.Providers {
+			c.LLM.DefaultProvider = name
+		}
+	}
 	if c.LLM.DefaultProvider == "" {
 		return nil, fmt.Errorf("config: llm.default_provider is required")
 	}
@@ -517,20 +570,23 @@ func validate(c *Config) (warnings []string, err error) {
 		return nil, fmt.Errorf("config: llm.default_provider %q is not defined in llm.providers", c.LLM.DefaultProvider)
 	}
 	for name, p := range c.LLM.Providers {
-		if p.Type != "openai-compatible" {
-			return nil, fmt.Errorf("config: llm.providers.%s.type %q is unsupported (only openai-compatible)", name, p.Type)
+		if !validProviderType(p.Type) {
+			return nil, fmt.Errorf("config: llm.providers.%s.type %q is unsupported (supported: %s)", name, p.Type, strings.Join(SupportedProviderTypes(), ", "))
 		}
-		if strings.TrimSpace(p.BaseURL) == "" {
+		if p.EffectiveBaseURL() == "" {
 			return nil, fmt.Errorf("config: llm.providers.%s.base_url is required", name)
 		}
 		if p.APIKey == "" {
 			warnings = append(warnings, fmt.Sprintf("llm.providers.%s.api_key is empty", name))
 		}
 	}
+	if strings.TrimSpace(c.LLM.DefaultModel) == "" && len(prov.Models) > 0 {
+		c.LLM.DefaultModel = prov.Models[0]
+	}
 	if strings.TrimSpace(c.LLM.DefaultModel) == "" {
 		return nil, fmt.Errorf("config: llm.default_model is required")
 	}
-	if strings.TrimSpace(prov.BaseURL) == "" {
+	if prov.EffectiveBaseURL() == "" {
 		return nil, fmt.Errorf("config: llm.providers.%s.base_url is required", c.LLM.DefaultProvider)
 	}
 

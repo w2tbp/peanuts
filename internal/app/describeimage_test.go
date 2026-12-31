@@ -17,8 +17,8 @@ func TestDescribeImageToolEndToEnd(t *testing.T) {
 			"  providers:\n    vis:\n      type: openai-compatible\n      base_url: "+u+"/v1\n      api_key: vision-key\n      models: [vision-model]\n    fake:\n", 1)
 		return base + "media:\n  vision:\n    enabled: true\n    provider: vis\n    model: vision-model\n"
 	})
-	if env.app.visionProv == nil {
-		t.Fatal("expected a dedicated vision provider")
+	if _, err := env.app.providerMgr.Named("vis"); err != nil {
+		t.Fatalf("expected a dedicated vision provider: %v", err)
 	}
 	imgPath := filepath.Join(env.dir, "media", "qq-main", "20261230", "pic.png")
 	if err := os.MkdirAll(filepath.Dir(imgPath), 0o755); err != nil {
@@ -114,7 +114,7 @@ func TestDescribeImageNotRegisteredWhenVisionDisabled(t *testing.T) {
 	if strings.Contains(string(calls[0].Tools), `"describe_image"`) {
 		t.Fatalf("describe_image registered while vision disabled: %s", calls[0].Tools)
 	}
-	if env.app.visionProv != nil {
+	if _, err := env.app.providerMgr.Named("vis"); err == nil {
 		t.Fatal("vision provider should not be created when disabled")
 	}
 }

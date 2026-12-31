@@ -103,6 +103,19 @@ peanuts 0.1.0 配置检查
 
 登录后进入「接入绑定」页会自动生成二维码，用手机 QQ 扫码完成机器人绑定；绑定成功后概览页的通道状态从「未绑定」变为「已连接」，无需重启服务。
 
+### 6. 配置模型提供方
+
+进入管理台「模型接入」页可新增、编辑、删除与测试任意 LLM 提供方，并设置默认提供方与默认模型；所有改动写入 SQLite settings 并即时生效。支持的类型：
+
+| `type` | 说明 | 必填字段 |
+|---|---|---|
+| `openai-compatible` | DeepSeek / OpenAI / vLLM / Ollama 等 | `base_url`、`models`（`api_key` 可选） |
+| `anthropic-compatible` | Claude 等 Anthropic Messages 兼容服务 | `base_url`、`api_key`、`models` |
+
+新增自定义协议只需通过 `agent.RegisterProviderFactory` 注册一个工厂，无需改动调用方。
+
+在 `config.yaml` 中显式写出的提供方字段（如示例中的 `deepseek.api_key: ${DEEPSEEK_API_KEY}`）为只读锁定；未写出 `llm.default_provider` / `llm.default_model` 时，默认自动选择唯一提供方及其首个模型，并允许在页面随时切换。
+
 ## 访问控制与身份
 
 QQ 通道默认 `c2c_mode: allowlist`、`group_mode: allowlist`，**名单为空时会静默丢弃所有消息**（不落盘、不回复）。
@@ -143,6 +156,7 @@ QQ 通道默认 `c2c_mode: allowlist`、`group_mode: allowlist`，**名单为空
 管理台源码在 [web/](web)（Vue 3 + Vite + TypeScript + Naive UI + Pinia），构建后由 Go 通过 `//go:embed` 内嵌：
 - **概览**：版本、运行时长、内存与 goroutine、通道健康（连接状态/未绑定提示/最后事件/最后错误）、配置警告，5 秒轮询。
 - **接入绑定**：展示 QQ 扫码绑定二维码与绑定链接，2 秒轮询绑定状态，过期自动换码；支持重新绑定与解绑（文件/环境变量锁定时只读）。
+- **模型接入**：在页面新增/编辑/删除/测试 LLM 提供方并选择默认提供方与模型，支持 `openai-compatible`、`anthropic-compatible`；改动即时生效，无需重启。
 - **实时日志**：历史日志 + SSE 实时追加，支持级别与关键字过滤、自动滚动、复制。
 - **调试对话**：直接调用 Agent 运行时（会话隔离为 `debug/c2c/admin`），展示回复、模型、token 用量与轮次。
 - 暗/亮主题（暖色低眩光配色），窄屏自适应。
@@ -156,6 +170,11 @@ REST API（请求头 `Authorization: Bearer <admin_token>`）：
 | POST | `/api/v1/events/ticket` | 申请一次性 SSE ticket（30 秒有效，仅内存保存） |
 | GET | `/api/v1/events?ticket=` | SSE 流：`ready` / `log` 帧 + 心跳 |
 | POST | `/api/v1/debug/chat` | `{"message":"..."}` → 调试对话结果 |
+| GET | `/api/v1/providers` | 列出所有 LLM 提供方（密钥脱敏、含来源/只读标记） |
+| POST | `/api/v1/providers` | 新增提供方：`{"name","type","base_url","api_key","models"}` |
+| PATCH | `/api/v1/providers/{name}` | 修改提供方字段（`api_key` 为 `****` 表示不变） |
+| DELETE | `/api/v1/providers/{name}` | 删除由数据库定义的提供方（默认提供方或文件/环境锁定者不可删） |
+| POST | `/api/v1/providers/{name}/test` | 测试提供方连通性，失败返回 502 |
 | GET | `/api/v1/bind/qq` | 当前 QQ 绑定状态（phase/url/app_id/locked_by 等） |
 | POST | `/api/v1/bind/qq/start` | 为未绑定通道创建扫码任务（等待中幂等） |
 | POST | `/api/v1/bind/qq/refresh` | 丢弃当前任务并生成新二维码（可覆盖已绑定） |

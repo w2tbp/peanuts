@@ -149,7 +149,7 @@ func (a *App) Config() server.ConfigView {
 	return server.ConfigView{
 		Config:   raw,
 		Sources:  sources,
-		Dynamic:  config.DynamicKeys(len(snap.Config().Channels)),
+		Dynamic:  config.DynamicKeysFor(len(snap.Config().Channels), snap.Config().LLM.Providers),
 		Locked:   locked,
 		Warnings: a.currentWarnings(),
 	}
@@ -182,7 +182,7 @@ func (a *App) Rules() server.RulesView {
 		Rules:    rules,
 		Channels: views,
 		Sources:  sources,
-		Dynamic:  config.DynamicKeys(len(snap.Config().Channels)),
+		Dynamic:  config.DynamicKeysFor(len(snap.Config().Channels), snap.Config().LLM.Providers),
 		Locked:   locked,
 	}
 }

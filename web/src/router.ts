@@ -13,6 +13,7 @@ import StickersView from './views/StickersView.vue'
 import SessionsView from './views/SessionsView.vue'
 import ToolsView from './views/ToolsView.vue'
 import ExtensionsView from './views/ExtensionsView.vue'
+import ProvidersView from './views/ProvidersView.vue'
 import SettingsView from './views/SettingsView.vue'
 import ScheduleView from './views/ScheduleView.vue'
 import BackupsView from './views/BackupsView.vue'
@@ -35,6 +36,7 @@ const router = createRouter({
         { path: 'tools', name: 'tools', component: ToolsView, meta: { title: '工具' } },
         { path: 'extensions', name: 'extensions', component: ExtensionsView, meta: { title: '扩展' } },
         { path: 'schedule', name: 'schedule', component: ScheduleView, meta: { title: '排期' } },
+        { path: 'providers', name: 'providers', component: ProvidersView, meta: { title: '模型接入' } },
         { path: 'settings', name: 'settings', component: SettingsView, meta: { title: '设置' } },
         { path: 'backups', name: 'backups', component: BackupsView, meta: { title: '备份' } },
         { path: 'logs', name: 'logs', component: LogsView, meta: { title: '实时日志' } },

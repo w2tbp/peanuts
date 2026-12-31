@@ -23,7 +23,9 @@ const (
 type ServiceOptions struct {
 	Root      string
 	Providers map[string]Provider
-	Settings  func() Settings
+	// ProvidersFn, when set, supplies live providers from the current config.
+	ProvidersFn func() map[string]Provider
+	Settings    func() Settings
 	Timeout   time.Duration
 	MaxBytes  int64
 	Now       func() time.Time
@@ -33,9 +35,10 @@ type ServiceOptions struct {
 // Service reads the current tts settings on every call, caches synthesized
 // audio files by content hash and returns the stored file for delivery.
 type Service struct {
-	root      string
-	providers map[string]Provider
-	settings  func() Settings
+	root        string
+	providers   map[string]Provider
+	providersFn func() map[string]Provider
+	settings    func() Settings
 	timeout   time.Duration
 	maxBytes  int64
 	now       func() time.Time
@@ -64,9 +67,10 @@ func NewService(opts ServiceOptions) *Service {
 		logger = slog.Default()
 	}
 	return &Service{
-		root:      root,
-		providers: opts.Providers,
-		settings:  opts.Settings,
+		root:        root,
+		providers:   opts.Providers,
+		providersFn: opts.ProvidersFn,
+		settings:    opts.Settings,
 		timeout:   timeout,
 		maxBytes:  maxBytes,
 		now:       now,
@@ -105,7 +109,11 @@ func (s *Service) Synthesize(ctx context.Context, text string) (File, error) {
 	if providerName == "" {
 		return File{}, ErrNoProvider
 	}
-	provider, ok := s.providers[providerName]
+	providers := s.providers
+	if s.providersFn != nil {
+		providers = s.providersFn()
+	}
+	provider, ok := providers[providerName]
 	if !ok || provider == nil {
 		return File{}, ErrUnavailable
 	}

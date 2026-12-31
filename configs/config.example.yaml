@@ -13,14 +13,19 @@ log:
   format: text         # text | json
 
 llm:
-  default_provider: deepseek
-  default_model: deepseek-chat
+  # 默认提供方/模型留空，启动时自动选择唯一的提供方与其首个模型；
+  # 之后可在管理台「模型接入」页面随时切换（写入 SQLite settings）。
+  # 如需在此文件固定，可显式填写 default_provider / default_model（此时管理台只读）。
+  # default_provider: deepseek
+  # default_model: deepseek-chat
   providers:
     deepseek:
       type: openai-compatible
       base_url: https://api.deepseek.com/v1
       api_key: ${DEEPSEEK_API_KEY}
       models: [deepseek-chat, deepseek-reasoner]
+    # 更多提供方（如 anthropic-compatible）可在管理台「模型接入」页面新增/修改，
+    # 无需编辑本文件；填写 base_url、api_key 与 models 即可。
 
 agent:
   max_tool_iterations: 8

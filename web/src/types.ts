@@ -471,3 +471,37 @@ export interface BackupRestoreResult {
   restart_required: boolean
   message: string
 }
+
+export type ProviderType =
+  | 'openai-compatible'
+  | 'anthropic-compatible'
+
+export interface ProviderView {
+  name: string
+  type: ProviderType | string
+  base_url: string
+  configured_base_url?: string
+  api_key: string
+  has_api_key: boolean
+  models: string[]
+  is_default: boolean
+  sources: Record<string, string>
+  locked: Record<string, string>
+}
+
+export interface ProvidersResponse {
+  providers: ProviderView[]
+}
+
+export interface ProviderUpdate {
+  type?: string
+  base_url?: string
+  api_key?: string
+  models?: string[]
+}
+
+export interface ProviderProbeResult {
+  ok: boolean
+  models?: number
+  message?: string
+}

@@ -1,6 +1,9 @@
 package config
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type Config struct {
 	Server   ServerConfig            `yaml:"server"`
@@ -35,12 +38,37 @@ type LLMConfig struct {
 	Providers       map[string]ProviderConfig `yaml:"providers"`
 }
 
+// Supported LLM provider types. Each type selects a Provider implementation
+// through the agent provider factory.
+const (
+	ProviderOpenAICompatible    = "openai-compatible"
+	ProviderAnthropicCompatible = "anthropic-compatible"
+)
+
+func SupportedProviderTypes() []string {
+	return []string{
+		ProviderOpenAICompatible,
+		ProviderAnthropicCompatible,
+	}
+}
+
 type ProviderConfig struct {
 	Type    string   `yaml:"type"`
 	BaseURL string   `yaml:"base_url"`
 	APIKey  string   `yaml:"api_key"`
 	Models  []string `yaml:"models"`
 }
+
+// EffectiveBaseURL returns the configured endpoint with surrounding spaces
+// removed.
+func (p ProviderConfig) EffectiveBaseURL() string {
+	return strings.TrimSpace(p.BaseURL)
+}
+
+func (p ProviderConfig) UsesAnthropic() bool {
+	return p.Type == ProviderAnthropicCompatible
+}
+
 
 type AgentConfig struct {
 	MaxToolIterations int           `yaml:"max_tool_iterations"`

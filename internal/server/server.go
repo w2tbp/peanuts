@@ -101,6 +101,7 @@ type Options struct {
 	JobAdmin       JobAdmin
 	ExtensionAdmin ExtensionAdmin
 	BackupAdmin    BackupAdmin
+	KBAdmin        KBAdmin
 	Static         fs.FS // web/dist; nil disables the console
 	Logger         *slog.Logger
 	StartedAt      time.Time
@@ -218,6 +219,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/backups/{name}/download", s.withAuth(s.handleBackupDownload))
 	mux.HandleFunc("DELETE /api/v1/backups/{name}", s.withAuth(s.handleBackupDelete))
 	mux.HandleFunc("POST /api/v1/backups/{name}/restore", s.withAuth(s.handleBackupRestore))
+	mux.HandleFunc("GET /api/v1/kb/docs", s.withAuth(s.handleKBDocsList))
+	mux.HandleFunc("POST /api/v1/kb/import", s.withAuth(s.handleKBImport))
+	mux.HandleFunc("POST /api/v1/kb/docs/{id}/reindex", s.withAuth(s.handleKBReindex))
+	mux.HandleFunc("DELETE /api/v1/kb/docs/{id}", s.withAuth(s.handleKBDelete))
+	mux.HandleFunc("POST /api/v1/kb/search", s.withAuth(s.handleKBSearch))
 	mux.Handle("/", s.staticHandler())
 	return mux
 }

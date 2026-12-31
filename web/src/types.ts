@@ -507,3 +507,63 @@ export interface ProviderProbeResult {
   models?: number
   message?: string
 }
+
+
+export interface KBDocView {
+  id: number
+  kb_id: string
+  title: string
+  source_path?: string
+  content_hash?: string
+  total_chapters: number
+  total_chunks: number
+  indexed_chunks: number
+  status: 'indexing' | 'ready' | 'failed' | string
+  error?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface KBDocsResponse {
+  enabled: boolean
+  embedder: {
+    type: string
+    model: string
+    dims: number
+  }
+  reranker: {
+    type: string
+    model: string
+    top_n: number
+  }
+  docs: KBDocView[]
+}
+
+export interface KBImportResponse {
+  doc: KBDocView
+  skipped: boolean
+}
+
+export interface KBHitView {
+  chunk_id: number
+  doc_id: number
+  kb_id: string
+  doc_title: string
+  chapter_num: number
+  chapter_title: string
+  chunk_index: number
+  source: string
+  text: string
+  score: number
+  rrf_score: number
+  vector_score?: number
+  rerank_score?: number
+  reranked: boolean
+}
+
+export interface KBSearchResponse {
+  hits: KBHitView[]
+  degraded: boolean
+  reranked: boolean
+  rerank_skipped: boolean
+}

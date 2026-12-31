@@ -27,6 +27,7 @@ import (
 	"peanuts/internal/config"
 	"peanuts/internal/extension"
 	"peanuts/internal/interaction"
+	"peanuts/internal/kb"
 	"peanuts/internal/kernel"
 	"peanuts/internal/media"
 	"peanuts/internal/memory"
@@ -78,6 +79,7 @@ type App struct {
 	ttsSvc         *tts.Service
 	backupMgr      *backup.Manager
 	memoryMgr      *memory.Service
+	kbMgr          *kb.Service
 	prompts        *interaction.Manager
 	tools          *tool.MemoryRegistry
 	extMgr         *extension.Manager
@@ -356,6 +358,47 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		},
 		Logger: log,
 	})
+	var kbEmbedder memory.Embedder
+	if kec := effectiveKBEmbedderConfig(cfg); kec.Type == "openai-compatible" {
+		kbEmbedder = memory.NewOpenAIEmbedder(memory.EmbedderOptions{
+			BaseURL: kec.BaseURL,
+			APIKey:  kec.APIKey,
+			Model:   kec.Model,
+			Dims:    kec.Dims,
+			Logger:  log,
+		})
+	}
+	var kbReranker kb.Reranker
+	if rc := cfg.KB.Reranker; rc.Type == "siliconflow" {
+		kec := effectiveKBEmbedderConfig(cfg)
+		baseURL := strings.TrimSpace(rc.BaseURL)
+		if baseURL == "" {
+			baseURL = kec.BaseURL
+		}
+		apiKey := strings.TrimSpace(rc.APIKey)
+		if apiKey == "" {
+			apiKey = kec.APIKey
+		}
+		kbReranker = kb.NewSiliconFlowReranker(kb.SiliconFlowRerankerOptions{
+			BaseURL: baseURL,
+			APIKey:  apiKey,
+			Model:   rc.Model,
+		})
+	}
+	a.kbMgr = kb.NewService(kb.Options{
+		Store:        db,
+		Embedder:     kbEmbedder,
+		Reranker:     kbReranker,
+		DataDir:      filepath.Join(opts.DataDir, "kb"),
+		ChunkSize:    cfg.KB.ChunkSize,
+		ChunkOverlap: cfg.KB.ChunkOverlap,
+		BatchSize:    cfg.KB.BatchSize,
+		RerankTopN:   cfg.KB.Reranker.TopN,
+		Enabled: func() bool {
+			return a.cfgMgr.Current().Config().KB.Enabled
+		},
+		Logger: log.With("component", "kb"),
+	})
 	a.prompts = interaction.NewManager(interaction.Options{
 		Sender:          a,
 		QuestionTimeout: cfg.Tools.AskQuestion.Timeout.D(),
@@ -379,6 +422,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	tools.Register(tool.Recall{Recaller: a.memoryMgr})
 	tools.Register(tool.MemoryNote{Noter: a.memoryMgr})
 	tools.Register(tool.MemorySearch{Searcher: a.memoryMgr})
+	tools.Register(tool.KBSearch{Searcher: a.kbMgr, DefaultKBFor: a.defaultKBForChannel})
 	if visionDescriber != nil {
 		tools.Register(tool.DescribeImage{
 			MediaRoot: filepath.Join(opts.DataDir, "media"),
@@ -524,6 +568,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		JobAdmin:       a,
 		ExtensionAdmin: a,
 		BackupAdmin:    a,
+		KBAdmin:        a,
 		Static:         web.Dist(),
 		Logger:         log,
 		StartedAt:      a.startedAt,
@@ -917,6 +962,9 @@ func (a *App) Close() error {
 		}
 		if a.extMgr != nil {
 			_ = a.extMgr.Close()
+		}
+		if a.kbMgr != nil {
+			a.kbMgr.Close()
 		}
 		if a.providerMgr != nil {
 			a.providerMgr.Wait()

@@ -103,10 +103,10 @@ persona:
 memory:
   enabled: true
   embedder:
-    type: none              # none = 纯 FTS5 关键词档，零外部依赖；配好 embedding 后改 openai-compatible
-    base_url: ${EMBED_BASE_URL:-}
+    type: none              # none = 纯 FTS5 关键词档，零外部依赖；配好 embedding 后改 openai-compatible（如硅基流动 BAAI/bge-m3）
+    base_url: ${EMBED_BASE_URL:-https://api.siliconflow.cn/v1}
     api_key: ${EMBED_API_KEY:-}
-    model: ${EMBED_MODEL:-}
+    model: ${EMBED_MODEL:-BAAI/bge-m3}
     dims: 1024
   retrieval:
     top_k: 6
@@ -114,6 +114,26 @@ memory:
   consolidate:
     enabled: true
     schedule: "0 4 * * *"   # 凌晨 4 点
+
+kb:
+  # 小说/文档知识库（KB RAG）：开启后按需通过 kb_search 工具检索，不每轮自动注入 system prompt。
+  enabled: false
+  # embedder 留空时默认复用 memory.embedder；也可单独覆盖。
+  # embedder:
+  #   type: openai-compatible
+  #   base_url: https://api.siliconflow.cn/v1
+  #   api_key: ${EMBED_API_KEY:-}
+  #   model: BAAI/bge-m3
+  #   dims: 1024
+  reranker:
+    type: none              # none | siliconflow（精排失败/超时自动回退 RRF）
+    base_url: https://api.siliconflow.cn/v1
+    api_key: ${EMBED_API_KEY:-}
+    model: BAAI/bge-reranker-v2-m3
+    top_n: 20
+  chunk_size: 500           # 目标切片大小（rune）
+  chunk_overlap: 100        # 相邻切片重叠（rune）
+  batch_size: 16            # 单次批量向量化条数
 
 media:
   enabled: true

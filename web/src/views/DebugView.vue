@@ -47,6 +47,15 @@ async function send() {
   }
 }
 
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success('已复制回复')
+  } catch {
+    message.error('复制失败')
+  }
+}
+
 function onKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault()
@@ -61,20 +70,37 @@ function clearTurns() {
 
 <template>
   <div class="page debug-page">
+    <div class="debug-bar">
+      <div class="debug-bar-info">
+        <span class="status-dot" :class="sending ? 'warn' : 'ok'"></span>
+        <span>调试会话 · {{ turns.length }} 条消息</span>
+      </div>
+      <n-button size="tiny" quaternary :disabled="sending || !turns.length" @click="clearTurns">清空视图</n-button>
+    </div>
     <div ref="listEl" class="chat-box">
       <div v-if="!turns.length" class="chat-empty">
-        不经过 QQ 直接与机器人对话，用于自测模型、人格与工具配置。<br />
+        不经过 QQ 直接与机器人对话，用于自测模型、人格、知识库与工具配置。<br />
         对话保存在服务端 debug 会话中，重启后仍可继续；重新加载页面会清空本地显示。
       </div>
       <div v-for="(t, i) in turns" :key="i" class="bubble-row" :class="t.role">
         <div class="bubble">
           <div :style="t.isError ? 'color: var(--err)' : ''">{{ t.content }}</div>
           <div v-if="t.meta" class="bubble-meta">
-            {{ t.meta.model }} · {{ t.meta.provider }} · 输入 {{ t.meta.usage.input_tokens }} / 输出
-            {{ t.meta.usage.output_tokens }} tokens
-            <template v-if="t.meta.usage.cached_tokens"> · 缓存 {{ t.meta.usage.cached_tokens }}</template>
-            · {{ t.meta.iterations }} 轮
+            <span>
+              {{ t.meta.model }} · {{ t.meta.provider }} · 输入 {{ t.meta.usage.input_tokens }} / 输出
+              {{ t.meta.usage.output_tokens }} tokens
+              <template v-if="t.meta.usage.cached_tokens"> · 缓存 {{ t.meta.usage.cached_tokens }}</template>
+              · {{ t.meta.iterations }} 轮
+            </span>
+            <button type="button" class="bubble-copy" @click="copyText(t.content)">复制</button>
           </div>
+        </div>
+      </div>
+      <div v-if="sending" class="bubble-row assistant">
+        <div class="bubble bubble-typing">
+          <span class="typing-dot"></span>
+          <span class="typing-dot"></span>
+          <span class="typing-dot"></span>
         </div>
       </div>
     </div>
@@ -88,7 +114,6 @@ function clearTurns() {
         @keydown="onKeydown"
       />
       <div style="display: flex; gap: 8px">
-        <n-button size="small" quaternary :disabled="sending || !turns.length" @click="clearTurns">清屏</n-button>
         <n-button type="primary" :loading="sending" :disabled="!input.trim()" @click="send">发送</n-button>
       </div>
     </div>

@@ -91,6 +91,14 @@ func maskSecrets(raw map[string]any) {
 			maskSecretField(emb, "api_key")
 		}
 	}
+	if kbCfg, ok := raw["kb"].(map[string]any); ok {
+		if emb, ok := kbCfg["embedder"].(map[string]any); ok {
+			maskSecretField(emb, "api_key")
+		}
+		if rr, ok := kbCfg["reranker"].(map[string]any); ok {
+			maskSecretField(rr, "api_key")
+		}
+	}
 }
 
 func splitSources(snap *config.Snapshot) (map[string]string, map[string]string) {

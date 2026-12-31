@@ -58,6 +58,7 @@ var dynamicExact = map[string]bool{
 	"memory.enabled":                    true,
 	"memory.consolidate.enabled":        true,
 	"memory.consolidate.schedule":       true,
+	"kb.enabled":                        true,
 	"media.enabled":                     true,
 	"tts.enabled":                       true,
 	"tts.provider":                      true,

@@ -5,11 +5,13 @@ import { NButton, NInput, useMessage } from 'naive-ui'
 import { apiFetch } from '../api'
 import type { StatusResponse } from '../types'
 import { useAuthStore } from '../stores/auth'
+import { useThemeStore } from '../stores/theme'
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const auth = useAuthStore()
+const theme = useThemeStore()
 
 const token = ref(auth.token)
 const loading = ref(false)
@@ -43,6 +45,11 @@ async function submit() {
 
 <template>
   <div class="login-wrap">
+    <div class="login-theme">
+      <n-button size="small" quaternary @click="theme.toggle()">
+        {{ theme.isDark ? '浅色模式' : '深色模式' }}
+      </n-button>
+    </div>
     <div class="login-card">
       <div class="brand" style="padding: 0 0 18px">
         <div class="brand-mark">p</div>
@@ -52,7 +59,7 @@ async function submit() {
         </div>
       </div>
       <div class="login-title">管理台登录</div>
-      <div class="login-sub">输入管理令牌（admin token）以访问概览、实时日志与调试对话。</div>
+      <div class="login-sub">输入管理令牌（admin token）以访问概览、知识库、实时日志与调试对话。</div>
       <n-input
         v-model:value="token"
         type="password"
@@ -62,7 +69,7 @@ async function submit() {
         :disabled="loading"
         @keyup.enter="submit"
       />
-      <div style="margin-top: 12px">
+      <div style="margin-top: 14px">
         <n-button type="primary" size="large" block :loading="loading" @click="submit">登录</n-button>
       </div>
       <div v-if="error" class="login-error">{{ error }}</div>

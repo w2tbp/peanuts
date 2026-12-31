@@ -8,7 +8,7 @@
 - **不负责**：工具调用的推理循环与消息回填（agent）；MCP 连接与进程管理（extension）；通道发送细节（channel）。
 - **源码**：
   - `internal/tool/tool.go`：`Tool`、`Call`、`Result`、`Registry`（按 `MinTier` 与 `Scopes` 过滤、执行时再校验）、内置工具注册。
-  - `internal/tool/qqsend.go`、`sendfile.go`、`describeimage.go`、`recall.go`、`memorynote.go`、`memorysearch.go`、`askquestion.go`、`approval.go`、`group.go`、`groupadmin.go`、`stickersend.go`、`tts.go`、`extension.go`。
+  - `internal/tool/qqsend.go`、`sendfile.go`、`describeimage.go`、`recall.go`、`memorynote.go`、`memorysearch.go`、`kbsearch.go`、`askquestion.go`、`approval.go`、`group.go`、`groupadmin.go`、`stickersend.go`、`tts.go`、`extension.go`。
   - `internal/auth/tier.go`：`Tier`（`stranger < member < admin < owner`）与访问判定。
   - `internal/command/router.go`、`builtins.go`、`request.go`：命令路由与内置命令；`internal/app/group.go`、`app.go`：群节奏/预设目录。
   - `internal/interaction/`：`manager.go`、`button.go`、`types.go`（`ask_question` 与 `approval` 的交互态与按钮回调）。
@@ -39,6 +39,7 @@
 | `describe_image` | member | 视觉理解，使用 `media.vision.provider/model`（动态解析） |
 | `recall` | member | 记忆召回，返回带时间与来源（关键词/语义/关键词+语义）的片段，总长限 3000 字 |
 | `memory_note` / `memory_search` | owner | 主动记录/检索长期记忆 |
+| `kb_search` | member | 按需检索知识库（小说/文档），支持 `kb_id` 与防剧透 `max_chapter`，返回带 `[书名 · 第X章 标题]` 来源的片段（`kb.enabled=true` 时生效） |
 | `ask_question` | member | 向用户提问（按钮或编号/文本回复），超时可配 |
 | `approval` | owner | 高危操作请求主人确认，fail-closed |
 | `group_info` / `group_member` | member | 群信息、成员名单（只读） |
@@ -68,5 +69,5 @@
 
 ## 5. 验证
 
-- 测试：`internal/tool/tool_test.go`、`sendfile_test.go`、`describeimage_test.go`、`recall_test.go`、`memorynote_test.go`、`memorysearch_test.go`、`askquestion_test.go`、`approval_test.go`、`group_test.go`、`stickersend_test.go`、`tts_test.go`、`extension_test.go`、`internal/command/router_test.go`、`internal/interaction/interaction_test.go`、`internal/app/qqsend_test.go`、`group_test.go`、`presets_test.go`。
+- 测试：`internal/tool/tool_test.go`、`sendfile_test.go`、`describeimage_test.go`、`recall_test.go`、`memorynote_test.go`、`memorysearch_test.go`、`kbsearch_test.go`、`askquestion_test.go`、`approval_test.go`、`group_test.go`、`stickersend_test.go`、`tts_test.go`、`extension_test.go`、`internal/command/router_test.go`、`internal/interaction/interaction_test.go`、`internal/app/qqsend_test.go`、`group_test.go`、`presets_test.go`。
 - 最小命令：`go test ./internal/tool ./internal/command ./internal/interaction ./internal/auth ./internal/app`。

@@ -14,6 +14,7 @@ type Config struct {
 	Rules    RulesConfig             `yaml:"rules"`
 	Persona  PersonaConfig           `yaml:"persona"`
 	Memory   MemoryConfig            `yaml:"memory"`
+	KB       KBConfig                `yaml:"kb"`
 	Media    MediaConfig             `yaml:"media"`
 	TTS      TTSConfig               `yaml:"tts"`
 	Stickers StickersConfig          `yaml:"stickers"`
@@ -95,6 +96,8 @@ type ChannelConfig struct {
 	TextChunkLimit int          `yaml:"text_chunk_limit"`
 	Access         AccessConfig `yaml:"access"`
 	Owners         []string     `yaml:"owners"`
+	// KBID binds this bot to a specific knowledge base (empty => "default").
+	KBID string `yaml:"kb_id,omitempty"`
 	// Rules overrides the global rules.* for this bot. Nil means inherit the
 	// global defaults; individual zero-valued fields also fall back globally.
 	Rules *RulesConfig `yaml:"rules,omitempty"`
@@ -161,6 +164,23 @@ type RetrievalConfig struct {
 type MemoryConsolidateConfig struct {
 	Enabled  bool   `yaml:"enabled"`
 	Schedule string `yaml:"schedule"`
+}
+
+type KBConfig struct {
+	Enabled      bool           `yaml:"enabled"`
+	Embedder     EmbedderConfig `yaml:"embedder"`
+	Reranker     RerankerConfig `yaml:"reranker"`
+	ChunkSize    int            `yaml:"chunk_size"`
+	ChunkOverlap int            `yaml:"chunk_overlap"`
+	BatchSize    int            `yaml:"batch_size"`
+}
+
+type RerankerConfig struct {
+	Type    string `yaml:"type"` // none | siliconflow
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	TopN    int    `yaml:"top_n"`
 }
 
 type MediaConfig struct {
@@ -271,6 +291,17 @@ func Defaults() Config {
 			Embedder:    EmbedderConfig{Type: "none", Dims: 1024},
 			Retrieval:   RetrievalConfig{TopK: 6, RRFK: 60},
 			Consolidate: MemoryConsolidateConfig{Enabled: true, Schedule: "0 4 * * *"},
+		},
+		KB: KBConfig{
+			Enabled: false,
+			Reranker: RerankerConfig{
+				Type:  "none",
+				Model: "BAAI/bge-reranker-v2-m3",
+				TopN:  20,
+			},
+			ChunkSize:    500,
+			ChunkOverlap: 100,
+			BatchSize:    16,
 		},
 		Media:    MediaConfig{Enabled: true, MaxMB: 200, TTLHours: 24, DailyLimit: 200, Vision: VisionConfig{Enabled: false}},
 		TTS:      TTSConfig{Enabled: false, Provider: "", Model: "tts-1", Voice: "alloy", Format: "mp3", Speed: 1.0, MaxChars: 500},

@@ -259,7 +259,7 @@ OneBot v11 适配器（仅新增 `channel/onebot11` 实现）、定时任务增�
 
 ## 7. 测试与质量门禁
 
-- `go vet ./...` + `go test ./...` 每个 PR 必过；完整门禁见 [AGENTS.md](../../AGENTS.md) 与 [docs/code-standards.md](../code-standards.md)：`gofmt -l` 无输出、`go vet ./...`、`go test -race ./...`（需要 cgo 工具链时按环境说明）、前端改动执行 `cd web && npm run build`（`vue-tsc --noEmit && vite build`）；构建命令 `CGO_ENABLED=0 go build -o build/peanuts ./cmd/peanuts`（Windows 为 `build/peanuts.exe`）。
+- `go vet ./...` + `go test ./...` 每个 PR 必过；可用 `scripts/peanuts.ps1 test` / `scripts/peanuts.sh test` 一键执行（含前端构建），构建与部署脚本见 [scripts/README.md](../../scripts/README.md)。完整门禁见 [AGENTS.md](../../AGENTS.md) 与 [docs/code-standards.md](../code-standards.md)：`gofmt -l` 无输出、`go vet ./...`、`go test -race ./...`（需要 cgo 工具链时按环境说明）、前端改动执行 `cd web && npm run build`（`vue-tsc --noEmit && vite build`）；构建命令 `CGO_ENABLED=0 go build -o build/peanuts ./cmd/peanuts`（Windows 为 `build/peanuts.exe`）。
 - 单元测试重点：wake 引擎（akane golden 用例）、quietwindow 状态机、reply-target 三级兜底、reply-limiter、chunker、openai/anthropic SSE 解析、RRF 融合、privacy scope 过滤、access 判定矩阵。
 - **管线顺序不变量**：黑名单/未授权零落盘零下载零回复；命令不受 quietwindow 延迟；未触发唤醒不下载附件不启动窗口（活跃攒批窗口内同发送者分片除外，由 wake 放行）；`attachment` 先于 `quietwindow`。
 - **Dispatcher**：`msg_seq` 同锚点单调递增不重复、锚点切换重新起算、`Outbound` 不含该字段。

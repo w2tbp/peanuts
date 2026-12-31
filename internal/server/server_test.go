@@ -404,9 +404,13 @@ func TestEventsStreamsLogs(t *testing.T) {
 	if ev, data := nextSSE(t, sc); ev != "ready" || data != `{"ok":true}` {
 		t.Fatalf("first frame = %q %q", ev, data)
 	}
+	ev, data := nextSSE(t, sc)
+	if ev != "status" || !strings.Contains(data, `"version":"test-1"`) {
+		t.Fatalf("status frame = %q %q", ev, data)
+	}
 
 	ring.Add(kernel.LogEntry{Level: "warn", Message: "hello stream", Attrs: map[string]any{"k": "v"}})
-	ev, data := nextSSE(t, sc)
+	ev, data = nextSSE(t, sc)
 	if ev != "log" {
 		t.Fatalf("event = %q data = %q", ev, data)
 	}
@@ -453,6 +457,9 @@ func TestEventsHeartbeat(t *testing.T) {
 	if ev, _ := nextSSE(t, sc); ev != "ready" {
 		t.Fatalf("first frame event = %q", ev)
 	}
+	if ev, _ := nextSSE(t, sc); ev != "status" {
+		t.Fatalf("status frame event = %q", ev)
+	}
 	pingSeen := false
 	for i := 0; i < 5 && !pingSeen; i++ {
 		ev, data := nextSSE(t, sc)
@@ -462,6 +469,83 @@ func TestEventsHeartbeat(t *testing.T) {
 	}
 	if !pingSeen {
 		t.Fatal("no heartbeat ping received")
+	}
+}
+
+func TestEventsStreamsBusEvents(t *testing.T) {
+	bus := kernel.NewBus()
+	defer bus.Close()
+	h := newTestServer(t, func(o *server.Options) {
+		o.Ring = kernel.NewLogRing(10)
+		o.Bus = bus
+		o.Heartbeat = time.Hour
+	}).Handler()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	body, _ := json.Marshal(map[string]any{})
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/events/ticket", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("issue ticket: %v", err)
+	}
+	var issued struct {
+		Ticket string `json:"ticket"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&issued)
+	resp.Body.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	streamReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/events?ticket="+issued.Ticket, nil)
+	streamResp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatalf("connect sse: %v", err)
+	}
+	defer streamResp.Body.Close()
+	sc := bufio.NewScanner(streamResp.Body)
+	if ev, _ := nextSSE(t, sc); ev != "ready" {
+		t.Fatalf("first frame event = %q", ev)
+	}
+	if ev, _ := nextSSE(t, sc); ev != "status" {
+		t.Fatalf("status frame event = %q", ev)
+	}
+
+	pubCtx := context.Background()
+	if err := bus.Publish(pubCtx, kernel.Event{
+		Topic:     kernel.TopicMessageInbound,
+		ChannelID: "qq-main",
+		Payload:   map[string]any{"direction": "inbound", "preview": "你好", "length": 2},
+	}); err != nil {
+		t.Fatalf("publish inbound: %v", err)
+	}
+	ev, data := nextSSE(t, sc)
+	if ev != "message" || !strings.Contains(data, `"direction":"inbound"`) || !strings.Contains(data, `"preview":"你好"`) {
+		t.Fatalf("message frame = %q %q", ev, data)
+	}
+	if err := bus.Publish(pubCtx, kernel.Event{
+		Topic:     kernel.TopicMessageOutbound,
+		ChannelID: "qq-main",
+		Payload:   map[string]any{"direction": "outbound", "preview": "回复", "length": 2},
+	}); err != nil {
+		t.Fatalf("publish outbound: %v", err)
+	}
+	ev, data = nextSSE(t, sc)
+	if ev != "message" || !strings.Contains(data, `"direction":"outbound"`) {
+		t.Fatalf("outbound message frame = %q %q", ev, data)
+	}
+	if err := bus.Publish(pubCtx, kernel.Event{
+		Topic:     kernel.TopicUsage,
+		ChannelID: "qq-main",
+		SessionID: "s1",
+		Payload:   map[string]any{"provider": "fake", "model": "fake-model", "input_tokens": 10},
+	}); err != nil {
+		t.Fatalf("publish usage: %v", err)
+	}
+	ev, data = nextSSE(t, sc)
+	if ev != "usage" || !strings.Contains(data, `"input_tokens":10`) {
+		t.Fatalf("usage frame = %q %q", ev, data)
 	}
 }
 

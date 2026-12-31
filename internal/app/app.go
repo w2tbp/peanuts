@@ -70,6 +70,7 @@ type App struct {
 	opts           Options
 	log            *slog.Logger
 	ring           *kernel.LogRing
+	bus            *kernel.MemoryBus
 	db             *storage.DB
 	cfgMgr         *config.Manager
 	provider       *agent.OpenAI
@@ -154,6 +155,9 @@ func New(ctx context.Context, opts Options) (*App, error) {
 			if created != nil && created.sessions != nil {
 				created.sessions.Close()
 			}
+			if created != nil && created.bus != nil {
+				created.bus.Close()
+			}
 			_ = db.Close()
 		}
 	}()
@@ -192,6 +196,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		opts:           opts,
 		log:            log,
 		ring:           ring,
+		bus:            kernel.NewBus(),
 		db:             db,
 		cfgMgr:         cfgMgr,
 		missingWarn:    missingWarn,
@@ -420,7 +425,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 			KeepRecent:      cfg.Agent.Context.KeepRecent,
 		},
 		Deliverer:         a,
-		Usage:             db,
+		Usage:             &busUsageStore{inner: db, bus: a.bus, log: log},
 		HistoryLimit:      cfg.Agent.HistoryLimit,
 		MaxToolIterations: cfg.Agent.MaxToolIterations,
 		MaxToolFiles:      cfg.Tools.SendFile.MaxFiles,
@@ -496,6 +501,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Token:          token,
 		Version:        opts.Version,
 		Ring:           ring,
+		Bus:            a.bus,
 		Channels:       a.channelStatuses,
 		WarningsFn:     a.currentWarnings,
 		Binder:         a,
@@ -905,6 +911,9 @@ func (a *App) Close() error {
 			cancel()
 		}
 		a.wg.Wait()
+		if a.bus != nil {
+			a.bus.Close()
+		}
 		if a.extMgr != nil {
 			_ = a.extMgr.Close()
 		}

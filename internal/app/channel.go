@@ -221,6 +221,13 @@ func (a *App) handleEvent(ctx context.Context, cr *channelRuntime, ev channel.Ev
 		a.log.Warn("pipeline error", "channel", cr.id, "event", ev.ID, "err", err)
 		return
 	}
+	if ev.Kind == channel.KindMessage && msg.Allowed && !msg.SilentDrop {
+		text := msg.TriggerText
+		if text == "" {
+			text = ev.Text
+		}
+		a.publishInbound(ev, msg.SessionKey, text, tr != nil)
+	}
 	if tr == nil {
 		return
 	}
@@ -426,6 +433,7 @@ func (a *App) Deliver(ctx context.Context, channelID string, out channel.Outboun
 	_, err := cr.dispatcher.Send(sctx, out)
 	if err == nil {
 		a.markBotActive(ctx, channelID, out.Scope, out.PeerID, out.Text)
+		a.publishOutbound(channelID, out)
 	}
 	return err
 }
@@ -457,15 +465,17 @@ func (a *App) streamThrottle() time.Duration {
 func (a *App) sendText(ctx context.Context, cr *channelRuntime, scope channel.Scope, peerID string, ref *channel.ReplyRef, text string) error {
 	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	_, err := cr.dispatcher.Send(sctx, channel.Outbound{
+	out := channel.Outbound{
 		Scope:   scope,
 		PeerID:  peerID,
 		Kind:    channel.OutKindMarkdown,
 		Text:    text,
 		ReplyTo: ref.Clone(),
-	})
+	}
+	_, err := cr.dispatcher.Send(sctx, out)
 	if err == nil {
 		a.markBotActive(ctx, cr.id, scope, peerID, text)
+		a.publishOutbound(cr.id, out)
 	}
 	return err
 }
@@ -473,7 +483,7 @@ func (a *App) sendText(ctx context.Context, cr *channelRuntime, scope channel.Sc
 func (a *App) sendStreamPart(ctx context.Context, cr *channelRuntime, scope channel.Scope, peerID string, ref *channel.ReplyRef, streamKey, text string, final bool) error {
 	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	_, err := cr.dispatcher.Send(sctx, channel.Outbound{
+	out := channel.Outbound{
 		Scope:       scope,
 		PeerID:      peerID,
 		Kind:        channel.OutKindMarkdown,
@@ -481,9 +491,11 @@ func (a *App) sendStreamPart(ctx context.Context, cr *channelRuntime, scope chan
 		ReplyTo:     ref.Clone(),
 		StreamKey:   streamKey,
 		StreamFinal: final,
-	})
+	}
+	_, err := cr.dispatcher.Send(sctx, out)
 	if err == nil && final {
 		a.markBotActive(ctx, cr.id, scope, peerID, text)
+		a.publishOutbound(cr.id, out)
 	}
 	return err
 }

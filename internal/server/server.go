@@ -80,6 +80,7 @@ type Options struct {
 	Token      string
 	Version    string
 	Ring       *kernel.LogRing
+	Bus        kernel.Bus
 	Channels   func() []ChannelStatus
 	Warnings   []string
 	WarningsFn func() []string
@@ -284,7 +285,7 @@ type statusResponse struct {
 	Warnings  []string        `json:"config_warnings,omitempty"`
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) statusSnapshot() statusResponse {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	now := s.now()
@@ -296,7 +297,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.opts.WarningsFn != nil {
 		warnings = s.opts.WarningsFn()
 	}
-	writeJSON(w, http.StatusOK, statusResponse{
+	return statusResponse{
 		Version:   s.opts.Version,
 		StartedAt: s.opts.StartedAt,
 		Now:       now,
@@ -310,7 +311,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		},
 		Channels: channels,
 		Warnings: warnings,
-	})
+	}
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.statusSnapshot())
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -373,6 +378,33 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		defer unsubscribe()
 		logCh = sub
 	}
+	var busCh <-chan kernel.Event
+	if s.opts.Bus != nil {
+		ch := make(chan kernel.Event, 64)
+		topics := []string{
+			kernel.TopicMessageInbound,
+			kernel.TopicMessageOutbound,
+			kernel.TopicUsage,
+			kernel.TopicSession,
+		}
+		var unsubs []func()
+		for _, topic := range topics {
+			topic := topic
+			unsubs = append(unsubs, s.opts.Bus.Subscribe(topic, func(_ context.Context, ev kernel.Event) {
+				ev.Topic = topic
+				select {
+				case ch <- ev:
+				default:
+				}
+			}))
+		}
+		defer func() {
+			for _, unsubscribe := range unsubs {
+				unsubscribe()
+			}
+		}()
+		busCh = ch
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Cache-Control", "no-cache")
@@ -380,12 +412,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, "event: ready\ndata: {\"ok\":true}\n\n")
+	if data, err := json.Marshal(s.statusSnapshot()); err == nil {
+		if _, err := fmt.Fprintf(w, "event: status\ndata: %s\n\n", data); err != nil {
+			return
+		}
+	}
 	flusher.Flush()
 
-	if logCh == nil {
-		<-r.Context().Done()
-		return
-	}
 	ticker := time.NewTicker(s.opts.Heartbeat)
 	defer ticker.Stop()
 	for {
@@ -404,12 +437,38 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+		case ev := <-busCh:
+			payload := any(ev)
+			if ev.Payload != nil {
+				payload = ev.Payload
+			}
+			data, err := json.Marshal(payload)
+			if err != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", sseEventName(ev.Topic), data); err != nil {
+				return
+			}
+			flusher.Flush()
 		case <-ticker.C:
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
 		}
+	}
+}
+
+func sseEventName(topic string) string {
+	switch topic {
+	case kernel.TopicMessageInbound, kernel.TopicMessageOutbound:
+		return "message"
+	case kernel.TopicUsage:
+		return "usage"
+	case kernel.TopicSession:
+		return "session"
+	default:
+		return topic
 	}
 }
 

@@ -168,8 +168,16 @@ func DynamicKeysFor(channelIDs []string, providers map[string]ProviderConfig) []
 }
 
 // ValidChannelID reports whether an ID can safely be used as a settings key
-// segment and as a per-bot data directory name.
-func ValidChannelID(id string) bool { return channelIDRe.MatchString(id) }
+// segment and as a per-bot data directory name. Purely numeric IDs are
+// rejected so they never collide with legacy array-index aliases
+// (channels.0.*).
+func ValidChannelID(id string) bool {
+	if !channelIDRe.MatchString(id) {
+		return false
+	}
+	_, err := strconv.Atoi(id)
+	return err != nil
+}
 
 // ChannelIDs returns the IDs of all effective channels in order.
 func ChannelIDs(c *Config) []string {
@@ -747,8 +755,8 @@ func validate(c *Config) (warnings []string, err error) {
 		if strings.TrimSpace(ch.ID) == "" {
 			return nil, fmt.Errorf("%s.id is required", prefix)
 		}
-		if !channelIDRe.MatchString(ch.ID) {
-			return nil, fmt.Errorf("%s.id %q must contain only letters, digits, '-' or '_'", prefix, ch.ID)
+		if !ValidChannelID(ch.ID) {
+			return nil, fmt.Errorf("%s.id %q must contain only letters, digits, '-' or '_' and cannot be purely numeric", prefix, ch.ID)
 		}
 		if seen[ch.ID] {
 			return nil, fmt.Errorf("%s.id %q is duplicated", prefix, ch.ID)

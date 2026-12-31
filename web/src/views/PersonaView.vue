@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { NButton, NInput, NSelect, NSpin, NTag, useMessage } from 'naive-ui'
 import { ApiError, apiFetch } from '../api'
 import { useBotsStore } from '../stores/bots'
@@ -21,6 +21,9 @@ const deleting = ref(false)
 const error = ref('')
 const previewScope = ref<'direct' | 'group'>('direct')
 const newLesson = ref('')
+// The persona editor targets one file set at a time. Keeping it local to this
+// view avoids cross-writing when the shared bot selection changes elsewhere.
+const targetChannelId = ref('')
 
 const dirty = computed(() => editor.value !== saved.value)
 const fileKind = computed(() => (selected.value.startsWith('lessons/') ? 'lessons' : selected.value.startsWith('worldbook/') ? 'worldbook' : ''))
@@ -34,6 +37,10 @@ const fileList = computed<PersonaFileInfo[]>(() => {
   return list
 })
 const previewText = computed(() => (view.value ? view.value.preview[previewScope.value] : ''))
+const targetOptions = computed(() => [
+  { label: '全局默认人格（默认回退）', value: '' },
+  ...bots.options,
+])
 
 function kindLabel(kind: string): string {
   switch (kind) {
@@ -69,7 +76,7 @@ function stickerLabel(level: string): string {
 
 // Persona files live per bot; channel_id "" keeps the global persona files.
 function channelQuery(prefix: '?' | '&'): string {
-  const id = bots.selected?.id ?? ''
+  const id = targetChannelId.value
   return id ? `${prefix}channel_id=${encodeURIComponent(id)}` : ''
 }
 
@@ -102,11 +109,14 @@ async function selectFile(path: string) {
   await loadFile()
 }
 
-async function reload() {
+async function reload(loadBots = true) {
   loading.value = true
   error.value = ''
   try {
-    await bots.load()
+    if (loadBots) {
+      await bots.load()
+      targetChannelId.value = bots.selected?.id ?? ''
+    }
     await loadView()
     await loadFile()
   } catch (e) {
@@ -117,22 +127,19 @@ async function reload() {
   }
 }
 
-let ready = false
-watch(
-  () => bots.selectedId,
-  async () => {
-    if (!ready) return
-    if (dirty.value && !window.confirm('当前文件有未保存修改，切换机器人会丢弃这些修改，确定继续？')) return
-    editor.value = ''
-    saved.value = ''
-    selected.value = 'direct.md'
-    await reload()
-  },
-)
+async function onSelectTarget(nextId: string) {
+  if (nextId === targetChannelId.value) return
+  if (dirty.value && !window.confirm('当前文件有未保存修改，切换目标会丢弃这些修改，确定继续？')) return
+  targetChannelId.value = nextId
+  if (nextId) bots.select(nextId)
+  editor.value = ''
+  saved.value = ''
+  selected.value = 'direct.md'
+  await reload(false)
+}
 
 onMounted(async () => {
   await reload()
-  ready = true
 })
 
 async function refreshPreview() {
@@ -243,13 +250,12 @@ function discard() {
           <span>当前机器人</span>
           <span class="toolbar-spacer" />
           <n-select
-            :value="bots.selectedId"
-            :options="bots.options"
-            :disabled="!bots.options.length"
+            :value="targetChannelId"
+            :options="targetOptions"
             size="small"
             style="width: 220px"
-            placeholder="全局人格"
-            @update:value="bots.select"
+            placeholder="选择人格目标"
+            @update:value="onSelectTarget"
           />
         </div>
         <div class="persona-head-tags">

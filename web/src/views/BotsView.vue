@@ -46,8 +46,8 @@ async function create() {
     message.warning('请输入机器人 ID')
     return
   }
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
-    message.warning('机器人 ID 只能包含字母、数字、- 或 _')
+  if (!/^[A-Za-z0-9_-]+$/.test(id) || /^\d+$/.test(id)) {
+    message.warning('机器人 ID 只能包含字母、数字、- 或 _，且不能为纯数字')
     return
   }
   creating.value = true

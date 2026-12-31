@@ -19,7 +19,7 @@
 
 1. 启动：`config.Load(file, Options)` 解析 YAML（含 `${VAR}` / `${VAR:-default}`）→ 读取 SQLite `settings` → `resolve()` 按 `内置默认值 → SQLite settings → config.yaml/env` 合并并校验 → 原子保存 `Snapshot`（`Manager.Current()`）。
 2. 读取：模块通过 `cfgMgr.Current().Config()` 取当前快照；`Snapshot.Source(key)` / `Sources()` 给出 `default|db|file|env`。
-3. 写入：`PATCH /api/v1/settings` → `App.UpdateSettings` 把 `channels.N.*` 下标别名规范化为 `channels.<id>.*` → `CheckDynamic` / `ApplyDynamic` 校验动态键白名单与锁定 → 单事务写入 `settings` 并热发布新快照；涉及 `channels.<id>.*` 时按 ID 同步热启停或重启对应通道。
+3. 写入：`PATCH /api/v1/settings` → `App.UpdateSettings` 把 `channels.N.*` 下标别名规范化为 `channels.<id>.*` → `CheckDynamic` / `ApplyDynamic` 校验动态键白名单与锁定 → 单事务写入 `settings` 并热发布新快照；涉及运行时相关的 `channels.<id>.*` 时按 ID 同步热启停或重启对应通道；`channels.<id>.rules.*` 规则覆盖由消息处理实时读取快照，不触发 QQ 网关重连。
 4. 提供方相关动态键：`llm.providers.<name>.{type,base_url,api_key,models}`、`llm.default_provider`、`llm.default_model`（见 `ProviderNameFromKey` / `DynamicKeysFor`），消费方 `agent.Manager` 按配置哈希自动重建。
 5. 多机器人目录：管理台 `POST /api/v1/channels` 写 `bots.<id>`（仅字母数字 `-` `_`），`resolve` 在合并动态键前把它追加到 `channels` 数组；`DELETE /api/v1/channels/{id}` 只删 SQLite 来源的目录条目与其 `channels.<id>.*`。启动时 `MigrateLegacyChannelKeys` 把旧下标键改写成 ID 键，下标形式仍作为兼容别名被接受。
 
@@ -51,7 +51,7 @@
 ## 4. 约束与失败行为
 
 - 优先级定死：`default → SQLite settings → config.yaml/env`；文件/env 显式设置的动态键锁定为只读，`PATCH /settings` 返回 400 并注明 `locked_by: file|env`。
-- `PATCH /settings` 只接受动态键白名单 ∩ 未锁定键；`"****"` 掩码忽略，JSON `null` 等同 unset。通道键按 ID 索引（`channels.<id>.*`），未知 ID 拒绝；`bots.<id>` 仅接受合法 ID，且 `config.yaml` 中的通道不能通过管理台删除。
+- `PATCH /settings` 只接受动态键白名单 ∩ 未锁定键；`"****"` 掩码忽略，JSON `null` 等同 unset。通道键按 ID 索引（`channels.<id>.*`），未知 ID 拒绝；`bots.<id>` 仅接受合法 ID（字母、数字、`-`、`_`，且不能为纯数字，避免与旧下标别名 `channels.N.*` 混淆），且 `config.yaml` 中的通道不能通过管理台删除。
 - 密钥类字段在读取接口一律脱敏为 `****`，不得写入日志或提交到 git。
 - 启动校验失败直接退出，错误信息定位字段路径（如 `channels[0].access.c2c_mode`）；`tools.qq_send.mode` 仅接受 `auto|tool`。
 - 基础设施项（监听地址、日志级别/格式等）改动需重启；通道凭据默认存 SQLite 并热启停，文件/env 提供时只读。

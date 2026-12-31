@@ -54,6 +54,10 @@ var channelDynamicFields = []string{
 	"enabled", "app_id", "app_secret", "streaming", "text_chunk_limit", "owners",
 	"access.c2c_mode", "access.c2c_allow", "access.c2c_deny",
 	"access.group_mode", "access.group_allow", "access.group_deny",
+	"rules.sticker_level", "rules.wake.enabled", "rules.wake.strong",
+	"rules.wake.weak", "rules.wake.excludes",
+	"rules.quiet_window.idle_ms", "rules.quiet_window.empty_shell_ms",
+	"rules.quiet_window.max_wait_ms", "rules.quiet_window.max_fragments",
 }
 
 func maskSecretField(m map[string]any, key string) {
@@ -213,10 +217,6 @@ func normalizeStringList(in []string) []string {
 	return out
 }
 
-func channelIDFromKey(key string) (string, bool) {
-	return config.ChannelIDFromKey(key)
-}
-
 // canonicalSettingsKey rewrites the legacy channels.<index>.<field> form to
 // the stable channels.<id>.<field> form. Admin writes are always persisted by
 // ID so renaming or inserting a bot never shifts another bot's settings.
@@ -234,6 +234,22 @@ func (a *App) canonicalSettingsKey(key string) string {
 		return key
 	}
 	return "channels." + channels[idx].ID + "." + strings.TrimPrefix(key, "channels."+id+".")
+}
+
+// channelRuntimeKey reports the channel ID when modifying key requires
+// activating, restarting or stopping that channel runtime. Per-bot rule
+// overrides (channels.<id>.rules.*) are read dynamically on each message and
+// do not need a gateway reconnect.
+func channelRuntimeKey(key string) (string, bool) {
+	id, ok := config.ChannelIDFromKey(key)
+	if !ok {
+		return "", false
+	}
+	rest := strings.TrimPrefix(key, "channels."+id+".")
+	if strings.HasPrefix(rest, "rules.") {
+		return "", false
+	}
+	return id, true
 }
 
 // UpdateSettings implements server.ConfigAdmin.
@@ -312,12 +328,12 @@ func (a *App) UpdateSettings(ctx context.Context, req server.SettingsUpdate) (se
 
 	touched := make(map[string]bool)
 	for k := range set {
-		if id, ok := channelIDFromKey(k); ok {
+		if id, ok := channelRuntimeKey(k); ok {
 			touched[id] = true
 		}
 	}
 	for _, k := range unset {
-		if id, ok := channelIDFromKey(k); ok {
+		if id, ok := channelRuntimeKey(k); ok {
 			touched[id] = true
 		}
 	}

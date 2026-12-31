@@ -248,3 +248,16 @@ func TestDynamicConsolidateSettings(t *testing.T) {
 		t.Fatalf("after unset: %+v", mc)
 	}
 }
+
+func TestValidChannelIDRejectsNumericIDs(t *testing.T) {
+	for _, id := range []string{"0", "1", "123", "007"} {
+		if ValidChannelID(id) {
+			t.Errorf("ValidChannelID(%q) = true, want false (legacy array-index alias)", id)
+		}
+	}
+	for _, id := range []string{"qq-main", "bot_2", "a1", "0-bot", "_0"} {
+		if !ValidChannelID(id) {
+			t.Errorf("ValidChannelID(%q) = false, want true", id)
+		}
+	}
+}

@@ -31,7 +31,7 @@ func MigrateLegacyChannelKeys(file []byte, db map[string]json.RawMessage) (map[s
 			continue
 		}
 		target := ids[idx]
-		if !channelIDRe.MatchString(target) {
+		if !ValidChannelID(target) {
 			continue
 		}
 		rest := strings.TrimPrefix(key, "channels."+id+".")

@@ -20,13 +20,7 @@ func botCatalogKey(id string) string { return "bots." + id }
 func (a *App) CreateChannel(ctx context.Context, req server.ChannelCreate) (server.ChannelView, error) {
 	id := strings.TrimSpace(req.ID)
 	if !config.ValidChannelID(id) {
-		return server.ChannelView{}, server.NewBadRequest("机器人 ID 只能包含字母、数字、- 或 _")
-	}
-	cfg := a.cfgMgr.Current().Config()
-	for _, ch := range cfg.Channels {
-		if ch.ID == id {
-			return server.ChannelView{}, server.NewConflict("机器人 ID 已存在: " + id)
-		}
+		return server.ChannelView{}, server.NewBadRequest("机器人 ID 只能包含字母、数字、- 或 _，且不能为纯数字")
 	}
 	key := botCatalogKey(id)
 	entry, err := json.Marshal(map[string]any{
@@ -39,6 +33,13 @@ func (a *App) CreateChannel(ctx context.Context, req server.ChannelCreate) (serv
 	}
 	a.bindOp.Lock()
 	defer a.bindOp.Unlock()
+	// Re-check under the same lock that serializes settings writes, so two
+	// concurrent create requests cannot both pass the duplicate ID check.
+	for _, ch := range a.cfgMgr.Current().Config().Channels {
+		if ch.ID == id {
+			return server.ChannelView{}, server.NewConflict("机器人 ID 已存在: " + id)
+		}
+	}
 	set := map[string]json.RawMessage{key: entry}
 	if err := a.cfgMgr.CheckDynamic(set, nil); err != nil {
 		return server.ChannelView{}, server.NewBadRequest(err.Error())

@@ -31,6 +31,9 @@ const busy = ref('')
 const qrDataUrl = ref('')
 let pollTimer: number | undefined
 let qrUrl = ''
+// Monotonic request generation: switching bots invalidates in-flight bind
+// responses so an old bot's QR code can never appear on the new bot's page.
+let bindReqSeq = 0
 
 const forms = ref<ChannelForm[]>([])
 const channelsLoading = ref(false)
@@ -54,6 +57,7 @@ function startPolling() {
 }
 
 async function renderQR(url: string) {
+  const seq = bindReqSeq
   try {
     const data = await QRCode.toDataURL(url, {
       width: 320,
@@ -61,9 +65,9 @@ async function renderQR(url: string) {
       errorCorrectionLevel: 'M',
       color: { dark: '#1b1916ff', light: '#fff8f1ff' },
     })
-    if (qrUrl === url) qrDataUrl.value = data
+    if (qrUrl === url && seq === bindReqSeq) qrDataUrl.value = data
   } catch {
-    if (qrUrl === url) error.value = '二维码渲染失败，请直接点击下方链接打开绑定页'
+    if (qrUrl === url && seq === bindReqSeq) error.value = '二维码渲染失败，请直接点击下方链接打开绑定页'
   }
 }
 
@@ -92,12 +96,16 @@ function bindPath(action?: string): string {
   return action ? `${base}/${action}` : base
 }
 
-async function loadState() {
+async function loadState(seq = ++bindReqSeq): Promise<BindState | null> {
   if (!bots.selected) {
-    apply({ phase: 'unavailable', bound: false, reason: '尚未配置机器人，请先到「机器人」页新增。' })
-    return { phase: 'unavailable', bound: false } as BindState
+    if (seq !== bindReqSeq) return null
+    const empty = { phase: 'unavailable', bound: false, reason: '尚未配置机器人，请先到「机器人」页新增。' } as BindState
+    apply(empty)
+    return empty
   }
-  const next = await apiFetch<BindState>(bindPath())
+  const path = bindPath()
+  const next = await apiFetch<BindState>(path)
+  if (seq !== bindReqSeq) return null
   apply(next)
   return next
 }
@@ -105,7 +113,7 @@ async function loadState() {
 async function poll() {
   if (busy.value) return
   try {
-    await loadState()
+    await loadState(bindReqSeq)
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) return
     // transient polling errors are ignored; the next tick retries
@@ -114,13 +122,16 @@ async function poll() {
 
 async function runAction(action: 'start' | 'refresh' | 'unbind') {
   if (busy.value) return
+  const seq = ++bindReqSeq
   busy.value = action
   error.value = ''
   try {
-    const next = await apiFetch<BindState>(bindPath(action), { method: 'POST' })
+    const path = bindPath(action)
+    const next = await apiFetch<BindState>(path, { method: 'POST' })
+    if (seq !== bindReqSeq) return
     apply(next)
   } catch (e) {
-    if (e instanceof ApiError && e.status === 401) return
+    if (seq !== bindReqSeq || (e instanceof ApiError && e.status === 401)) return
     error.value = errorText(e)
     try {
       await loadState()
@@ -128,7 +139,7 @@ async function runAction(action: 'start' | 'refresh' | 'unbind') {
       /* keep the current state */
     }
   } finally {
-    busy.value = ''
+    if (seq === bindReqSeq) busy.value = ''
   }
 }
 
@@ -310,7 +321,7 @@ function stateLabel(state: string): string {
 async function initState() {
   try {
     const next = await loadState()
-    if (next.phase === 'idle') await runAction('start')
+    if (next && next.phase === 'idle') await runAction('start')
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) return
     error.value = errorText(e)
@@ -334,6 +345,8 @@ watch(
   () => bots.selectedId,
   () => {
     if (!ready) return
+    bindReqSeq++
+    busy.value = ''
     stopPolling()
     qrUrl = ''
     qrDataUrl.value = ''

@@ -106,7 +106,7 @@ peanuts 0.1.0 配置检查
 
 ### 多机器人与数据隔离
 
-- 管理台创建的机器人以 `bots.<id>` 条目存于 SQLite settings，`config.yaml` 中的通道只读、不可在页面删除；机器人 ID 只允许字母、数字、`-`、`_`。
+- 管理台创建的机器人以 `bots.<id>` 条目存于 SQLite settings，`config.yaml` 中的通道只读、不可在页面删除；机器人 ID 只允许字母、数字、`-`、`_`，且不能为纯数字（避免与旧 `channels.N.*` 下标别名冲突）。
 - 动态配置键按 ID 索引为 `channels.<id>.*`（凭据、`owners`、`access.*`、`rules.*` 等）；启动时自动把旧 `channels.0.*` 下标键迁移成 ID 键，管理台写入的下标别名也会被规范化。
 - 每个机器人的人格文件在 `<data>/bots/<id>/persona/`（`direct.md`、`group.md`、`sticker-levels.md`、`lessons/`、`worldbook/`），缺失的文件或目录回退到全局 `<data>/persona`；梗图档位、唤醒词与静默窗口可通过 `channels.<id>.rules.*` 单独覆盖全局规则。
 - 会话、消息、记忆切片与事实、peer 状态等底层表均以 `channel_id` 为复合键，天然按机器人隔离；删除机器人会清掉它的动态配置与凭据并停止通道，但保留人格文件与记忆数据，重建同名 ID 可恢复。

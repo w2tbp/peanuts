@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"peanuts/internal/channel"
+	"peanuts/internal/config"
 	"peanuts/internal/server"
 )
 
@@ -58,6 +59,15 @@ func TestMultiBotChannelLifecycle(t *testing.T) {
 	}(), http.StatusConflict)
 	if _, err := a.CreateChannel(ctx, server.ChannelCreate{ID: "bad/id"}); err == nil {
 		t.Error("expected invalid id rejection")
+	}
+	// Purely numeric IDs would collide with legacy channels.N.* aliases.
+	if _, err := a.CreateChannel(ctx, server.ChannelCreate{ID: "0"}); err == nil {
+		t.Error("expected purely numeric id rejection")
+	} else if !strings.Contains(err.Error(), "不能为纯数字") {
+		t.Errorf("numeric id error = %v", err)
+	}
+	if config.ValidChannelID("123") {
+		t.Error("ValidChannelID(123) must be false")
 	}
 
 	// Settings written by ID only affect that bot.
@@ -193,5 +203,50 @@ func TestPerBotPersonaAndRules(t *testing.T) {
 	pv, err = a.PersonaView(ctx, "qq-main")
 	if err != nil || pv.StickerLevel != "normal" {
 		t.Errorf("PersonaView qq-main = %+v, %v", pv, err)
+	}
+}
+
+func TestPerBotRuleUpdateDoesNotRestartChannel(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cancel, errc := env.start()
+	defer env.stop(cancel, errc)
+	a := env.app
+	ctx := t.Context()
+	adapterBefore := env.adapter
+
+	if _, err := a.UpdateSettings(ctx, server.SettingsUpdate{Set: map[string]json.RawMessage{
+		"channels.qq-main.rules.sticker_level": json.RawMessage(`"quiet"`),
+	}}); err != nil {
+		t.Fatalf("UpdateSettings rules: %v", err)
+	}
+	if got := a.channelRules("qq-main").StickerLevel; got != "quiet" {
+		t.Errorf("sticker level not applied immediately: %q", got)
+	}
+	if got := a.cfgMgr.Current().Source("channels.qq-main.rules.sticker_level"); got != "db" {
+		t.Errorf("source = %q", got)
+	}
+	if env.adapter != adapterBefore {
+		t.Error("rule-only update rebuilt the channel adapter (gateway reconnect)")
+	}
+	if ch := a.Channels().Channels[0]; !ch.Runtime || ch.State != "connected" {
+		t.Errorf("channel health after rule update = %+v", ch)
+	}
+	// channelDynamicFields must include per-bot rules overrides so channel
+	// views expose their sources/locked state.
+	if got := a.Channels().Channels[0].Sources["rules.sticker_level"]; got != "db" {
+		t.Errorf("channel-relative rule source = %q", got)
+	}
+	if got := a.Rules().Channels[0].Sources["rules.sticker_level"]; got != "db" {
+		t.Errorf("rules view channel-relative rule source = %q", got)
+	}
+
+	// Non-rule channel settings must still restart the runtime.
+	if _, err := a.UpdateSettings(ctx, server.SettingsUpdate{Set: map[string]json.RawMessage{
+		"channels.qq-main.text_chunk_limit": json.RawMessage(`3000`),
+	}}); err != nil {
+		t.Fatalf("UpdateSettings channel: %v", err)
+	}
+	if env.adapter == adapterBefore {
+		t.Error("channel setting update should rebuild the adapter")
 	}
 }

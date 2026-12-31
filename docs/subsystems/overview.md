@@ -264,6 +264,7 @@ OneBot v11 适配器（仅新增 `channel/onebot11` 实现）、多机器人实�
 - **SSE ticket**：一次性、30s 过期、过期/已用拒绝；长期 token 不出现在 URL。
 - **向量扫描**：流式扫描 + TopK 堆的结果与暴力全算余弦对照一致；单 peer 万级 chunk 的查询耗时基准。
 - 每个外部边界（Channel、Provider、Embedder）用 fake 驱动端到端管线测试；配置 schema 校验用例。
+- 架构硬规则由 `internal/arch_test.go` 在 `go test ./...` 中自动校验（`database/sql`、`net/http` 服务端符号、`channel/qqofficial` 引用边界）。
 - 提交规范：按功能拆分提交；提交信息中文（详见 [docs/code-standards.md](../code-standards.md)）。
 
 ## 8. 风险与待确认事项

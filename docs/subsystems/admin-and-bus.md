@@ -25,7 +25,7 @@
 ## 2.1 总线契约与管理台页面
 
 - 总线：`kernel.Bus` 提供 `Publish(ctx, Event)` 与 `Subscribe(topic, fn)`（返回 cancel）；`Event{Topic, ChannelID, SessionID, Payload, Time}`。已实现主题：`message.inbound`、`message.outbound`（80 字预览摘要）、`usage`、`session.event`（`action = reset|stopped|deleted`）、`memory.job`、`log`（慢订阅可丢弃，不阻塞发布方）。
-- Web 管理台（Vue 3 + Pinia + Vue Router + Naive UI + ECharts；路由见 `web/src/router.ts`，页面在 `web/src/views/`）：
+- Web 管理台（Vue 3 + Pinia + Vue Router + Naive UI；路由见 `web/src/router.ts`，页面在 `web/src/views/`）：
 
 | 页面 | 内容 |
 |---|---|
@@ -58,7 +58,7 @@
 - 架构硬规则：`net/http` 服务端符号（`Handler` / `Serve` / `ListenAndServe` / `ResponseWriter`）仅允许出现在 `internal/server/`（`*_test.go` 的 `httptest` 除外）；`database/sql` 仅允许出现在 `internal/storage/`。
 - 密钥脱敏：管理端读取接口只返回掩码 `****`；写入收到掩码忽略，不覆盖原密钥；真实密钥/密码严禁写入日志或 git。
 - 锁定字段：文件/env 锁定的键在 `GET /config` 标记来源，`PATCH /settings` 拒绝并返回 `locked_by`；提供方 CRUD 同样拒绝锁定字段。
-- API 错误：参数非法 400、锁定/冲突 409、未授权 401、不存在 404；`DELETE /providers/{name}` 不允许删除默认提供方；`DELETE /sessions/{id}` 排空超时 409；备份恢复先校验并生成 pre-restore 备份，提示重启生效。
+- API 错误：参数非法/字段锁定 400（锁定响应带 `locked_by`/`key`）、冲突 409、未授权 401、不存在 404；`DELETE /providers/{name}` 不允许删除默认提供方；`DELETE /sessions/{id}` 排空超时 409；备份恢复先校验并生成 pre-restore 备份，提示重启生效。
 - 优雅退出：`App.Close` 幂等等待后台任务后停止扩展、provider、总线与 DB；SSE 连接随 `runCtx` 取消关闭。
 - `web/` 改动必须通过 `cd web && npm run build`（`vue-tsc --noEmit && vite build`）。
 

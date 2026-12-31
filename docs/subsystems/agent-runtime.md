@@ -29,7 +29,7 @@
 
 ## 3. 状态与存储
 
-- `agent.Manager` 内存缓存 `map[hash]cachedProvider` 与退役列表；`Runtime` 维护运行中回合句柄（`Stop`/`Busy`）。
+- `agent.Manager` 使用按提供方名索引的缓存 `map[name]cachedProvider`（内部比对 `cachedProvider.key` 配置哈希）与退役列表；`Runtime` 维护运行中回合句柄（`Stop`/`Busy`）。
 - SQLite：`sessions`（`model` 覆盖、`preset`、`epoch`）、`messages`（转录，`summary` 开场）、`usage_logs`（用量账本）、`settings`（提供方与默认模型动态键）。
 - 推理内容（`Reasoning`）不落任何表。
 

@@ -11,6 +11,7 @@ import (
 	"peanuts/internal/channel"
 	"peanuts/internal/memory"
 	"peanuts/internal/server"
+	"peanuts/internal/session"
 )
 
 func requireAdminError(t *testing.T, err error, status int, lockedBy, key string) *server.AdminError {
@@ -354,6 +355,23 @@ func TestAdminSessionsListMessagesResetStop(t *testing.T) {
 		t.Error("expected stop not found")
 	} else {
 		requireAdminError(t, err, http.StatusNotFound, "", "")
+	}
+	if err := a.DeleteSession(ctx, "nope"); err == nil {
+		t.Error("expected delete not found")
+	} else {
+		requireAdminError(t, err, http.StatusNotFound, "", "")
+	}
+	if err := a.DeleteSession(ctx, sess.ID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, err := a.sessions.GetByID(ctx, sess.ID); !errors.Is(err, session.ErrNotFound) {
+		t.Errorf("session still available after delete: %v", err)
+	}
+	if list, err := a.ListSessions(ctx); err != nil || len(list) != 0 {
+		t.Errorf("sessions after delete = %+v, %v", list, err)
+	}
+	if msgs, err := a.db.ListMessages(ctx, sess.ID, 10); err != nil || len(msgs) != 0 {
+		t.Errorf("messages after delete = %+v, %v", msgs, err)
 	}
 }
 

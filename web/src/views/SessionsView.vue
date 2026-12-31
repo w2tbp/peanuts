@@ -17,6 +17,7 @@ const messagesLoading = ref(false)
 const messagesError = ref('')
 const resetting = ref(false)
 const stopping = ref(false)
+const deleting = ref(false)
 const detailEl = ref<HTMLElement | null>(null)
 
 function roleLabel(role: string): string {
@@ -119,6 +120,38 @@ async function resetCurrent() {
   }
 }
 
+async function deleteCurrent() {
+  if (!current.value || deleting.value) return
+  const id = current.value.id
+  if (
+    !window.confirm(
+      `删除会话 ${id} 将永久删除该会话及其全部消息记录，且无法恢复。确定继续？`,
+    )
+  ) {
+    return
+  }
+  deleting.value = true
+  error.value = ''
+  try {
+    await apiFetch<{ ok: boolean; id: string }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    )
+    message.success('会话已删除')
+    selectedId.value = ''
+    current.value = null
+    messages.value = []
+    messagesError.value = ''
+    await loadSessions()
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return
+    error.value = errorText(e)
+    message.error(error.value)
+  } finally {
+    deleting.value = false
+  }
+}
+
 async function stopCurrent() {
   if (!current.value || stopping.value) return
   const id = current.value.id
@@ -210,6 +243,9 @@ async function stopCurrent() {
             </n-button>
             <n-button size="tiny" type="error" ghost :loading="resetting" @click="resetCurrent">
               重置会话
+            </n-button>
+            <n-button size="tiny" type="error" :loading="deleting" @click="deleteCurrent">
+              删除会话
             </n-button>
           </div>
 

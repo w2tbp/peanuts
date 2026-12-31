@@ -17,30 +17,32 @@ import (
 )
 
 type fakeAdmin struct {
-	caughtAll    bool
-	settingsReq  server.SettingsUpdate
-	settingsErr  error
-	channelPatch server.ChannelPatch
-	channelID    string
-	channelErr   error
-	msgLimit     int
-	personaPath  string
-	personaPathW string
-	memoryQuery  server.MemorySearchQuery
-	peerDelete   [4]string
-	consolidate  string
-	tools        []server.ToolView
-	uploadReq    server.StickerUpload
-	tagsUpdate   server.StickerTagsUpdate
-	stickerDel   [2]string
-	mediaRemoved []int64
-	mediaClean   server.MediaCleanupView
-	usageDays    int
-	jobID        string
-	jobInput     server.JobInput
-	jobDelete    string
-	jobRun       server.JobRunView
-	jobErr       error
+	caughtAll        bool
+	settingsReq      server.SettingsUpdate
+	settingsErr      error
+	channelPatch     server.ChannelPatch
+	channelID        string
+	channelErr       error
+	msgLimit         int
+	personaPath      string
+	personaPathW     string
+	memoryQuery      server.MemorySearchQuery
+	peerDelete       [4]string
+	consolidate      string
+	tools            []server.ToolView
+	uploadReq        server.StickerUpload
+	tagsUpdate       server.StickerTagsUpdate
+	stickerDel       [2]string
+	mediaRemoved     []int64
+	mediaClean       server.MediaCleanupView
+	usageDays        int
+	jobID            string
+	jobInput         server.JobInput
+	jobDelete        string
+	jobRun           server.JobRunView
+	jobErr           error
+	sessionDeleteID  string
+	sessionDeleteErr error
 
 	extName  string
 	extReq   server.ExtensionRequest
@@ -118,6 +120,11 @@ func (f *fakeAdmin) ResetSession(_ context.Context, id string) (server.SessionVi
 func (f *fakeAdmin) StopSession(_ context.Context, id string) (bool, error) {
 	f.channelID = id
 	return true, nil
+}
+
+func (f *fakeAdmin) DeleteSession(_ context.Context, id string) error {
+	f.sessionDeleteID = id
+	return f.sessionDeleteErr
 }
 
 func (f *fakeAdmin) PersonaView(context.Context) (server.PersonaView, error) {
@@ -453,6 +460,7 @@ func TestAdminRoutesRequireAuthAndReturn501WhenUnavailable(t *testing.T) {
 		{http.MethodGet, "/api/v1/sessions/s1/messages"},
 		{http.MethodPost, "/api/v1/sessions/s1/reset"},
 		{http.MethodPost, "/api/v1/sessions/s1/stop"},
+		{http.MethodDelete, "/api/v1/sessions/s1"},
 		{http.MethodGet, "/api/v1/persona"},
 		{http.MethodGet, "/api/v1/persona/file?path=direct.md"},
 		{http.MethodPut, "/api/v1/persona"},
@@ -654,6 +662,16 @@ func TestAdminSessionsPersonaMemoryTools(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"stopped":true`) {
 		t.Errorf("stop = %d %s", rec.Code, rec.Body.String())
 	}
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/sessions/s1", testToken, nil)
+	if rec.Code != http.StatusOK || admin.sessionDeleteID != "s1" || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Errorf("delete = %d id=%q %s", rec.Code, admin.sessionDeleteID, rec.Body.String())
+	}
+	admin.sessionDeleteErr = server.NewNotFound("session not found")
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/sessions/nope", testToken, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("delete not found = %d %s", rec.Code, rec.Body.String())
+	}
+	admin.sessionDeleteErr = nil
 
 	rec = doJSON(t, h, http.MethodGet, "/api/v1/persona", testToken, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"files":[]`) {

@@ -579,6 +579,7 @@ func (a *App) ResetSession(ctx context.Context, id string) (server.SessionView, 
 	if a.mw.history != nil {
 		a.mw.history.Reset(key.String())
 	}
+	a.publishSessionEvent(s.ChannelID, s.ID, "reset")
 	return a.sessionView(updated), nil
 }
 
@@ -591,7 +592,43 @@ func (a *App) StopSession(ctx context.Context, id string) (bool, error) {
 	if a.runtime == nil {
 		return false, nil
 	}
-	return a.runtime.Stop(s.ID), nil
+	stopped := a.runtime.Stop(s.ID)
+	if stopped {
+		a.publishSessionEvent(s.ChannelID, s.ID, "stopped")
+	}
+	return stopped, nil
+}
+
+// DeleteSession removes a session, its transcript and in-memory cache. An
+// in-flight run is stopped first; if the queue does not drain shortly the
+// delete is rejected with a conflict instead of racing transcript writes.
+func (a *App) DeleteSession(ctx context.Context, id string) error {
+	s, err := a.sessions.GetByID(ctx, id)
+	if err != nil {
+		return mapSessionErr(err)
+	}
+	if a.runtime != nil {
+		a.runtime.Stop(s.ID)
+	}
+	if a.sessions.QueueStatus(s.ID).Busy() {
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := a.sessions.SubmitWait(waitCtx, s.ID, func(context.Context) error { return nil })
+		cancel()
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, session.ErrQueueFull) {
+				return server.NewConflict("会话仍在处理中，请稍后重试")
+			}
+			return err
+		}
+	}
+	if a.mw.history != nil {
+		a.mw.history.Reset(s.Key().String())
+	}
+	if err := a.sessions.Delete(ctx, s.ID); err != nil {
+		return mapSessionErr(err)
+	}
+	a.publishSessionEvent(s.ChannelID, s.ID, "deleted")
+	return nil
 }
 
 func (a *App) resolvePersonaPath(path string) (kind, full string, err error) {

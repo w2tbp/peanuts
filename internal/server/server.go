@@ -167,6 +167,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/sessions/{id}/messages", s.withAuth(s.handleSessionMessages))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/reset", s.withAuth(s.handleSessionReset))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/stop", s.withAuth(s.handleSessionStop))
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.withAuth(s.handleSessionDelete))
 	mux.HandleFunc("GET /api/v1/persona", s.withAuth(s.handlePersonaView))
 	mux.HandleFunc("GET /api/v1/persona/file", s.withAuth(s.handlePersonaRead))
 	mux.HandleFunc("PUT /api/v1/persona", s.withAuth(s.handlePersonaWrite))

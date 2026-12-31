@@ -181,6 +181,7 @@ type SessionAdmin interface {
 	SessionMessages(ctx context.Context, id string, limit int) (SessionView, []MessageView, error)
 	ResetSession(ctx context.Context, id string) (SessionView, error)
 	StopSession(ctx context.Context, id string) (bool, error)
+	DeleteSession(ctx context.Context, id string) error
 }
 
 // PersonaFileInfo is a listed persona file.
@@ -671,6 +672,23 @@ func (s *Server) handleSessionStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": stopped})
+}
+
+func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
+	if s.opts.SessionAdmin == nil {
+		s.adminUnavailable(w)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "session id is required"})
+		return
+	}
+	if err := s.opts.SessionAdmin.DeleteSession(r.Context(), id); err != nil {
+		s.writeAdminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 }
 
 func (s *Server) handlePersonaView(w http.ResponseWriter, r *http.Request) {

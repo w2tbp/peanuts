@@ -114,6 +114,21 @@ func (a *App) publishOutbound(channelID string, out channel.Outbound) {
 	})
 }
 
+func (a *App) publishSessionEvent(channelID, sessionID, action string) {
+	now := time.Now()
+	a.publishBus(kernel.TopicSession, kernel.Event{
+		ChannelID: channelID,
+		SessionID: sessionID,
+		Time:      now,
+		Payload: map[string]any{
+			"action":     action,
+			"session_id": sessionID,
+			"channel_id": channelID,
+			"time":       now,
+		},
+	})
+}
+
 // busUsageStore persists usage first, then publishes a non-blocking summary
 // event so the admin SSE stream can update live usage without polling.
 type busUsageStore struct {

@@ -174,20 +174,14 @@ func (c *Client) do(ctx context.Context, method, path string, body any, hdr map[
 			return nil, fmt.Errorf("qq api: %s %s: %w", method, path, err)
 		}
 
+		// 401 means the request was rejected at authentication before being
+		// processed, so refresh the token and retry the same request once for
+		// all methods, including writes. A second 401 is returned as an error.
 		if res.StatusCode == http.StatusUnauthorized && !retriedAuth {
 			drainAndClose(res.Body)
 			c.tokens.Invalidate(token)
 			retriedAuth = true
-			if method == http.MethodGet {
-				continue
-			}
-			// 401 is a definite rejection; do not auto-retry writes to avoid double sends.
-			return nil, &APIError{
-				Status:  http.StatusUnauthorized,
-				Method:  method,
-				Path:    path,
-				Message: "凭证已刷新，但写请求不自动重试（避免重复发送）",
-			}
+			continue
 		}
 
 		if res.StatusCode == http.StatusTooManyRequests {

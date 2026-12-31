@@ -308,7 +308,7 @@ func TestClientServerErrorRetries(t *testing.T) {
 	mu.Unlock()
 }
 
-func TestClient401GETRetriesPOSTDoesNot(t *testing.T) {
+func TestClient401RefreshesAndRetriesOnce(t *testing.T) {
 	t.Run("GET refreshes and retries", func(t *testing.T) {
 		var tokenCalls, gwCalls atomic.Int32
 		var mu sync.Mutex
@@ -344,7 +344,43 @@ func TestClient401GETRetriesPOSTDoesNot(t *testing.T) {
 		mu.Unlock()
 	})
 
-	t.Run("POST does not retry", func(t *testing.T) {
+	t.Run("POST refreshes and retries once", func(t *testing.T) {
+		var tokenCalls, sends atomic.Int32
+		var mu sync.Mutex
+		var auths []string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/token", tokenHandler(&tokenCalls))
+		mux.HandleFunc("/v2/users/u1/messages", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			auths = append(auths, r.Header.Get("Authorization"))
+			mu.Unlock()
+			if sends.Add(1) == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"unauthorized"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"msg-ok"}`))
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		ts := NewTokenSource("app1", "secret", srv.URL+"/token", srv.Client())
+		c := NewClient("app1", srv.URL, ts, srv.Client())
+		id, err := c.SendMessage(context.Background(), channel.ScopeC2C, "u1", SendPayload{MsgType: 0, Content: "hi"})
+		if err != nil || id != "msg-ok" {
+			t.Fatalf("SendMessage = %q err=%v", id, err)
+		}
+		if sends.Load() != 2 || tokenCalls.Load() != 2 {
+			t.Errorf("sends=%d tokenCalls=%d, want 2/2", sends.Load(), tokenCalls.Load())
+		}
+		mu.Lock()
+		if len(auths) != 2 || auths[1] != "QQBot tok-2" {
+			t.Errorf("auths = %v", auths)
+		}
+		mu.Unlock()
+	})
+
+	t.Run("persistent 401 retries only once", func(t *testing.T) {
 		var tokenCalls, sends atomic.Int32
 		mux := http.NewServeMux()
 		mux.HandleFunc("/token", tokenHandler(&tokenCalls))
@@ -363,11 +399,11 @@ func TestClient401GETRetriesPOSTDoesNot(t *testing.T) {
 		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
 			t.Fatalf("err = %#v", err)
 		}
-		if sends.Load() != 1 {
-			t.Errorf("POST attempts = %d, want 1", sends.Load())
+		if sends.Load() != 2 {
+			t.Errorf("POST attempts = %d, want 2", sends.Load())
 		}
-		if tokenCalls.Load() != 1 {
-			t.Errorf("tokenCalls = %d, want 1 (invalidate only, no retry)", tokenCalls.Load())
+		if tokenCalls.Load() != 2 {
+			t.Errorf("tokenCalls = %d, want 2", tokenCalls.Load())
 		}
 	})
 }
